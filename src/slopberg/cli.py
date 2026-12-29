@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -14,6 +16,15 @@ from slopberg.core.i18n import t
 from slopberg.core.instruments import InstrumentCatalog
 from slopberg.core.pit import close_cutoff, parse_iso_date
 from slopberg.core.privacy import PrivacyMode
+from slopberg.mcp import (
+    ERROR_STATUSES,
+    TOOL_SPECS,
+    McpContext,
+    call_tool as mcp_call_tool,
+    envelope as mcp_envelope,
+    parse_json_args,
+    serve_stdio,
+)
 from slopberg.providers.demo import create_provider
 from slopberg.sdk.replay import format_replay_markdown, replay_engine
 from slopberg.signals.contracts import SignalSide
@@ -198,6 +209,36 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.list_tools:
+        print(json.dumps(list(TOOL_SPECS), indent=2, ensure_ascii=True, allow_nan=False))
+        return 0
+    # Protect stdout from noisy third-party plugins imported during discovery or evaluation.
+    with redirect_stdout(StringIO()):
+        config, provider, registry = _load_runtime(args)
+        ctx = McpContext.build(config=config, provider=provider, registry=registry)
+    if args.call is not None:
+        try:
+            raw_args = parse_json_args(args.args)
+        except (ValueError, RecursionError) as exc:
+            payload = mcp_envelope(
+                status="invalid_arguments",
+                reason_code="INVALID_JSON",
+                privacy_mode=ctx.privacy_mode,
+                source=ctx.provider.provider_id,
+                coverage=0.0,
+                warnings=[f"Invalid JSON arguments: {exc}"],
+                data=None,
+            )
+        else:
+            with redirect_stdout(StringIO()):
+                payload = mcp_call_tool(args.call, raw_args, ctx)
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
+        return 1 if payload["status"] in ERROR_STATUSES else 0
+    serve_stdio(sys.stdin, sys.stdout, ctx)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slopberg", description="Slopberg open-source investment research CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -235,6 +276,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--horizons", default="5,10,20", help="Comma-separated forward trading-day horizons")
     p_replay.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_replay.set_defaults(func=_cmd_replay)
+
+    p_mcp = sub.add_parser("mcp", parents=[common], help="Run the read-only stdio MCP server or call one tool")
+    mcp_mode = p_mcp.add_mutually_exclusive_group()
+    mcp_mode.add_argument("--list-tools", action="store_true", help="Print MCP tool specs (inputSchema + outputSchema)")
+    mcp_mode.add_argument("--call", metavar="TOOL", help="Invoke a single MCP tool and exit")
+    p_mcp.add_argument("--args", default="{}", metavar="JSON", help="JSON arguments object for --call")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     return parser
 

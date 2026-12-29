@@ -319,3 +319,162 @@ class PortfolioSnapshot:
                 unrealized_pnl=None,
             )
         return None
+
+
+@dataclass(frozen=True)
+class PortfolioHistoryPoint:
+    """Point-in-time historical portfolio performance point with fail-closed privacy redaction."""
+
+    as_of: date
+    known_at: datetime
+    nav_index: float
+    daily_return_pct: float
+    cumulative_return_pct: float
+    benchmark_symbol: str
+    benchmark_cumulative_return_pct: float
+    drawdown_pct: float
+    total_value: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "as_of", parse_iso_date(self.as_of))
+        object.__setattr__(self, "known_at", parse_instant(self.known_at))
+        _require_finite("nav_index", self.nav_index, required=True, positive=True)
+        for field_name in (
+            "daily_return_pct",
+            "cumulative_return_pct",
+            "benchmark_cumulative_return_pct",
+            "drawdown_pct",
+        ):
+            _require_finite(field_name, getattr(self, field_name), required=True)
+        _require_finite("total_value", self.total_value, positive=True)
+
+    def redact(self, mode: PrivacyMode | str) -> PortfolioHistoryPoint | None:
+        normalized = parse_privacy_mode(mode)
+        if normalized is PrivacyMode.PERSONAL:
+            return self
+        if normalized is PrivacyMode.ANALYTICS:
+            return PortfolioHistoryPoint(
+                as_of=self.as_of,
+                known_at=self.known_at,
+                nav_index=self.nav_index,
+                daily_return_pct=self.daily_return_pct,
+                cumulative_return_pct=self.cumulative_return_pct,
+                benchmark_symbol=self.benchmark_symbol,
+                benchmark_cumulative_return_pct=self.benchmark_cumulative_return_pct,
+                drawdown_pct=self.drawdown_pct,
+                total_value=None,
+            )
+        return None
+
+
+@dataclass(frozen=True)
+class TransactionRecord:
+    """Single executed trade record (strictly personal privacy tier)."""
+
+    transaction_id: str
+    symbol: str
+    trade_date: date
+    known_at: datetime
+    action: str
+    quantity: float
+    price: float
+    fees: float = 0.0
+    currency: str = "USD"
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "trade_date", parse_iso_date(self.trade_date))
+        object.__setattr__(self, "known_at", parse_instant(self.known_at))
+        action_norm = str(self.action).strip().lower()
+        if action_norm not in ("buy", "sell", "dividend", "deposit", "withdrawal"):
+            raise ValueError(f"Unsupported transaction action: {self.action!r}")
+        object.__setattr__(self, "action", action_norm)
+        _require_finite("quantity", self.quantity, required=True, non_negative=True)
+        _require_finite("price", self.price, required=True, non_negative=True)
+        _require_finite("fees", self.fees, required=True, non_negative=True)
+
+
+@dataclass(frozen=True)
+class EarningsCallTurn:
+    """Single speaker turn in an archived earnings call transcript."""
+
+    symbol: str
+    period: str
+    event_time: datetime
+    known_at: datetime
+    section: str
+    turn_index: int
+    speaker: str
+    role: str
+    text: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "event_time", parse_instant(self.event_time))
+        object.__setattr__(self, "known_at", parse_instant(self.known_at))
+        if self.section not in ("prepared_remarks", "Q&A", "operator"):
+            raise ValueError(f"Unsupported transcript section: {self.section!r}")
+        if type(self.turn_index) is not int or self.turn_index < 0:
+            raise ValueError("turn_index must be a non-negative integer")
+
+
+@dataclass(frozen=True)
+class DecisionEvent:
+    """Strategy-agnostic user investment decision record (personal privacy tier)."""
+
+    decision_id: str
+    event_id: str
+    symbol: str
+    side: str
+    session: date
+    known_at: datetime
+    decision: str
+    engine_id: str
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "session", parse_iso_date(self.session))
+        object.__setattr__(self, "known_at", parse_instant(self.known_at))
+        dec = str(self.decision).strip().lower()
+        if dec not in ("watch", "plan", "skip"):
+            raise ValueError(f"Unsupported decision action {self.decision!r}; expected watch, plan, or skip")
+        object.__setattr__(self, "decision", dec)
+
+
+@dataclass(frozen=True)
+class MarketRiskSnapshot:
+    """Point-in-time market regime, volatility, breadth, and cross-market context."""
+
+    as_of: date
+    known_at: datetime
+    vix: float
+    vix3m: float
+    vix_term_ratio: float
+    vix_regime: str
+    spx_above_sma50_pct: float
+    spx_above_sma200_pct: float
+    ndx_above_sma50_pct: float
+    ndx_above_sma200_pct: float
+    cross_market: tuple[tuple[str, tuple[tuple[str, float | str | None], ...]], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "as_of", parse_iso_date(self.as_of))
+        object.__setattr__(self, "known_at", parse_instant(self.known_at))
+        for field_name in (
+            "vix",
+            "vix3m",
+            "vix_term_ratio",
+            "spx_above_sma50_pct",
+            "spx_above_sma200_pct",
+            "ndx_above_sma50_pct",
+            "ndx_above_sma200_pct",
+        ):
+            _require_finite(field_name, getattr(self, field_name), required=True)
+        object.__setattr__(
+            self,
+            "cross_market",
+            tuple((str(k), tuple((str(fk), fv) for fk, fv in sorted(v))) for k, v in sorted(self.cross_market)),
+        )
+
+    @property
+    def cross_market_dict(self) -> dict[str, dict[str, float | str | None]]:
+        return {k: dict(v) for k, v in self.cross_market}

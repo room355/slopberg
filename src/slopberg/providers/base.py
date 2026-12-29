@@ -10,9 +10,14 @@ from typing import Protocol, runtime_checkable
 from slopberg.core.instruments import Instrument, InstrumentCatalog
 from slopberg.core.pit import (
     Bar,
+    DecisionEvent,
+    EarningsCallTurn,
     FundamentalSnapshot,
     MacroPoint,
+    MarketRiskSnapshot,
+    PortfolioHistoryPoint,
     PortfolioSnapshot,
+    TransactionRecord,
     ValuationSnapshot,
 )
 from slopberg.core.privacy import PrivacyMode
@@ -107,6 +112,15 @@ class DataProvider(Protocol):
         cutoff_instant: datetime,
     ) -> ValuationSnapshot | None: ...
 
+    def get_valuation_history(
+        self,
+        symbol: str,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+        start: date | None = None,
+    ) -> tuple[ValuationSnapshot, ...]: ...
+
     def get_macro_series(
         self,
         series_id: str,
@@ -116,12 +130,65 @@ class DataProvider(Protocol):
         start: date | None = None,
     ) -> tuple[MacroPoint, ...]: ...
 
+    def list_macro_series(self) -> tuple[str, ...]: ...
+
+    def get_market_risk(
+        self,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+    ) -> MarketRiskSnapshot | None: ...
+
     def get_portfolio_snapshot(
         self,
         *,
         as_of: date,
         cutoff_instant: datetime,
-        privacy_mode: PrivacyMode,
+        privacy_mode: PrivacyMode | str,
     ) -> PortfolioSnapshot | None: ...
 
-    def get_data_status(self, *, privacy_mode: PrivacyMode) -> DataStatusReport: ...
+    def get_portfolio_history(
+        self,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+        privacy_mode: PrivacyMode | str,
+        start: date | None = None,
+    ) -> tuple[PortfolioHistoryPoint, ...]: ...
+
+    def get_transactions(
+        self,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+        privacy_mode: PrivacyMode | str,
+        symbol: str | None = None,
+        start: date | None = None,
+    ) -> tuple[TransactionRecord, ...]: ...
+
+    def list_earnings_call_symbols(
+        self,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+    ) -> tuple[str, ...]: ...
+
+    def get_earnings_call_turns(
+        self,
+        symbol: str,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+    ) -> tuple[EarningsCallTurn, ...]: ...
+
+    def get_decisions(
+        self,
+        *,
+        as_of: date,
+        cutoff_instant: datetime,
+        privacy_mode: PrivacyMode | str,
+        symbol: str | None = None,
+        start: date | None = None,
+    ) -> tuple[DecisionEvent, ...]: ...
+
+    def get_data_status(self, *, privacy_mode: PrivacyMode | str) -> DataStatusReport: ...

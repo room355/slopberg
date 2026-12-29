@@ -199,6 +199,15 @@ def _validate_plugin_results(
             )
         if item.side not in manifest.sides:
             raise ValueError(f"Undeclared side {item.side.value!r} for engine {manifest.engine_id!r}")
+        for ev_item in item.evidence:
+            if ev_item.observed_on is not None and ev_item.observed_on > ctx.as_of:
+                raise ValueError(
+                    f"Future evidence observed_on {ev_item.observed_on} exceeds evaluation session {ctx.as_of}"
+                )
+            if ev_item.known_at is not None and ev_item.known_at > ctx.cutoff_instant:
+                raise ValueError(
+                    f"Future evidence known_at {ev_item.known_at} exceeds cutoff {ctx.cutoff_instant}"
+                )
         dedup_key = (item.side, item.driver_id)
         if dedup_key in seen_keys:
             raise ValueError(f"Duplicate (side, driver_id) emitted: {dedup_key}")

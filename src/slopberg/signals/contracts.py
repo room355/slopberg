@@ -149,6 +149,7 @@ class SignalEvidence:
     label: str
     value: float | str | bool | None = None
     observed_on: date | None = None
+    known_at: datetime | None = None
     source: str = ""
 
     def __post_init__(self) -> None:
@@ -156,6 +157,8 @@ class SignalEvidence:
             raise ValueError(f"SignalEvidence {self.label!r} value must be finite")
         if self.observed_on is not None:
             object.__setattr__(self, "observed_on", parse_iso_date(self.observed_on))
+        if self.known_at is not None:
+            object.__setattr__(self, "known_at", parse_instant(self.known_at))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +166,7 @@ class SignalEvidence:
             "label": self.label,
             "value": self.value,
             "observed_on": self.observed_on.isoformat() if self.observed_on else None,
+            "known_at": self.known_at.isoformat() if self.known_at else None,
             "source": self.source,
         }
 

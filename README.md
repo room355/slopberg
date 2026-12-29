@@ -26,6 +26,39 @@ slopberg demo
 
 # Run a strictly causal point-in-time replay on any installed signal engine
 slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT,SPY
+
+# Inspect or invoke the built-in 8-tool read-only MCP server (zero API keys needed)
+slopberg mcp --list-tools
+slopberg mcp --call get_data_status --args '{}'
+slopberg mcp --call get_research --args '{"view":"market","fields":["vix","macro_rates"]}'
+```
+
+## Read-Only MCP Server (8 Core Tools)
+
+Slopberg ships a zero-dependency **MCP 2025-06-18** stdio server with `inputSchema`, `outputSchema`, strict point-in-time cutoffs (`as_of` / `cutoff_instant`), tamper-evident cursor pagination, `fields` projection, and server-enforced privacy tiers (`research` / `analytics` / `personal`):
+
+| Tool | Responsibility |
+| --- | --- |
+| `get_data_status` | Dataset health, date coverage, typed failure codes, privacy tier, and loaded signal engines |
+| `list_instruments` | Effective-dated instrument discovery, asset classes, sectors, and dataset availability |
+| `get_time_series` | Point-in-time historical series for `prices` (`1d`/`1w`/`1m`), `macro`, and `valuation` |
+| `get_fundamentals` | Filing-dated financial metrics, ratios, provenance, and revisions |
+| `get_portfolio` | `view=overview\|history\|transactions` strictly gated by privacy mode |
+| `get_research` | Strict PIT `view=ticker\|scan\|market` (supports custom signal engines & `fields` projection) |
+| `get_earnings_call_evidence` | Transcript `catalog`, `quarters`, keyword `search`, and sequential `turns` |
+| `get_events` | Versioned buy/sell signal events and (in `personal` mode) private decision records |
+
+Example MCP client configuration (works out of the box with offline demo data):
+
+```json
+{
+  "mcpServers": {
+    "slopberg": {
+      "command": "slopberg",
+      "args": ["mcp", "--privacy-mode", "research"]
+    }
+  }
+}
 ```
 
 Want to switch the active signal engine without touching core code?
@@ -77,7 +110,7 @@ Or drop a `.py` file exporting `create_engine()` into a directory listed under `
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | **M1** | Clean-room core package, PIT contracts, effective-dated instrument catalog, 3-tier privacy enforcement, `SignalEngine` plugin SDK, 2 heterogeneous built-ins, causal replay SDK, CLI, and CI hygiene gate | **Implemented** |
-| **M2** | Read-only 8-tool MCP server (`outputSchema`, `fields` projection, cursor pagination, `get_data_status`, privacy tiers) | Planned |
+| **M2** | Read-only 8-tool MCP server (`outputSchema`, `fields` projection, cursor pagination, `get_data_status`, privacy tiers) | **Implemented** |
 | **M3** | Pluggable real-world data providers (Yahoo, FRED, SEC EDGAR, CSV FIFO ledger), strategy-agnostic web terminal (EN / zh-CN), and notification sinks | Planned |
 | **M4** | Official end-to-end examples (60/40 allocation skill, custom signal plugin template, PIT validation notebook) & `v0.1.0` release | Planned |
 

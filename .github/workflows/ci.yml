@@ -29,12 +29,15 @@ jobs:
       - name: Run full test suite (including clean-room hygiene gate)
         run: python -m unittest discover -s tests -v
 
-      - name: Verify zero-network demo CLI
+      - name: Verify zero-network demo CLI and MCP server
         run: |
           slopberg doctor
           slopberg engines
           slopberg demo
           slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT
+          slopberg mcp --list-tools > /dev/null
+          slopberg mcp --call get_data_status --args '{}' > /dev/null
+          slopberg mcp --call get_research --args '{"view":"market","fields":["vix","macro_rates"]}' > /dev/null
 
       - name: Verify external pip-installable signal plugin discovery
         run: |
