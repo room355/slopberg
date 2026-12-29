@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slopberg"
+version = "0.1.0"
+description = "Local-first, point-in-time investment research infrastructure with pluggable buy/sell signal engines and MCP support."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Slopberg Contributors" }]
+keywords = ["finance", "investment-research", "signals", "backtesting", "mcp", "point-in-time"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+slopberg = "slopberg.cli:main"
+
+[project.entry-points."slopberg.signal_engines"]
+ma-trend-v1 = "slopberg.signals.builtins.ma_trend:create_engine"
+value-momentum-v1 = "slopberg.signals.builtins.value_momentum:create_engine"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/slopberg"]
+dev-mode-dirs = ["src"]

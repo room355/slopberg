@@ -1,0 +1,42 @@
+# Copy this file to `slopberg.toml` (gitignored) and customize as needed.
+# Precedence: CLI flags > SLOPBERG_* environment variables > slopberg.toml > defaults.
+
+[general]
+# Default UI/CLI language ("en" or "zh-CN"; core API & schemas stay English-first).
+locale = "en"
+
+# Server-side privacy boundary enforced BEFORE querying data or evaluating signals:
+# - "research":  public market, valuation, fundamental, and macro data only (positions hidden)
+# - "analytics": adds portfolio weights, asset-class & sector exposures (monetary values redacted)
+# - "personal":  full local portfolio quantities, costs, market values, and private decisions
+privacy_mode = "research"
+
+[data]
+# Built-in offline synthetic provider: "demo"
+provider = "demo"
+
+# Optional path to an effective-dated instrument classification JSON file.
+# Overrides or extends built-in demo metadata without modifying core code.
+# instruments_file = "./instruments.json"
+
+[signals]
+# Primary signal engine drives actionable alerts, default rankings, and primary badges.
+primary = "value-momentum-v1"
+
+# Shadow comparison engines run side-by-side without emitting actionable notifications.
+compare = ["ma-trend-v1"]
+
+# Explicitly trusted local directories containing `*.py` signal engine plugins.
+# Leave empty to rely solely on installed `slopberg.signal_engines` entry points.
+plugin_dirs = []
+
+[signals.settings."ma-trend-v1"]
+fast_window = 50
+slow_window = 200
+
+[signals.settings."value-momentum-v1"]
+rsi_period = 14
+rsi_oversold = 30.0
+rsi_overbought = 70.0
+valuation_low_pct = 25.0
+valuation_high_pct = 75.0

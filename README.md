@@ -1,0 +1,86 @@
+# Slopberg
+
+**Local-first, point-in-time investment research infrastructure with pluggable buy/sell signal engines.**
+
+Slopberg separates **data governance, point-in-time (PIT) evidence, and visualization/delivery** from **buy/sell signal logic**. Developers can swap, compare, or build completely custom buy/sell strategies as standalone Python plugins without modifying a single line of core code.
+
+## Key Design Principles
+
+- **Strict Point-in-Time (PIT) Causality**: Every observation carries an observation date (`as_of`) and knowledge timestamp (`known_at`). The host filters all inputs *before* calling any signal engine so future bars, revisions, or filings cannot leak into historical runs or backtests.
+- **Pluggable Buy/Sell Signal Engines (`SignalEngine` Protocol)**: Core ranking, digesting, replay, and UI consume a strategy-agnostic `SignalEvaluation` contract (`severity_rank`, `action_tier`, arbitrary `factors[]`, dynamic `ladder[]`, `vetoes[]`, `evidence[]`). A 1-factor moving-average strategy and a 5-factor fundamental-momentum strategy plug into the exact same pipeline.
+- **Server-Side Privacy Tiers**: Enforced before querying data or evaluating signals (`research` -> `analytics` -> `personal`), with caches partitioned by privacy scope and engine version.
+- **Effective-Dated Instrument Classification**: Multi-asset classification (`equity`, `equity_etf`, `bond_etf`, `commodity_etf`, `cash_equivalent`, `crypto`, `other`) lives in an extensible catalog instead of hardcoded ticker lists.
+- **Zero-Dependency Core**: Pure Python 3.11+ standard library for the core engine, SDK, and offline demo.
+
+## 60-Second Quickstart
+
+```bash
+python -m pip install -e .
+
+# Inspect environment, privacy mode, and loaded signal engines
+slopberg doctor
+slopberg engines
+
+# Run the built-in multi-asset offline demo (primary + shadow comparison engine)
+slopberg demo
+
+# Run a strictly causal point-in-time replay on any installed signal engine
+slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT,SPY
+```
+
+Want to switch the active signal engine without touching core code?
+
+```bash
+# Install the example external 5-factor plugin
+python -m pip install -e ./examples/custom_signal_plugin
+
+# Run immediately using the newly discovered entry-point engine
+slopberg demo --primary donchian-breakout-v1
+```
+
+## Writing Your Own Buy/Sell Signal Engine
+
+Implement the `SignalEngine` protocol (see `examples/custom_signal_plugin/` for a complete installable template):
+
+```python
+from slopberg.signals import (
+    ActionTier, Coverage, EngineManifest, LadderStep,
+    SignalContext, SignalEngine, SignalEvaluation, SignalFactor, SignalSide,
+)
+
+class MyStrategy:
+    manifest = EngineManifest(
+        engine_id="my-strategy-v1",
+        version="1.0.0",
+        name="My Custom Strategy",
+        sides=(SignalSide.BUY, SignalSide.TRIM),
+        min_bars=20,
+    )
+
+    def evaluate(self, ctx: SignalContext) -> tuple[SignalEvaluation, ...]:
+        # ctx.bars, ctx.valuation, ctx.fundamentals, ctx.macro, ctx.position
+        # are already filtered to obs <= ctx.as_of and known_at <= ctx.cutoff_instant.
+        ...
+```
+
+Register it either via `pyproject.toml`:
+
+```toml
+[project.entry-points."slopberg.signal_engines"]
+my-strategy-v1 = "my_pkg.strategy:create_engine"
+```
+
+Or drop a `.py` file exporting `create_engine()` into a directory listed under `plugin_dirs` in `slopberg.toml`.
+
+## Architecture & Roadmap
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| **M1** | Clean-room core package, PIT contracts, effective-dated instrument catalog, 3-tier privacy enforcement, `SignalEngine` plugin SDK, 2 heterogeneous built-ins, causal replay SDK, CLI, and CI hygiene gate | **Implemented** |
+| **M2** | Read-only 8-tool MCP server (`outputSchema`, `fields` projection, cursor pagination, `get_data_status`, privacy tiers) | Planned |
+| **M3** | Pluggable real-world data providers (Yahoo, FRED, SEC EDGAR, CSV FIFO ledger), strategy-agnostic web terminal (EN / zh-CN), and notification sinks | Planned |
+| **M4** | Official end-to-end examples (60/40 allocation skill, custom signal plugin template, PIT validation notebook) & `v0.1.0` release | Planned |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

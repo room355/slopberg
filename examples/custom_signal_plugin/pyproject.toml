@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slopberg-donchian-example"
+version = "0.1.0"
+description = "Example external 5-factor buy/sell signal plugin for Slopberg."
+requires-python = ">=3.11"
+dependencies = ["slopberg>=0.1.0"]
+
+[project.entry-points."slopberg.signal_engines"]
+donchian-breakout-v1 = "donchian_example.engine:create_engine"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/donchian_example"]
+dev-mode-dirs = ["src"]

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install slopberg cleanly
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run full test suite (including clean-room hygiene gate)
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify zero-network demo CLI
+        run: |
+          slopberg doctor
+          slopberg engines
+          slopberg demo
+          slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT
+
+      - name: Verify external pip-installable signal plugin discovery
+        run: |
+          python -m pip install -e ./examples/custom_signal_plugin
+          slopberg engines --json | python -c '
+          import json, sys
+          ids = {row["engine_id"] for row in json.load(sys.stdin)["engines"]}
+          assert "donchian-breakout-v1" in ids, ids
+          '
+          slopberg demo --primary donchian-breakout-v1
