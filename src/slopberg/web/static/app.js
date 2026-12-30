@@ -208,11 +208,7 @@ async function renderRoute() {
 
   try {
     if (page === "company") {
-      const nextSym = parts[1] ? parts[1].toUpperCase() : null;
-      if (nextSym && state.selectedSymbol && nextSym !== state.selectedSymbol) {
-        state.companyCallQuery = "";
-      }
-      await renderCompanyView(viewRoot, gen, nextSym, state.companyCallQuery || "");
+      await renderCompanyView(viewRoot, gen, parts[1]);
     } else if (page === "watch") {
       await renderWatchlistView(viewRoot, gen);
     } else if (page === "portfolio") {

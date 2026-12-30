@@ -18,7 +18,9 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from slopberg.core.config import SlopbergConfig
-from slopberg.core.pit import Bar, DecisionEvent, MarketRiskSnapshot, PortfolioHistoryPoint, TransactionRecord, close_cutoff
+from slopberg.core.pit import (
+    Bar, DecisionEvent, EarningsCallTurn, MarketRiskSnapshot, PortfolioHistoryPoint, TransactionRecord, close_cutoff,
+)
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import TOOL_SPECS, McpContext
 from slopberg.providers.demo import DemoProvider
@@ -791,6 +793,105 @@ class TestWebTerminal(unittest.TestCase):
             self.assertAlmostEqual(tr_big["summary"]["total_fees"], 206.0, places=2)
             self.assertEqual(len(tr_big["transactions"]), 206)
 
+    @staticmethod
+    def _portfolio_metrics(returns, *, gap=None):
+        """Build a portfolio path from daily (benchmark, portfolio) percentage returns."""
+        points = []
+        benchmark = nav = 1.0
+        for i, (b, p) in enumerate([(0, 0), *returns]):
+            benchmark *= 1 + b / 100
+            nav *= 1 + p / 100
+            points.append({
+                "as_of": (date(2025, 1, 1) + timedelta(days=i)).isoformat(),
+                "daily_return_pct": p, "nav_index": nav,
+                "benchmark_cumulative_return_pct": None if i == gap else (benchmark - 1) * 100,
+            })
+        return _compute_portfolio_risk_metrics(points, rf_annual=0, rf_label="", rf_label_en="", rf_source="test")
+
+    def test_portfolio_rolling_and_conditional_betas(self) -> None:
+        # Symmetric weeks with a nonzero intercept. Both slopes rise by one in the last 63 days.
+        returns = [
+            (b, 0.3 + b * ((1.5 if b > 0 else 0.5) + int(week >= 27)))
+            for week in range(36) for b in (1, -1, 2, -2, 3, -3, 0)
+        ]
+        metrics = self._portfolio_metrics(returns)
+        self.assertAlmostEqual(metrics["beta_rolling_63d"], 2.0)
+        self.assertAlmostEqual(metrics["beta_rolling_252d"], 1.25)
+        self.assertAlmostEqual(metrics["upside_beta"], 1.75)
+        self.assertAlmostEqual(metrics["downside_beta"], 0.75)
+        self.assertEqual((metrics["upside_days"], metrics["downside_days"]), (108, 108))
+        # An earlier outlier must be outside both trailing windows.
+        longer = self._portfolio_metrics([(4, -12), *returns])
+        self.assertAlmostEqual(longer["beta_rolling_252d"], 1.25)
+        self.assertIsNone(self._portfolio_metrics(returns[:-1])["beta_rolling_252d"])
+        self.assertIsNone(self._portfolio_metrics(returns[:62])["beta_rolling_63d"])
+
+    def test_portfolio_beta_counts_gaps_and_degenerate_samples(self) -> None:
+        returns = [(1, 2), (-1, -2), (2, 4), (-2, -4)] * 17
+        exact = self._portfolio_metrics(returns[:20])
+        self.assertAlmostEqual(exact["upside_beta"], 2)
+        self.assertAlmostEqual(exact["downside_beta"], 2)
+        # Missing one benchmark level removes both adjacent pairs, without bridging the gap.
+        few = self._portfolio_metrics(returns[:20], gap=5)
+        self.assertEqual((few["upside_days"], few["downside_days"]), (9, 9))
+        self.assertIsNone(few["upside_beta"])
+        self.assertIsNone(few["downside_beta"])
+        self.assertIsNone(self._portfolio_metrics(returns[:64], gap=5)["beta_rolling_63d"])
+        self.assertAlmostEqual(self._portfolio_metrics(returns[:65], gap=5)["beta_rolling_63d"], 2)
+        flat = self._portfolio_metrics([(1, 2), (1, -1)] * 126)
+        for key in ("beta_vs_benchmark", "beta_rolling_63d", "beta_rolling_252d", "upside_beta", "downside_beta"):
+            self.assertIsNone(flat[key])
+        # Conditional samples have their own minimum even before the broad risk panel is ready.
+        short = self._portfolio_metrics([(1, 2), (2, 4)] * 5)
+        self.assertEqual(short["status"], "insufficient_history")
+        self.assertEqual((short["upside_days"], short["downside_days"]), (10, 0))
+        self.assertAlmostEqual(short["upside_beta"], 2)
+        self.assertIsNone(short["downside_beta"])
+
+    def test_portfolio_structure_uses_effective_metadata_and_ticker_fallbacks(self) -> None:
+        day = date(2026, 1, 5)
+        instruments = [
+            {"symbol": "MULT", "asset_class": "equity_etf", "metadata": {"leverage_factor": 2}},
+            {"symbol": "INV", "asset_class": "equity_etf", "metadata": {"leverage_factor": -1}},
+            {"symbol": "FLAG", "asset_class": "other", "metadata": {"leveraged": True}},
+            {"symbol": "TLT", "asset_class": "bond_etf", "metadata": {"duration_years": "NaN"}},
+            {"symbol": "SGOV", "asset_class": "cash_equivalent"},
+            {"symbol": "DEBT", "asset_class": "bond_etf", "metadata": {"duration_years": 12.5}},
+            {"symbol": "PLAIN", "asset_class": "equity_etf", "metadata": {"leveraged": False, "leverage_factor": 1}},
+        ]
+        symbols = ["TQQQ", *(row["symbol"] for row in instruments)]
+        instruments.append({"symbol": "PLAIN", "asset_class": "leveraged_etf", "effective_from": "2026-01-06"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "instruments.json").write_text(json.dumps(instruments))
+            (root / "trades.csv").write_text("trade_date,symbol,action,quantity,price\n" + "".join(
+                f"{day},{sym},buy,1,100\n" for sym in symbols
+            ))
+            for sym in symbols:
+                save_bars_json(root / "prices" / f"{sym}.json", [Bar(day, 100, 100, 100, 100, 1000, close_cutoff(day))])
+            ctx = McpContext.build(
+                config=SlopbergConfig(privacy_mode=PrivacyMode.ANALYTICS),
+                provider=LocalCompositeProvider(data_dir=root),
+                registry=EngineRegistry.discover(),
+            )
+            status, _, body = WebApp(ctx).dispatch("GET", f"/api/terminal/portfolio?as_of={day}")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        notes = {n["symbol"]: n for n in doc["structure_notes"]}
+        positions = {p["symbol"]: p for p in doc["overview"]["positions"]}
+        self.assertEqual(set(notes), set(symbols) - {"PLAIN"})
+        self.assertIsNone(positions["PLAIN"].get("structure_badge"))
+        for sym, note in notes.items():
+            leveraged = sym in {"TQQQ", "MULT", "FLAG", "INV"}
+            self.assertEqual(note["kind"], "leveraged_etf" if leveraged else "bond_duration")
+            self.assertEqual(note["severity"], "info" if sym == "SGOV" else "watch")
+            self.assertEqual(note["weight"], 0.125)
+            self.assertEqual(positions[sym]["structure_badge"], {k: note[k] for k in ("kind", "badge_zh", "badge_en")})
+            for field in ("title_zh", "title_en", "detail_zh", "detail_en"):
+                self.assertTrue(note[field])
+        self.assertEqual(notes["MULT"]["badge_zh"], "杠杆损耗")
+        self.assertIn("12.5", notes["DEBT"]["detail_en"])
+
     def test_macro_derives_cpi_from_visible_exact_month_pairs_until_direct_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             macro = Path(tmp) / "macro"
@@ -1295,6 +1396,86 @@ class TestWebTerminal(unittest.TestCase):
                     self.assertEqual(len(doc[key]), 1)
                     self.assertLessEqual(row.items(), doc[key][0].items())
 
+    def test_terminal_company_call_filters(self) -> None:
+        app = self._make_app()
+        endpoint = "/api/terminal/company/AAPL?"
+
+        def calls(query: str) -> dict:
+            status, _, body = app.dispatch("GET", endpoint + query)
+            self.assertEqual(status, 200)
+            return json.loads(body)["earnings_calls"]
+
+        result = calls("call_quarter=2026q3&call_section=QA&call_query=%22gross+margin%22")
+        self.assertEqual(result["active_filters"], {"quarter": "2026Q3", "section": "qa", "query": '"gross margin"'})
+        self.assertEqual(result["available_sections"], ["prepared_remarks", "qa"])
+        self.assertEqual([q["period"] for q in result["quarters"]], ["2026Q1", "2026Q2", "2026Q3"])
+        self.assertEqual(len(result["excerpts"]), 1)
+        excerpt = result["excerpts"][0]
+        self.assertEqual((excerpt["period"], excerpt["section"], excerpt["matched_terms"]), ("2026Q3", "Q&A", ["gross margin"]))
+        self.assertEqual((excerpt["speaker"], excerpt["role"]), ("Chief Financial Officer", "executive"))
+
+        prepared = calls("call_section=prepared_remarks")
+        self.assertEqual([t["period"] for t in prepared["excerpts"]], ["2026Q1", "2026Q2", "2026Q3"])
+        self.assertTrue(all(t["section"] == "prepared_remarks" for t in prepared["excerpts"]))
+        self.assertEqual(len(calls("call_quarter=2026Q1")["excerpts"]), 3)
+        self.assertEqual(len(calls("call_quarter=2026Q2&call_section=Q%26A")["excerpts"]), 2)
+        unseen = calls("as_of=2026-11-02&call_quarter=2026Q3&call_query=margin")
+        self.assertEqual([q["period"] for q in unseen["quarters"]], ["2026Q1", "2026Q2"])
+        self.assertEqual(unseen["excerpts"], [])
+        self.assertIsNone(unseen["search_error"])
+
+        for query in ("call_section=unexpected", "call_quarter=2026Q5", "call_quarter=2026", "call_query=%22+%22", "call_query=" + "a" * 121):
+            with self.subTest(query=query):
+                status, _, body = app.dispatch("GET", endpoint + query)
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(body)["reason_code"], "INVALID_QUERY")
+
+    def test_terminal_company_calls_old_quarters_and_visibility(self) -> None:
+        class ArchiveProvider(DemoProvider):
+            def get_earnings_call_turns(self, symbol, **kwargs):
+                turns = []
+                for i in range(13):
+                    event = close_cutoff(date(2022 + i // 4, 3 * (i % 4) + 3, 28))
+                    turns.append(EarningsCallTurn(
+                        symbol, f"{2022 + i // 4}Q{i % 4 + 1}", event, event,
+                        "prepared_remarks", 0, "CEO", "executive", f"Report {i}",
+                    ))
+                late = close_cutoff(date(2025, 4, 1)) + timedelta(seconds=1)
+                turns[0] = replace(turns[0], period=" 2022q1 ")
+                return (*turns, replace(turns[0], known_at=late, section="operator"),
+                        replace(turns[0], event_time=late, period="2025Q2"),
+                        replace(turns[0], symbol="MSFT", section="Q&A"),
+                        replace(turns[0], period="undated"))
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(), provider=ArchiveProvider(), registry=EngineRegistry.discover(),
+        ))
+        endpoint = "/api/terminal/company/AAPL?as_of=2025-04-01&call_quarter=2022Q1&call_query=report"
+        status, _, body = app.dispatch("GET", endpoint)
+        self.assertEqual(status, 200)
+        result = json.loads(body)["earnings_calls"]
+        self.assertEqual(len(result["quarters"]), 13)
+        self.assertEqual(result["quarters"][0]["period"], "2022Q1")
+        self.assertEqual(result["quarters"][0]["turn_count"], 1)
+        self.assertEqual(result["available_sections"], ["prepared_remarks"])
+        self.assertEqual([t["text"] for t in result["excerpts"]], ["Report 0"])
+
+    def test_terminal_company_optional_transcript_failure_is_isolated(self) -> None:
+        class MissingTranscripts(DemoProvider):
+            def get_earnings_call_turns(self, symbol, **kwargs):
+                raise OSError("sensitive provider detail")
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(), provider=MissingTranscripts(), registry=EngineRegistry.discover(),
+        ))
+        status, _, body = app.dispatch("GET", "/api/terminal/company/AAPL?call_section=qa")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"sensitive provider detail", body)
+        doc = json.loads(body)
+        self.assertTrue(doc["kline"]["bars"])
+        self.assertTrue(doc["earnings_calls"]["search_error"])
+        self.assertEqual(doc["earnings_calls"]["excerpts"], [])
+
     def test_terminal_company_trailing_bars_and_indicator_warmup(self) -> None:
         app = self._make_app()
         day = date(2026, 8, 31)
@@ -1352,6 +1533,104 @@ class TestWebTerminal(unittest.TestCase):
                     self.assertEqual(position["currency"], "USD")
                 else:
                     self.assertIsNone(position.get("average_cost"))
+
+    def test_company_ledger_is_redacted_without_reading_private_rows(self) -> None:
+        class PrivateRowsGuard(DemoProvider):
+            def get_transactions(self, **kwargs):
+                reads.append("transactions")
+                return super().get_transactions(**kwargs)
+
+            def get_decisions(self, **kwargs):
+                reads.append("decisions")
+                return super().get_decisions(**kwargs)
+
+        for mode in (PrivacyMode.RESEARCH, PrivacyMode.ANALYTICS):
+            with self.subTest(mode=mode):
+                reads = []
+                app = WebApp(McpContext.build(
+                    config=SlopbergConfig(privacy_mode=mode), provider=PrivateRowsGuard(),
+                    registry=EngineRegistry.discover(),
+                ))
+                status, _, body = app.dispatch("GET", "/api/terminal/company/MSFT")
+                self.assertEqual(status, 200)
+                self.assertEqual(reads, [])
+                self.assertEqual(json.loads(body)["ledger"], {
+                    "status": "redacted", "reason_code": "REQUIRES_PERSONAL_PRIVACY_MODE",
+                    "summary": None, "transactions": [], "decisions": [],
+                })
+                for field in ("transaction_id", "decision_id", "realized_pnl", "buy_count", "sell_count", "total_fees"):
+                    self.assertNotIn(f'"{field}"', body.decode())
+
+    def test_company_ledger_scopes_fifo_and_forward_returns_to_visible_events(self) -> None:
+        monday = date(2025, 1, 6)
+        days = [monday + timedelta(days=i) for i in range(90) if i % 7 < 5]
+        first, next_day, future = days[0], days[1], days[61]
+
+        class LedgerProvider(DemoProvider):
+            # Supply unsorted, mixed-symbol rows even when filters are requested.
+            def get_portfolio_snapshot(self, **kwargs):
+                return None
+
+            def get_transactions(self, **kwargs):
+                return (
+                    TransactionRecord("exit", "MSFT", next_day, close_cutoff(next_day), "sell", 4, 130, 4),
+                    TransactionRecord("z", "nasdaq:msft", first, close_cutoff(first), "buy", 3, 100, 3),
+                    TransactionRecord("a", "MSFT", first, close_cutoff(first), "buy", 2, 120, 4),
+                    TransactionRecord("late", "MSFT", first, close_cutoff(future), "buy", 1, 99),
+                    TransactionRecord("future", "MSFT", future, close_cutoff(first), "sell", 1, 99),
+                    TransactionRecord("other", "AAPL", first, close_cutoff(first), "buy", 1, 99),
+                )
+
+            def get_decisions(self, **kwargs):
+                return tuple(
+                    DecisionEvent(key, key, symbol, "buy", day, close_cutoff(known), "plan", "ma-trend-v1")
+                    for key, symbol, day, known in (
+                        ("second", "MSFT", next_day, next_day), ("first", "msft", first, first),
+                        ("late", "MSFT", first, future), ("future", "MSFT", future, first),
+                        ("other", "AAPL", first, first),
+                    )
+                )
+
+            def get_bars(self, symbol, **kwargs):
+                result = []
+                for i, day in enumerate(days):
+                    price = 100 + (i if symbol == "SPY" else 2 * i)
+                    result.append(Bar(day, price, price, price, price, 10, close_cutoff(day)))
+                return tuple(result)
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL), provider=LedgerProvider(),
+            registry=EngineRegistry.discover(),
+        ))
+
+        def ledger_at(index, symbol="msft"):
+            status, _, body = app.dispatch("GET", f"/api/terminal/company/{symbol}?as_of={days[index]}")
+            self.assertEqual(status, 200)
+            ledger = json.loads(body)["ledger"]
+            self.assertEqual((ledger["status"], ledger["reason_code"]), ("ok", "OK"))
+            return ledger
+
+        early = ledger_at(4)
+        for row in [*early["transactions"], *early["decisions"]]:
+            self.assertTrue(all(value is None for value in row["forward"].values()))
+        ledger = ledger_at(60)
+        fills, decisions, summary = ledger["transactions"], ledger["decisions"], ledger["summary"]
+        self.assertEqual([tx["transaction_id"] for tx in fills], ["exit", "a", "z"])
+        self.assertEqual([d["decision_id"] for d in decisions], ["second", "first"])
+        self.assertEqual({row["symbol"] for row in [*fills, *decisions]}, {"MSFT"})
+        self.assertEqual((summary["buy_count"], summary["sell_count"], summary["total_fees"]), (2, 1, 11))
+        # Sell the entire first lot (303) and one share of the second (122) for 516 net.
+        self.assertEqual((summary["realized_pnl"], summary["remaining_qty"], summary["average_cost"]), (91, 1, 122))
+        self.assertIsNone(fills[0]["forward"]["d60_pct"])
+        for row in (fills[-1], decisions[-1]):
+            self.assertEqual(row["forward"], {
+                "d5_pct": 10, "d5_excess_pct": 5, "d20_pct": 40, "d20_excess_pct": 20,
+                "d60_pct": 120, "d60_excess_pct": 60,
+            })
+        empty = ledger_at(60, "NVDA")
+        self.assertEqual((empty["transactions"], empty["decisions"]), ([], []))
+        self.assertEqual(empty["summary"]["remaining_qty"], 0)
+        self.assertIsNone(empty["summary"]["average_cost"])
 
     def test_http_request_handler_wire_framing(self) -> None:
         app = self._make_app(PrivacyMode.RESEARCH)

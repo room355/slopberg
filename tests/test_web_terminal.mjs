@@ -49,6 +49,7 @@ const root = new Element("main");
 let payload, requestUrl;
 globalThis.fetch = async url => {
   requestUrl = url;
+  if (payload?.status === "invalid_arguments") return { ok: false, status: 400, text: async () => JSON.stringify(payload) };
   return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
 };
 
@@ -88,6 +89,63 @@ for (const mode of ["personal", "analytics"]) {
     else assert.ok(!labels.includes(label) && !row.textContent.includes(value));
   }
 }
+
+payload = {
+  privacy_mode: "analytics",
+  risk_metrics: {
+    beta_rolling_63d: 0.85, beta_rolling_252d: 1.21,
+    upside_beta: 1, upside_days: 138, downside_days: 114,
+    sharpe_ratio: 0.75, sortino_ratio: 0.93, max_drawdown: -0.1,
+  },
+};
+for (const [downside, expected] of [
+  [0.90, "Lower downside sensitivity"], [1.15, "Downside amplification risk"],
+  [1.02, "Balanced sensitivity"], [null, undefined],
+]) {
+  payload.risk_metrics.downside_beta = downside;
+  await renderPortfolioView(root, state.renderGeneration);
+  const card = root.querySelector(".beta-card");
+  assert.deepEqual(card.querySelectorAll("dt").map(dt => dt.textContent), [
+    "63D Beta", "252D Beta", "Upside Beta · 138d", "Downside Beta · 114d",
+    "Sharpe Ratio", "Sortino Ratio", "Max Drawdown",
+  ]);
+  assert.deepEqual(card.querySelectorAll("dd").map(dd => dd.textContent), [
+    "0.85", "1.21", "1.00", downside?.toFixed(2) ?? "—", "0.75", "0.93", "-10.00%",
+  ]);
+  assert.equal(card.querySelector(".beta-asymmetry")?.textContent, expected);
+}
+
+assert.ok(!root.querySelector(".pf-structure-notes"));
+const leverageBadge = { kind: "leveraged_etf", badge_zh: "杠杆损耗", badge_en: "Leveraged" };
+const durationBadge = { kind: "bond_duration", badge_zh: "短久期", badge_en: "Short duration" };
+payload.overview = { positions: [
+  { symbol: "TQQQ", asset_class: "equity_etf", weight: 0.15, structure_badge: leverageBadge },
+  { symbol: "SGOV", asset_class: "bond_etf", weight: 0.05, structure_badge: durationBadge },
+  position,
+] };
+payload.structure_notes = [
+  { ...leverageBadge, symbol: "TQQQ", weight: 0.15, severity: "watch",
+    title_en: "Daily reset", detail_en: "Volatility drag", title_zh: "每日重置", detail_zh: "波动损耗" },
+  { ...durationBadge, symbol: "SGOV", weight: 0.05, severity: "info",
+    title_en: "T-bills", detail_en: "Minimal duration", title_zh: "短期国债", detail_zh: "久期较短" },
+];
+await renderPortfolioView(root, state.renderGeneration);
+const notes = root.querySelector(".pf-structure-notes");
+assert.match(notes.textContent, /TQQQ.*15\.0%.*Daily reset.*Volatility drag.*SGOV.*5\.0%.*T-bills.*Minimal duration/);
+assert.equal(notes.querySelectorAll(".oss-pill-warn").length, 1);
+const holdings = root.querySelector(".holdings-card");
+assert.match(holdings.textContent, /Equity ETF.*Leveraged.*Bond ETF.*Short duration/);
+assert.equal(holdings.querySelectorAll(".oss-pill").length, 2);
+state.locale = "zh-CN";
+payload.risk_metrics.downside_beta = 1.25;
+await renderPortfolioView(root, state.renderGeneration);
+assert.match(root.querySelector(".beta-card").textContent, /上行 Beta.*下行 Beta.*放大风险/);
+assert.match(root.querySelector(".pf-structure-notes").textContent, /每日重置.*波动损耗.*短期国债.*久期较短/);
+assert.match(root.querySelector(".holdings-card").textContent, /杠杆损耗.*短久期/);
+payload.structure_notes = [];
+await renderPortfolioView(root, state.renderGeneration);
+assert.ok(!root.querySelector(".pf-structure-notes"));
+state.locale = "en";
 
 function click(container, label) {
   const button = container.querySelectorAll("button").find(b => b.textContent === label);
@@ -148,6 +206,72 @@ checkSpotlight("lq-forward");
 click(root, "Next →");
 checkSpotlight("lq-balance");
 
+payload = { symbol: "AAA", earnings_calls: {
+  quarters: [{ period: "2026Q2" }, { period: "2026Q3" }],
+  available_sections: ["prepared_remarks", "qa"],
+  excerpts: [{ period: "2026Q3", speaker: "CFO", section: "Q&A", text: "Margin expanded." }],
+} };
+await renderCompanyView(root, state.renderGeneration, "AAA");
+const callForm = () => root.querySelector('[data-guide-target="co-calls"]').querySelector("form");
+const callParams = () => new URL(requestUrl, "http://localhost").searchParams;
+const callChange = async (name, value) => {
+  const control = callForm().querySelector('[name="' + name + '"]');
+  control.value = value;
+  control.dispatchEvent(new Event("change"));
+  await new Promise(resolve => setImmediate(resolve));
+};
+assert.match(callForm().textContent, /All Quarters.*2026Q3.*All Sections.*Prepared Remarks.*Q&A/);
+await callChange("call_quarter", "2026Q3");
+assert.equal(state.companyTab, "calls");
+assert.equal(callParams().get("call_quarter"), "2026Q3");
+assert.equal(callParams().has("call_query"), false);
+await callChange("call_section", "qa");
+assert.equal(callParams().get("call_section"), "qa");
+assert.equal(callParams().get("call_quarter"), "2026Q3");
+assert.equal(callParams().has("call_query"), false);
+callForm().querySelector("input").value = " margin ";
+callForm().dispatchEvent(new Event("submit"));
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(callParams().get("call_query"), "margin");
+assert.equal(callParams().get("call_quarter"), "2026Q3");
+assert.equal(callParams().get("call_section"), "qa");
+assert.match(root.textContent, /CFO.*Q&A.*Margin expanded/);
+click(callForm(), "Reset");
+await new Promise(resolve => setImmediate(resolve));
+assert.doesNotMatch(requestUrl, /call_/);
+const beforeRejectedQuery = payload;
+payload = { status: "invalid_arguments", reason_code: "INVALID_QUERY", warnings: ["Invalid search"] };
+callForm().querySelector("input").value = '" "';
+callForm().dispatchEvent(new Event("submit"));
+await new Promise(resolve => setImmediate(resolve));
+assert.match(root.textContent, /Invalid search/);
+payload = beforeRejectedQuery;
+click(root, "Reset");
+await new Promise(resolve => setImmediate(resolve));
+assert.doesNotMatch(requestUrl, /call_/);
+callForm().querySelector("input").value = "margin";
+await callChange("call_quarter", "2026Q2");
+await callChange("call_section", "prepared_remarks");
+assert.equal(callParams().get("call_query"), "margin");
+state.onNavigate = route => renderCompanyView(root, ++state.renderGeneration, route.split("/")[1]);
+const companySwitcher = root.querySelector(".co-switcher").querySelector("select");
+companySwitcher.value = "BBB";
+companySwitcher.dispatchEvent(new Event("change"));
+await new Promise(resolve => setImmediate(resolve));
+assert.match(requestUrl, /company\/BBB/);
+assert.doesNotMatch(requestUrl, /call_/);
+assert.deepEqual([state.companyCallQuery, state.companyCallQuarter, state.companyCallSection], ["", "", ""]);
+state.onNavigate = null;
+state.locale = "zh-CN";
+payload.earnings_calls.excerpts = [];
+payload.earnings_calls.active_filters = { query: "", quarter: "2026Q3", section: "qa" };
+await renderCompanyView(root, state.renderGeneration, "AAA");
+assert.match(callForm().textContent, /全部季度.*全部分段.*管理层发言.*问答环节/);
+assert.deepEqual(callForm().querySelectorAll("select").map(s => s.value), ["2026Q3", "qa"]);
+assert.match(root.textContent, /暂无匹配的电话会记录/);
+assert.doesNotMatch(root.textContent, /电话会 JSON 导入指引/);
+state.locale = "en";
+
 state.companyTab = "calls";
 payload = { symbol: "AAA" };
 await renderCompanyView(root, state.renderGeneration, "AAA");
@@ -162,6 +286,11 @@ state.companyTab = "overview";
 await renderCompanyView(root, state.renderGeneration, "AAA");
 root.querySelector("[data-guide-start]").click();
 checkSpotlight("co-calls");
+click(root, "Next →");
+checkSpotlight("co-ledger");
+assert.equal(state.companyTab, "ledger");
+assert.equal(root.querySelector('[id="co-tabs"]').querySelector('[aria-current="page"]').textContent, "Ledger");
+click(root, "Done");
 
 const bars = Array.from({ length: 260 }, (_, i) => ({
   date: new Date(Date.UTC(2025, 0, 1 + i)).toISOString().slice(0, 10),
@@ -278,6 +407,52 @@ for (const [mode, cost] of [["research", 20], ["analytics", 20], ["personal", 0]
   await renderCompanyView(root, state.renderGeneration, "AAA");
   assert.doesNotMatch(root.querySelector('[data-guide-target="co-kline"]').textContent, /Avg/);
 }
+
+// The company tab must stay private even if stale private rows reach a non-personal view.
+const companyLedger = {
+  status: "ok", reason_code: "OK",
+  summary: { buy_count: 3, sell_count: 1, remaining_qty: 4.5, average_cost: 21, realized_pnl: -123, total_fees: 7 },
+  transactions: [{
+    symbol: "AAA", action: "sell", trade_date: "2025-02-04", price: 30, quantity: 1, fees: 2, currency: "EUR",
+    forward: { d5_pct: 7, d5_excess_pct: 5, d20_pct: -4 }, note: "Private sale",
+  }],
+  decisions: [{
+    symbol: "AAA", side: "trim", as_of: "2025-02-03", decision: "plan", engine_id: "trend",
+    forward: { d5_pct: 12, d5_excess_pct: 9 }, note: "Private plan",
+  }],
+};
+state.companyTab = "overview";
+payload = { symbol: "AAA", privacy_mode: "personal", ledger: companyLedger };
+await renderCompanyView(root, state.renderGeneration, "AAA");
+const companyTabs = root.querySelector('[id="co-tabs"]').querySelectorAll("a");
+assert.equal(companyTabs.length, 5);
+assert.equal(companyTabs.at(-1).textContent, "Ledger");
+assert.doesNotMatch(root.textContent, /Private sale/);
+companyTabs.at(-1).click();
+const ledgerPanel = root.querySelector('[data-guide-target="co-ledger"]');
+assert.match(ledgerPanel.querySelector(".oss-kpis-4").textContent, /3 \/ 1.*4\.50.*EUR 21\.00.*-EUR 123\.00.*EUR 7\.00/);
+const [executions, journal] = ledgerPanel.querySelectorAll("table");
+assert.match(executions.querySelector("thead").textContent, /\+5D\+20D\+60D/);
+assert.match(executions.querySelector("tbody").textContent, /Sell.*\+7\.00%.*vs SPY \+5\.00%.*-4\.00%.*—.*Private sale/);
+assert.match(journal.querySelector("tbody").textContent, /Trim.*trend.*plan.*\+12\.00%.*vs SPY \+9\.00%.*Private plan/);
+for (const mode of ["research", "analytics"]) {
+  payload.privacy_mode = mode;
+  await renderCompanyView(root, state.renderGeneration, "AAA");
+  const blocked = root.querySelector('[data-guide-target="co-ledger"]');
+  assert.match(blocked.textContent, /personal/);
+  assert.doesNotMatch(blocked.textContent, /Private|\d/);
+  assert.ok(!blocked.querySelector("table") && !blocked.querySelector(".oss-kpi"));
+}
+payload = { symbol: "AAA", privacy_mode: "personal", ledger: { ...companyLedger, transactions: [], decisions: [] } };
+await renderCompanyView(root, state.renderGeneration, "AAA");
+assert.match(root.textContent, /No trades or decisions/);
+assert.ok(!root.querySelector("table"));
+payload.ledger.decisions = companyLedger.decisions;
+state.locale = "zh-CN";
+await renderCompanyView(root, state.renderGeneration, "AAA");
+assert.equal(root.querySelector('[id="co-tabs"]').querySelector('[aria-current="page"]').textContent, "台账");
+assert.match(root.textContent, /暂无成交记录.*决策日志.*Private plan/);
+state.locale = "en";
 
 const elements = new Map();
 function byId(id) {

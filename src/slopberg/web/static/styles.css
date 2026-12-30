@@ -2983,6 +2983,16 @@ dialog>header h2 {
   padding:6px 10px;
   font:13px var(--num);
 }
+.co-call-filters {
+  margin-bottom:12px;
+}
+.co-call-filters input {
+  flex:1 1 260px;
+  min-width:0;
+}
+.co-call-filters select {
+  max-width:100%;
+}
 .live-board {
   display:grid;
   gap:16px;
@@ -3001,6 +3011,24 @@ dialog>header h2 {
   align-items:center;
   flex:none;
 }
+.portfolio-page .beta-card dl div { padding:4px 0; }
+.beta-card .beta-asymmetry {
+  margin-top:6px;
+  font-size:12px;
+}
+.beta-card .beta-asymmetry[data-severity="watch"] { color:var(--amber-bright); }
+.portfolio-page .allocation-card {
+  display:flex;
+  flex-direction:column;
+}
+.portfolio-page .allocation-layout { flex:1; }
+.pf-structure-notes .bond-exposures li {
+  align-items:baseline;
+  overflow-wrap:anywhere;
+}
+.pf-structure-notes .oss-pill { justify-self:start; }
+.pf-structure-notes strong { color:var(--ink); }
+.holdings-card .oss-pill { margin-left:6px; }
 .mr-page,.macro-page,.liquidity-panel {
   container:monitor / inline-size;
 }
@@ -3199,6 +3227,10 @@ dialog>header h2 {
   flex-wrap:wrap;
 }
 
+.co-ledger { scroll-margin-top:var(--co-offset); }
+.co-ledger .oss-kpi small { color:var(--muted);font:13px var(--num); }
+#co-tabs { flex-wrap:wrap; }
+#co-tabs a { white-space:nowrap; }
 .trades-page { min-width:0; }
 .trades-page .trade-review-head h2 { margin:0; }
 .trades-page .trade-review-help { margin:0;padding-top:0;line-height:1.5; }

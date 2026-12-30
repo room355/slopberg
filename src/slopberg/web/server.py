@@ -550,6 +550,8 @@ class WebApp:
                 include_comparisons=_parse_bool(query, "include_comparisons", True),
                 bars_limit=_parse_int(query, "bars_limit", DEFAULT_COMPANY_BARS, minimum=20, maximum=400),
                 call_query=_first(query, "call_query"),
+                call_quarter=_first(query, "call_quarter"),
+                call_section=_first(query, "call_section"),
             )
             return self._json_response(code, payload)
 

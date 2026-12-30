@@ -10,10 +10,11 @@ import json
 from math import isfinite, prod, sqrt
 import os
 from pathlib import Path
+import re
 from statistics import fmean, stdev
 from typing import Any, Callable, Mapping, Sequence
 
-from slopberg.core.instruments import normalize_symbol
+from slopberg.core.instruments import AssetClass, Instrument, normalize_symbol
 from slopberg.core.pit import (
     SECTOR_ETFS, Bar, MacroPoint, MarketRiskSnapshot, close_cutoff, filter_causal_bars, is_visible,
     parse_instant, parse_iso_date,
@@ -206,6 +207,58 @@ def _rolling_wilder_rsi(values: Sequence[float], period: int = 14) -> list[float
     return out
 
 
+def _calc_ols_beta(
+    port_rets: Sequence[float], bench_rets: Sequence[float], *, min_obs: int,
+) -> float | None:
+    """OLS slope with an intercept, for paired daily returns in decimal units."""
+    if len(bench_rets) < min_obs:
+        return None
+    mean_b, mean_p = fmean(bench_rets), fmean(port_rets)
+    var_b = fmean((b - mean_b) ** 2 for b in bench_rets)
+    if var_b <= 1e-12:
+        return None
+    cov = fmean((p - mean_p) * (b - mean_b) for p, b in zip(port_rets, bench_rets, strict=True))
+    return cov / var_b
+
+
+def _portfolio_betas(points: Sequence[Mapping[str, Any]]) -> dict[str, float | int | None]:
+    # Strictly consecutive benchmark-aligned beta (reset on any missing benchmark observation)
+    bench_daily: list[float] = []
+    port_aligned: list[float] = []
+    prev_b: float | None = None
+    for pt in points:
+        b_cum = pt.get("benchmark_cumulative_return_pct")
+        p_ret = pt.get("daily_return_pct")
+        if _is_finite_number(b_cum):
+            b_lvl = 1.0 + float(b_cum) / 100.0
+            if prev_b is not None and prev_b > 0 and _is_finite_number(p_ret):
+                bench_daily.append(b_lvl / prev_b - 1.0)
+                port_aligned.append(float(p_ret) / 100.0)
+            prev_b = b_lvl
+        else:
+            prev_b = None
+
+    beta_vs_bench = _calc_ols_beta(port_aligned, bench_daily, min_obs=15)
+    up_port, up_bench, down_port, down_bench = [], [], [], []
+    for p, b in zip(port_aligned, bench_daily):
+        if b > 0:
+            up_port.append(p)
+            up_bench.append(b)
+        elif b < 0:
+            down_port.append(p)
+            down_bench.append(b)
+
+    return {
+        "beta_vs_benchmark": round(beta_vs_bench, 2) if beta_vs_bench is not None else None,
+        "beta_rolling_63d": _calc_ols_beta(port_aligned[-63:], bench_daily[-63:], min_obs=63),
+        "beta_rolling_252d": _calc_ols_beta(port_aligned[-252:], bench_daily[-252:], min_obs=252),
+        "upside_beta": _calc_ols_beta(up_port, up_bench, min_obs=10),
+        "downside_beta": _calc_ols_beta(down_port, down_bench, min_obs=10),
+        "upside_days": len(up_bench),
+        "downside_days": len(down_bench),
+    }
+
+
 def _compute_portfolio_risk_metrics(
     points: Sequence[Mapping[str, Any]],
     *,
@@ -214,8 +267,10 @@ def _compute_portfolio_risk_metrics(
     rf_label_en: str,
     rf_source: str,
 ) -> dict[str, Any]:
+    betas = _portfolio_betas(points)
     if len(points) < 20:
         return {
+            **betas,
             "status": "insufficient_history",
             "observations": len(points),
             "minimum_observations": 20,
@@ -232,6 +287,7 @@ def _compute_portfolio_risk_metrics(
     ]
     if len(daily_rets) < 15:
         return {
+            **betas,
             "status": "insufficient_history",
             "observations": len(daily_rets),
             "minimum_observations": 15,
@@ -289,31 +345,6 @@ def _compute_portfolio_risk_metrics(
                 recovered_date = str(pt["as_of"])
                 break
 
-    # Strictly consecutive benchmark-aligned beta (reset on any missing benchmark observation)
-    bench_daily: list[float] = []
-    port_aligned: list[float] = []
-    prev_b: float | None = None
-    for pt in points:
-        b_cum = pt.get("benchmark_cumulative_return_pct")
-        p_ret = pt.get("daily_return_pct")
-        if _is_finite_number(b_cum):
-            b_lvl = 1.0 + float(b_cum) / 100.0
-            if prev_b is not None and prev_b > 0 and _is_finite_number(p_ret):
-                bench_daily.append(b_lvl / prev_b - 1.0)
-                port_aligned.append(float(p_ret) / 100.0)
-            prev_b = b_lvl
-        else:
-            prev_b = None
-
-    beta_vs_bench: float | None = None
-    if len(bench_daily) >= 15:
-        mean_b = fmean(bench_daily)
-        mean_p = fmean(port_aligned)
-        var_b = fmean((b - mean_b) ** 2 for b in bench_daily)
-        if var_b > 1e-12:
-            cov = fmean((p - mean_p) * (b - mean_b) for p, b in zip(port_aligned, bench_daily))
-            beta_vs_bench = round(cov / var_b, 2)
-
     return {
         "status": "available",
         "observations": len(daily_rets),
@@ -323,7 +354,7 @@ def _compute_portfolio_risk_metrics(
         "annualized_volatility": round(ann_vol, 6),
         "sharpe_ratio": round(sharpe, 2) if sharpe is not None else None,
         "sortino_ratio": round(sortino, 2) if sortino is not None else None,
-        "beta_vs_benchmark": beta_vs_bench,
+        **betas,
         "max_drawdown": round(max_dd, 6),
         "peak_date": dd_peak_day,
         "trough_date": dd_trough_day,
@@ -939,6 +970,87 @@ def _sanitize_live_sessions(raw: Any, resolved_day: date) -> list[dict[str, Any]
     return out
 
 
+_LEVERAGED_ETFS = frozenset({
+    "TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "SPXL", "SPXU", "QLD", "QID",
+    "SSO", "SDS", "NVDL", "TSLL", "TMF", "TMV",
+})
+_BOND_BUCKETS = {
+    "TLT": "long", "EDV": "long", "ZROZ": "long",
+    "IEF": "intermediate", "LQD": "credit", "HYG": "credit",
+    "SHY": "short", "SGOV": "short", "BIL": "short",
+}
+
+
+def _metadata_number(raw: str | None) -> float | None:
+    """Catalog metadata values are strings even for numeric JSON inputs."""
+    if raw is None:
+        return None
+    try:
+        return _as_float(float(raw))
+    except ValueError:
+        return None
+
+
+def _structure_notes(inst: Instrument, weight: float) -> list[dict[str, Any]]:
+    notes: list[dict[str, Any]] = []
+    metadata = inst.metadata_dict
+    factor = _metadata_number(metadata.get("leverage_factor"))
+    if (
+        inst.asset_class is AssetClass.LEVERAGED_ETF
+        or inst.symbol in _LEVERAGED_ETFS
+        or str(metadata.get("leveraged", "")).strip().lower() in {"true", "1", "yes"}
+        or (factor is not None and (factor < 0 or factor > 1))
+    ):
+        notes.append({
+            "symbol": inst.symbol, "kind": "leveraged_etf", "severity": "watch", "weight": weight,
+            "badge_zh": "杠杆损耗", "badge_en": "Leveraged",
+            "title_zh": "每日重置与波动损耗", "title_en": "Daily reset and volatility drag",
+            "detail_zh": "杠杆或反向 ETF 每日重置敞口，震荡行情下的复利效应可能使多日回报低于目标倍数对应的回报。",
+            "detail_en": "Daily resets can erode returns in volatile markets. Multi-day returns may differ from the daily target multiple.",
+        })
+
+    bucket = _BOND_BUCKETS.get(inst.symbol)
+    # A catalog may classify Treasury bills as cash equivalents or leave a ticker unclassified.
+    if inst.asset_class is not AssetClass.BOND_ETF and not (
+        bucket and inst.asset_class in (AssetClass.CASH_EQUIVALENT, AssetClass.OTHER)
+    ):
+        return notes
+
+    years = _metadata_number(metadata.get("duration_years"))
+    prefix_zh = prefix_en = ""
+    if years is not None and years >= 0:
+        bucket = "long" if years >= 10 else "short" if years <= 3 else "intermediate"
+        prefix_zh = f"有效久期 {years:g} 年。"
+        prefix_en = f"Effective duration is {years:g} years. "
+    if bucket == "long":
+        badge_zh, badge_en = "长久期", "Long duration"
+        if _BOND_BUCKETS.get(inst.symbol) == "long":
+            detail_zh = "对 10–30 年期美债收益率较敏感，长端收益率上升时价格可能明显下跌。"
+            detail_en = "High sensitivity to 10–30 year Treasury yields can magnify losses when long rates rise."
+        else:
+            detail_zh = "久期较长，收益率上升时价格可能明显下跌。"
+            detail_en = "Long duration can magnify price declines when yields rise."
+    elif bucket == "short":
+        badge_zh, badge_en = "短久期", "Short duration"
+        detail_zh = "久期较短，收益率变化对价格的影响通常较小。"
+        detail_en = "Short duration generally limits price changes as yields move."
+    else:
+        badge_zh, badge_en = "利率敏感", "Rate sensitive"
+        detail_zh = "收益率上升通常会压低债券价格，久期越长影响越大。"
+        detail_en = "Rising yields typically lower bond prices, with larger moves at longer durations."
+        if bucket == "credit":
+            detail_zh += "信用利差扩大也可能压低价格。"
+            detail_en += " Widening credit spreads can also lower prices."
+    notes.append({
+        "symbol": inst.symbol, "kind": "bond_duration", "weight": weight,
+        "severity": "watch" if bucket == "long" else "info",
+        "badge_zh": badge_zh, "badge_en": badge_en,
+        "title_zh": "债券久期与利率风险", "title_en": "Bond duration and rate risk",
+        "detail_zh": prefix_zh + detail_zh, "detail_en": prefix_en + detail_en,
+    })
+    return notes
+
+
 def build_portfolio_view(
     ctx: McpContext,
     call_mcp: CallMcpFn,
@@ -1012,13 +1124,17 @@ def build_portfolio_view(
 
     cycle_weights: dict[str, float] = {}
     enriched_positions: list[dict[str, Any]] = []
+    structure_notes: list[dict[str, Any]] = []
     held_symbols: list[str] = []
     for pos in positions:
         sym = pos["symbol"]
         held_symbols.append(sym)
         inst = catalog.resolve(sym, as_of=resolved_as_of)
         bucket = inst.cycle_bucket.value
-        cycle_weights[bucket] = round(cycle_weights.get(bucket, 0.0) + float(pos.get("weight") or 0.0), 6)
+        weight = float(pos.get("weight") or 0.0)
+        cycle_weights[bucket] = round(cycle_weights.get(bucket, 0.0) + weight, 6)
+        notes = _structure_notes(inst, weight)
+        structure_notes.extend(notes)
         tk_args: dict[str, Any] = {
             "view": "ticker",
             "symbol": sym,
@@ -1029,15 +1145,17 @@ def build_portfolio_view(
             tk_args["as_of"] = as_of
         tk_env = call_mcp("get_research", tk_args)
         tk_data = tk_env.get("data") or {}
-        enriched_positions.append(
-            {
-                **pos,
-                "name": inst.name or sym,
-                "cycle_bucket": bucket,
-                "valuation": tk_data.get("valuation"),
-                "latest_bar": tk_data.get("latest_bar"),
-            }
-        )
+        enriched = {
+            **pos,
+            "name": inst.name or sym,
+            "cycle_bucket": bucket,
+            "valuation": tk_data.get("valuation"),
+            "latest_bar": tk_data.get("latest_bar"),
+        }
+        if notes:
+            # Leveraged bond funds can have both notes. Show the daily reset badge first.
+            enriched["structure_badge"] = {k: notes[0][k] for k in ("kind", "badge_zh", "badge_en")}
+        enriched_positions.append(enriched)
 
     # Batch post-close risk scan in <=25 symbol chunks to respect MCP's 25-symbol scan cap
     risk_evals: list[dict[str, Any]] = []
@@ -1084,6 +1202,7 @@ def build_portfolio_view(
         "engine_id": active_engine_id,
         "overview": {**ov_data, "positions": enriched_positions},
         "cycle_weights": dict(sorted(cycle_weights.items(), key=lambda kv: -kv[1])),
+        "structure_notes": structure_notes,
         "risk_metrics": risk_metrics,
         "history": hist_points,
         "risk_review": {
@@ -1121,7 +1240,9 @@ def _annual_returns(points: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
     return rows
 
 
-def _realized_by_symbol(transactions: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _realized_by_symbol(
+    transactions: Sequence[Mapping[str, Any]], *, include_average_cost: bool = False,
+) -> list[dict[str, Any]]:
     """Match chronological fills to FIFO lots, retaining the full precision of partial lots."""
     by_symbol: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for tx in transactions:
@@ -1166,6 +1287,10 @@ def _realized_by_symbol(transactions: Sequence[Mapping[str, Any]]) -> list[dict[
             "realized_pnl": round(pnl, 8), "realized_pnl_pct": round(pnl / cost * 100, 6) if cost > 0 else None,
             "total_fees": round(total_fees, 8), "status": "open" if remaining > 1e-9 else "closed",
         })
+        if include_average_cost:
+            rows[-1]["average_cost"] = (
+                round(sum(qty * basis for qty, basis in lots) / remaining, 8) if remaining > 1e-9 else None
+            )
     return sorted(rows, key=lambda row: (-abs(row["realized_pnl"]), row["symbol"]))
 
 
@@ -1179,7 +1304,7 @@ def _forward_returns(
     day: date,
     side: str,
     price: float | None = None,
-    decision: bool = False,
+    excess_horizons: tuple[int, ...] = _FORWARD_HORIZONS,
 ) -> dict[str, float | None]:
     """Measure trade timing against SPY over the exact same pair of sessions."""
     forward: dict[str, float | None] = {}
@@ -1187,7 +1312,7 @@ def _forward_returns(
     sign = -1 if side in ("sell", "trim") else 1
     for h in _FORWARD_HORIZONS:
         forward[f"d{h}_pct"] = None
-        if not decision or h == 20:
+        if h in excess_horizons:
             forward[f"d{h}_excess_pct"] = None
         if idx + h >= len(bars) or side not in ("buy", "sell", "trim"):
             continue
@@ -1197,7 +1322,7 @@ def _forward_returns(
         if not isfinite(timing):
             continue
         forward[f"d{h}_pct"] = round(timing, 6)
-        if decision and h != 20:
+        if h not in excess_horizons:
             continue
         start_spy, end_spy = spy.get(anchor.date), spy.get(end.date)
         if start_spy and end_spy:
@@ -1211,6 +1336,8 @@ def _attach_forward_returns(
     transactions: Sequence[dict[str, Any]],
     decisions: Sequence[dict[str, Any]],
     as_of: date,
+    *,
+    decision_excess_horizons: tuple[int, ...] = (20,),
 ) -> None:
     """Load each symbol once, bounded by its earliest visible event and the requested close."""
     starts: dict[str, date] = {}
@@ -1236,7 +1363,8 @@ def _attach_forward_returns(
         )
     for event in decisions:
         event["forward"] = _forward_returns(
-            prices[event["symbol"]], spy, day=parse_iso_date(event["as_of"]), side=event["side"], decision=True,
+            prices[event["symbol"]], spy, day=parse_iso_date(event["as_of"]), side=event["side"],
+            excess_horizons=decision_excess_horizons,
         )
 
 
@@ -1345,6 +1473,121 @@ def build_trades_view(
     }
 
 
+def _company_ledger(ctx: McpContext, call_mcp: CallMcpFn, symbol: str, as_of: str) -> dict[str, Any]:
+    if ctx.privacy_mode is not PrivacyMode.PERSONAL:
+        return {
+            "status": "redacted", "reason_code": "REQUIRES_PERSONAL_PRIVACY_MODE",
+            "summary": None, "transactions": [], "decisions": [],
+        }
+
+    # Both tools independently check the requested symbol, session and knowledge
+    # cutoff. Never compute a FIFO balance from an incomplete set of pages.
+    tx_env, fills, tx_truncated = _call_mcp_all_pages(
+        call_mcp, "get_portfolio", {"view": "transactions", "symbol": symbol, "as_of": as_of},
+        list_key="transactions",
+    )
+    dec_env, decisions, dec_truncated = _call_mcp_all_pages(
+        call_mcp, "get_events", {"event_types": ["decisions"], "symbols": [symbol], "as_of": as_of},
+        list_key="events", page_limit=100,
+    )
+    if tx_truncated or dec_truncated or any(env.get("status") not in ("ok", "empty") for env in (tx_env, dec_env)):
+        return {
+            "status": "unavailable", "reason_code": "INCOMPLETE_LEDGER",
+            "summary": None, "transactions": [], "decisions": [],
+        }
+
+    # MCP filters on canonical symbols but can retain a provider's exchange prefix.
+    # Merge aliases before matching lots, preserving broker order on timestamp ties.
+    for rows, date_key in ((fills, "trade_date"), (decisions, "as_of")):
+        for row in rows:
+            row["symbol"] = normalize_symbol(row["symbol"])
+        rows.sort(key=lambda row: (row[date_key], row["known_at"]))
+    realized = _realized_by_symbol(fills, include_average_cost=True)
+    summary = realized[0] if realized else {
+        "symbol": symbol, "buy_count": 0, "sell_count": 0, "remaining_qty": 0,
+        "average_cost": None, "realized_pnl": 0, "total_fees": 0,
+    }
+    _attach_forward_returns(ctx, fills, decisions, parse_iso_date(as_of), decision_excess_horizons=_FORWARD_HORIZONS)
+    return {
+        "status": "ok", "reason_code": "OK", "summary": summary,
+        "transactions": list(reversed(fills)), "decisions": list(reversed(decisions)),
+    }
+
+
+_CALL_QUARTER = re.compile(r"[0-9]{4}Q[1-4]")
+_CALL_SECTIONS = {"prepared_remarks": "prepared_remarks", "qa": "Q&A", "operator": "operator"}
+
+
+def _company_earnings_calls(
+    ctx: McpContext, symbol: str, as_of: date, *, query: str | None, quarter: str | None, section: str | None,
+) -> dict[str, Any]:
+    quarter = (quarter or "").strip().upper()
+    section = (section or "").strip().lower()
+    if section == "q&a":
+        section = "qa"
+    if quarter and not _CALL_QUARTER.fullmatch(quarter):
+        raise ValueError("call_quarter must be a quarter such as 2026Q3.")
+    if section and section not in _CALL_SECTIONS:
+        raise ValueError("call_section must be prepared_remarks, qa or operator.")
+
+    # Match the evidence tool's quoted-phrase and case-insensitive keyword search.
+    query = (query or "").strip()
+    if len(query) > 120:
+        raise ValueError("call_query must be at most 120 characters.")
+    terms = [t.strip('"').strip().lower() for t in re.findall(r'"[^"]+"|\S+', query) if t.strip('"').strip()]
+    if query and not terms:
+        raise ValueError("call_query must contain at least one non-empty search term.")
+
+    # The evidence tool windows the latest 12 quarters before filtering. Use
+    # visible provider turns so older quarters remain selectable and searchable.
+    cutoff = close_cutoff(as_of)
+    search_error = None
+    try:
+        turns = ctx.provider.get_earnings_call_turns(symbol, as_of=as_of, cutoff_instant=cutoff)
+    except (OSError, RuntimeError, ValueError):
+        # An optional transcript source must not block the rest of company research.
+        turns = ()
+        search_error = "EARNINGS_CALLS_UNAVAILABLE"
+    quarters: dict[str, dict[str, Any]] = {}
+    sections: set[str] = set()
+    excerpts: deque[dict[str, Any]] = deque(maxlen=None if quarter else (20 if query else 12))
+    total = 0
+    for turn in sorted(turns, key=lambda t: (t.event_time, t.turn_index)):
+        if turn.symbol != symbol or turn.event_time > cutoff or turn.known_at > cutoff:
+            continue
+        sections.add(turn.section)
+        period = turn.period.strip().upper()
+        if period not in quarters:
+            quarters[period] = {
+                "period": period, "event_time": turn.event_time.isoformat(),
+                "known_at": turn.known_at.isoformat(), "turn_count": 0,
+                "sections": dict.fromkeys(_CALL_SECTIONS.values(), 0),
+            }
+        row = quarters[period]
+        row["turn_count"] += 1
+        row["sections"][turn.section] += 1
+        row["known_at"] = max(row["known_at"], turn.known_at.isoformat())
+        if (quarter and period != quarter) or (section and turn.section != _CALL_SECTIONS[section]):
+            continue
+        text = turn.text.lower() if terms else ""
+        matches = [term for term in terms if term in text]
+        if terms and not matches:
+            continue
+        total += 1
+        excerpts.append({
+            "symbol": symbol, "period": period, "event_time": turn.event_time.isoformat(),
+            "known_at": turn.known_at.isoformat(), "section": turn.section, "turn_index": turn.turn_index,
+            "speaker": turn.speaker, "role": turn.role, "text": turn.text, "matched_terms": matches,
+        })
+    return {
+        # Keep nonstandard archive labels searchable but never offer an invalid filter.
+        "quarters": [quarters[key] for key in sorted(quarters) if _CALL_QUARTER.fullmatch(key)],
+        "available_sections": [key for key, name in _CALL_SECTIONS.items() if name in sections],
+        "active_filters": {"query": query, "quarter": quarter, "section": section},
+        "query": query, "excerpts": list(excerpts), "total_count": total, "search_error": search_error,
+    }
+
+
 def build_company_view(
     ctx: McpContext,
     call_mcp: CallMcpFn,
@@ -1356,6 +1599,8 @@ def build_company_view(
     include_comparisons: bool = True,
     bars_limit: int = DEFAULT_COMPANY_BARS,
     call_query: str | None = None,
+    call_quarter: str | None = None,
+    call_section: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     canonical = normalize_symbol(symbol)
     res_args: dict[str, Any] = {
@@ -1373,6 +1618,8 @@ def build_company_view(
     if research_env.get("status") == "unavailable":
         return 503, research_env
 
+    # Pin all secondary reads to the session resolved by ticker research.
+    as_of = research_env["as_of"]
     research_data = dict(research_env.get("data") or {})
     # Ticker research omits the unit cost. Use the same dated portfolio snapshot
     # as the holdings view, requesting the position only for a personal ledger.
@@ -1382,10 +1629,9 @@ def build_company_view(
         ov_args: dict[str, Any] = {
             "view": "overview",
             "symbol": canonical,
+            "as_of": as_of,
             "fields": ["currency", "positions"] if personal else ["currency"],
         }
-        if as_of:
-            ov_args["as_of"] = as_of
         overview = call_mcp("get_portfolio", ov_args).get("data") or {}
         position = dict(pos)
         if overview.get("currency"):
@@ -1399,13 +1645,11 @@ def build_company_view(
             position.pop("average_cost", None)
         research_data["position"] = position
 
-    ts_args: dict[str, Any] = {"dataset": "prices", "symbols": [canonical], "interval": "1d"}
-    fund_args: dict[str, Any] = {"symbols": [canonical], "period_type": "all", "periods": 8, "limit": 16}
-    q_args: dict[str, Any] = {"mode": "quarters", "symbol": canonical, "max_quarters": 4, "limit": 8}
-    if as_of:
-        ts_args["as_of"] = as_of
-        fund_args["as_of"] = as_of
-        q_args["as_of"] = as_of
+    ts_args = {"dataset": "prices", "symbols": [canonical], "interval": "1d", "as_of": as_of}
+    fund_args = {"symbols": [canonical], "period_type": "all", "periods": 8, "limit": 16, "as_of": as_of}
+    calls = _company_earnings_calls(
+        ctx, canonical, parse_iso_date(as_of), query=call_query, quarter=call_quarter, section=call_section,
+    )
 
     # Wilder smoothing carries information from the entire visible series.
     # Apply the display limit only after computing the indicators.
@@ -1430,33 +1674,6 @@ def build_company_view(
     ]
 
     funds_env = call_mcp("get_fundamentals", fund_args)
-    calls_q_env = call_mcp("get_earnings_call_evidence", q_args)
-
-    call_excerpts: list[dict[str, Any]] = []
-    search_error: str | None = None
-    if call_query and call_query.strip():
-        search_args: dict[str, Any] = {
-            "mode": "search",
-            "symbol": canonical,
-            "query": call_query.strip(),
-            "max_quarters": 4,
-            "limit": 20,
-        }
-        if as_of:
-            search_args["as_of"] = as_of
-        s_env = call_mcp("get_earnings_call_evidence", search_args)
-        if s_env.get("status") == "invalid_arguments":
-            return 400, s_env
-        if s_env.get("status") not in ("ok", "partial"):
-            search_error = "; ".join(s_env.get("warnings") or [str(s_env.get("reason_code") or "SEARCH_ERROR")])
-        else:
-            call_excerpts = (s_env.get("data") or {}).get("hits") or []
-    else:
-        turns_args: dict[str, Any] = {"mode": "turns", "symbol": canonical, "max_quarters": 2, "limit": 12}
-        if as_of:
-            turns_args["as_of"] = as_of
-        t_env = call_mcp("get_earnings_call_evidence", turns_args)
-        call_excerpts = (t_env.get("data") or {}).get("turns") or []
 
     latest_ind = enriched_bars[-1] if enriched_bars else {}
     return 200, {
@@ -1467,6 +1684,7 @@ def build_company_view(
         "privacy_mode": ctx.privacy_mode.value,
         "symbol": canonical,
         "research": research_data,
+        "ledger": _company_ledger(ctx, call_mcp, canonical, as_of),
         "kline": {
             "bars": enriched_bars,
             "truncated": bool(raw_bars_data.get("truncated")),
@@ -1480,12 +1698,7 @@ def build_company_view(
             },
         },
         "fundamentals": (funds_env.get("data") or {}).get("records") or [],
-        "earnings_calls": {
-            "quarters": (calls_q_env.get("data") or {}).get("quarters") or [],
-            "query": call_query or "",
-            "excerpts": call_excerpts,
-            "search_error": search_error,
-        },
+        "earnings_calls": calls,
     }
 
 

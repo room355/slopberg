@@ -25,6 +25,30 @@ import {
 } from "./core.js";
 import { createGuideTrigger, wrapWithGuide } from "./guide.js";
 
+function betaMetric(label, value, days) {
+  return el("div", {},
+    el("dt", {}, label, Number.isFinite(days) && el("small", {}, pick(` · ${days} 天`, ` · ${days}d`))),
+    el("dd", {}, fmtNum(value)),
+  );
+}
+
+function betaAsymmetry(upside, downside) {
+  if (!Number.isFinite(upside) || !Number.isFinite(downside)) return null;
+  const watch = downside >= upside + 0.15;
+  const note = watch
+    ? pick("下行波动有放大风险", "Downside amplification risk")
+    : downside <= upside - 0.10
+      ? pick("下行敏感度较低", "Lower downside sensitivity")
+      : pick("上下行敏感度均衡", "Balanced sensitivity");
+  return el("p", { class: "beta-asymmetry", "data-severity": watch ? "watch" : "info" }, note);
+}
+
+function structureBadge(note) {
+  return el("span", { class: `oss-pill ${note.severity === "watch" ? "oss-pill-warn" : "oss-pill-muted"}` },
+    pick(note.badge_zh, note.badge_en),
+  );
+}
+
 export async function renderPortfolioView(root, gen, activeTab = "overview") {
   document.title = `${activeTab === "risk" ? tr("tab_pf_risk") : tr("nav_portfolio")} · ${tr("brand")}`;
   const qs = new URLSearchParams();
@@ -199,10 +223,15 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     el(
       "dl",
       {},
-      el("div", {}, el("dt", {}, pick("夏普比率", "Sharpe Ratio")), el("dd", {}, rm.sharpe_ratio != null ? fmtNum(rm.sharpe_ratio, 2) : "—")),
-      el("div", {}, el("dt", {}, pick("索提诺比率", "Sortino Ratio")), el("dd", {}, rm.sortino_ratio != null ? fmtNum(rm.sortino_ratio, 2) : "—")),
+      betaMetric("63D Beta", rm.beta_rolling_63d),
+      betaMetric("252D Beta", rm.beta_rolling_252d),
+      betaMetric(pick("上行 Beta", "Upside Beta"), rm.upside_beta, rm.upside_days),
+      betaMetric(pick("下行 Beta", "Downside Beta"), rm.downside_beta, rm.downside_days),
+      betaMetric(pick("夏普比率", "Sharpe Ratio"), rm.sharpe_ratio),
+      betaMetric(pick("索提诺比率", "Sortino Ratio"), rm.sortino_ratio),
       el("div", {}, el("dt", {}, pick("最大回撤", "Max Drawdown")), el("dd", { class: "pnl-neg" }, rm.max_drawdown != null ? fmtPct(rm.max_drawdown, false, 2) : "—")),
     ),
+    betaAsymmetry(rm.upside_beta, rm.downside_beta),
   );
 
   const allocCard = el(
@@ -325,6 +354,21 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     ),
   );
 
+  if (doc.structure_notes?.length) {
+    page.appendChild(el("section", { class: "card cost-summary-card pf-structure-notes" },
+      el("div", { class: "cost-summary-head" }, el("h2", {}, pick("ETF 结构风险提示", "ETF Structure Risks"))),
+      el("div", { class: "portfolio-research" },
+        el("ul", { class: "bond-exposures" }, ...doc.structure_notes.map(note =>
+          el("li", {},
+            el("b", {}, `${note.symbol} · ${fmtPct(note.weight, false, 1)}`),
+            structureBadge(note),
+            el("span", {}, el("strong", {}, pick(note.title_zh, note.title_en)), " · ", pick(note.detail_zh, note.detail_en)),
+          ),
+        )),
+      ),
+    ));
+  }
+
   // Holdings table with inline SVG valuation band
   const personal = doc.privacy_mode === "personal";
   page.appendChild(
@@ -382,14 +426,13 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
                       type: "button",
                       class: "trade-ticker-btn",
                       onclick: () => {
-                        state.selectedSymbol = p.symbol;
                         if (state.onNavigate) state.onNavigate(`company/${encodeURIComponent(p.symbol)}`);
                       },
                     },
                     p.symbol,
                   ),
                 ),
-                el("td", {}, labelAsset(p.asset_class)),
+                el("td", {}, labelAsset(p.asset_class), p.structure_badge && structureBadge(p.structure_badge)),
                 el("td", {}, fmtPct(p.weight, false, 1)),
                 el("td", {}, fmtNum(barClose, 2)),
                 personal && [
@@ -606,14 +649,14 @@ function timingColumn(days, showExcess) {
   ], "trade-number"];
 }
 
-function renderDecisions(decisions) {
+export function renderDecisions(decisions, { singleSymbol = false } = {}) {
   const columns = [
     [pick("日期", "Date"), row => row.as_of],
-    [pick("标的", "Symbol"), symbolLink],
+    ...(singleSymbol ? [] : [[pick("标的", "Symbol"), symbolLink]]),
     [pick("方向", "Side"), row => sideBadge(row.side)],
     [pick("引擎", "Engine"), row => row.engine_id || "—"],
     [pick("决策", "Decision"), row => el("span", { class: "oss-pill" }, row.decision)],
-    timingColumn(5, false), timingColumn(20, true), timingColumn(60, false),
+    timingColumn(5, singleSymbol), timingColumn(20, true), timingColumn(60, singleSymbol),
     [pick("说明", "Note"), row => row.note || "—", "trade-note"],
   ];
   const results = el("div");
@@ -648,10 +691,10 @@ function renderAttribution(summary) {
   );
 }
 
-function renderRecords(transactions) {
+export function renderRecords(transactions, { singleSymbol = false } = {}) {
   const columns = [
     [pick("交易日", "Date"), row => row.trade_date],
-    [pick("标的", "Symbol"), symbolLink],
+    ...(singleSymbol ? [] : [[pick("标的", "Symbol"), symbolLink]]),
     [pick("方向", "Side"), row => sideBadge(row.action)],
     [pick("数量", "Qty"), row => fmtNum(row.quantity, 4), "trade-number"],
     [pick("成交价", "Price"), row => fmtMoney(row.price, row.currency), "trade-number"],
@@ -684,13 +727,13 @@ function renderRecords(transactions) {
     const query = (search.value || "").trim().toLowerCase();
     filtered = transactions.filter(tx =>
       (side === "all" || tx.action === side)
-      && (!query || tx.symbol.toLowerCase().includes(query) || tx.note?.toLowerCase().includes(query)));
+      && (!query || (!singleSymbol && tx.symbol.toLowerCase().includes(query)) || tx.note?.toLowerCase().includes(query)));
     count.textContent = `${filtered.length} / ${transactions.length} ${pick("笔成交", "records")}`;
     showPage(1);
   }
 
   const filters = sideFilters("sell", value => { side = value; filterRecords(); });
-  const prompt = pick("搜索标的或备注", "Search symbol or note");
+  const prompt = singleSymbol ? pick("搜索备注", "Search notes") : pick("搜索标的或备注", "Search symbol or note");
   const search = el("input", { type: "search", placeholder: prompt, "aria-label": prompt, oninput: filterRecords });
   filters.appendChild(search);
   filterRecords();

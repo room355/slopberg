@@ -20,6 +20,7 @@ import {
   tr,
 } from "./core.js";
 import { createGuideTrigger, wrapWithGuide } from "./guide.js";
+import { renderDecisions, renderRecords } from "./views_trading.js";
 
 export async function renderWatchlistView(root, gen) {
   document.title = `${tr("nav_watch")} · ${tr("brand")}`;
@@ -185,6 +186,50 @@ export async function renderWatchlistView(root, gen) {
   root.replaceChildren(pageBar(tr("nav_watch")), guided);
 }
 
+function renderCompanyLedger(doc) {
+  const panel = el("section", {
+    class: "trades-page co-ledger", "data-guide-target": "co-ledger", "aria-label": tr("tab_co_ledger"),
+  });
+  const ledger = doc.ledger;
+  if (doc.privacy_mode !== "personal" || ledger?.status === "redacted") {
+    panel.appendChild(el("p", { class: "trade-banner" },
+      pick("单只标的的成交、已实现盈亏和决策日志仅在本机 personal 隐私模式下可见。",
+        "Trades, realized P&L and decisions are private. Use personal mode on this computer to view the ledger.")));
+    return panel;
+  }
+  if (ledger?.status !== "ok") {
+    panel.appendChild(el("p", { class: "trade-warning" },
+      pick("未能加载完整台账，暂时无法显示。", "The complete ledger could not be loaded.")));
+    return panel;
+  }
+  const { transactions = [], decisions = [], summary } = ledger;
+  if (!transactions.length && !decisions.length) {
+    panel.appendChild(el("p", { class: "card card-pad caption" },
+      pick("该标的暂无成交记录或决策。", "No trades or decisions for this symbol.")));
+    return panel;
+  }
+  if (transactions.length) {
+    const currency = transactions[0].currency || doc.research?.instrument?.currency;
+    const kpis = [
+      [pick("买入 / 卖出笔数", "Buys / Sells"), `${summary.buy_count} / ${summary.sell_count}`],
+      [pick("当前持股", "Shares Held"), fmtNum(summary.remaining_qty, 4),
+        pick("持仓均价 ", "Avg Cost ") + (summary.average_cost == null ? "—" : fmtMoney(summary.average_cost, currency))],
+      [pick("已实现盈亏", "Realized P&L"), fmtMoney(summary.realized_pnl, currency)],
+      [pick("累计费用", "Total Fees"), fmtMoney(summary.total_fees, currency)],
+    ];
+    panel.append(
+      el("div", { class: "oss-kpis-4" }, ...kpis.map(([label, value, detail]) =>
+        el("div", { class: "oss-kpi" }, el("span", {}, label), el("strong", {}, value), detail && el("small", {}, detail)),
+      )),
+      renderRecords(transactions, { singleSymbol: true }),
+    );
+  } else {
+    panel.appendChild(el("p", { class: "caption" }, pick("该标的暂无成交记录。", "No trades for this symbol.")));
+  }
+  panel.appendChild(renderDecisions(decisions, { singleSymbol: true }));
+  return panel;
+}
+
 function renderKlineCard(bars, avgCost) {
   const plot = el("div", { class: "oss-svg-box" });
   const readout = el("div", { class: "k-readout" });
@@ -284,15 +329,54 @@ function renderKlineCard(bars, avgCost) {
   );
 }
 
-export async function renderCompanyView(root, gen, symbolFromRoute = null, callQuery = "") {
+function callSectionLabel(section) {
+  if (section === "prepared_remarks") return pick("管理层发言", "Prepared Remarks");
+  if (section === "Q&A" || section === "qa") return pick("问答环节", "Q&A");
+  if (section === "operator") return pick("主持人", "Operator");
+  return section;
+}
+
+function callFilterForm(calls, apply) {
+  const query = el("input", {
+    type: "search", name: "call_query", maxlength: 120,
+    "aria-label": pick("电话会关键词", "Call keywords"),
+    placeholder: pick("检索电话会关键词，如 margin、guidance…", "Search calls for margin, guidance…"),
+  });
+  const submit = () => apply(query.value.trim(), quarter.value, section.value);
+  const quarter = el("select", { name: "call_quarter", "aria-label": pick("季度选择", "Quarter"), onchange: submit },
+    el("option", { value: "" }, pick("全部季度", "All Quarters")),
+    ...(calls.quarters || []).slice().reverse().map(q => el("option", { value: q.period }, q.period)),
+  );
+  const section = el("select", { name: "call_section", "aria-label": pick("分段筛选", "Section"), onchange: submit },
+    el("option", { value: "" }, pick("全部分段", "All Sections")),
+    el("option", { value: "prepared_remarks" }, callSectionLabel("prepared_remarks")),
+    el("option", { value: "qa" }, callSectionLabel("qa")),
+    calls.available_sections?.includes("operator") ? el("option", { value: "operator" }, callSectionLabel("operator")) : null,
+  );
+  query.value = calls.active_filters?.query ?? state.companyCallQuery;
+  quarter.value = calls.active_filters?.quarter ?? state.companyCallQuarter;
+  section.value = calls.active_filters?.section ?? state.companyCallSection;
+  return el(
+    "form",
+    { class: "oss-search-row co-call-filters", onsubmit: (e) => { e.preventDefault(); submit(); } },
+    quarter, section, query,
+    el("button", { class: "btn", type: "submit" }, pick("检索", "Search")),
+    query.value || quarter.value || section.value
+      ? el("button", { class: "btn", type: "button", onclick: () => apply("", "", "") }, pick("重置", "Reset"))
+      : null,
+  );
+}
+
+export async function renderCompanyView(root, gen, symbolFromRoute = null) {
   if (symbolFromRoute) {
     const nextSym = symbolFromRoute.toUpperCase();
     if (state.selectedSymbol && state.selectedSymbol !== nextSym) {
       state.companyCallQuery = "";
+      state.companyCallQuarter = "";
+      state.companyCallSection = "";
     }
     state.selectedSymbol = nextSym;
   }
-  state.companyCallQuery = callQuery || "";
   if (!state.selectedSymbol && state.instruments.length > 0) {
     const firstEq = state.instruments.find((i) => i.asset_class !== "cash_equivalent") || state.instruments[0];
     state.selectedSymbol = firstEq.symbol;
@@ -309,12 +393,27 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
 
   const qs = new URLSearchParams({ include_comparisons: String(state.includeCompare), bars_limit: "260" });
   if (state.selectedEngine) qs.set("engine_id", state.selectedEngine);
-  if (callQuery) qs.set("call_query", callQuery);
+  if (state.companyCallQuery) qs.set("call_query", state.companyCallQuery);
+  if (state.companyCallQuarter) qs.set("call_quarter", state.companyCallQuarter);
+  if (state.companyCallSection) qs.set("call_section", state.companyCallSection);
   const { ok, data: doc } = await fetchJson(`/api/terminal/company/${encodeURIComponent(sym)}?${qs.toString()}`);
   if (gen !== state.renderGeneration) return;
 
+  function applyCallFilters(query = "", quarter = "", section = "") {
+    state.companyTab = "calls";
+    state.companyCallQuery = query;
+    state.companyCallQuarter = quarter;
+    state.companyCallSection = section;
+    renderCompanyView(root, ++state.renderGeneration, sym);
+  }
+
   if (!ok || !doc || ["error", "invalid_arguments", "unavailable"].includes(doc.status)) {
-    nodes.push(el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, (doc?.warnings || [tr("unavailable")]).join(" "))));
+    nodes.push(el("section", { class: "card card-pad" },
+      el("p", { class: "macro-warn", role: "alert" }, (doc?.warnings || [tr("unavailable")]).join(" ")),
+      doc?.reason_code === "INVALID_QUERY" && el("button", {
+        class: "btn", type: "button", onclick: () => applyCallFilters(),
+      }, pick("重置", "Reset")),
+    ));
     root.replaceChildren(...nodes);
     return;
   }
@@ -344,7 +443,6 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       "select",
       {
         onchange: (e) => {
-          state.selectedSymbol = e.target.value;
           if (state.onNavigate) state.onNavigate(`company/${encodeURIComponent(e.target.value)}`);
         },
       },
@@ -409,6 +507,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       ["kline", tr("tab_co_kline")],
       ["fundamentals", tr("tab_co_fund")],
       ["calls", tr("tab_co_calls")],
+      ["ledger", tr("tab_co_ledger")],
     ];
     const tabsBar = el(
       "nav",
@@ -432,6 +531,10 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
     wrap.appendChild(headerCard);
 
     // Tab body
+    if (state.companyTab === "ledger") {
+      wrap.appendChild(renderCompanyLedger(doc));
+    }
+
     if (state.companyTab === "overview" || state.companyTab === "kline") {
       const avgCost = doc.privacy_mode === "personal" && Number.isFinite(pos.average_cost) && pos.average_cost > 0
         ? pos.average_cost : null;
@@ -545,43 +648,6 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
     }
 
     if (state.companyTab === "overview" || state.companyTab === "calls") {
-      const searchInput = el("input", {
-        type: "search",
-        value: callQuery,
-        placeholder: pick("输入关键词检索过去 4 季财报会议，如 margin / guidance…", "Search earnings call transcripts (e.g. margin, guidance)…"),
-      });
-      const searchForm = el(
-        "form",
-        {
-          class: "oss-search-row",
-          onsubmit: (e) => {
-            e.preventDefault();
-            state.companyTab = "calls";
-            const q = searchInput.value.trim();
-            state.companyCallQuery = q;
-            const nextGen = ++state.renderGeneration;
-            renderCompanyView(root, nextGen, sym, q);
-          },
-        },
-        searchInput,
-        el("button", { class: "btn", type: "submit" }, pick("检索", "Search")),
-        callQuery
-          ? el(
-              "button",
-              {
-                class: "btn",
-                type: "button",
-                onclick: () => {
-                  state.companyCallQuery = "";
-                  const nextGen = ++state.renderGeneration;
-                  renderCompanyView(root, nextGen, sym, "");
-                },
-              },
-              pick("重置", "Reset"),
-            )
-          : null,
-      );
-
       const quarters = calls.quarters || [];
       const excerpts = calls.excerpts || [];
       const searchErr = calls.search_error || null;
@@ -593,10 +659,16 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
             "div",
             { class: "co-card-title" },
             el("h2", {}, pick("财报电话会检索（PIT 证据库）", "Earnings Call Evidence & Search")),
-            el("span", { class: "caption" }, `${pick("已覆盖季度", "Quarters")}: ${quarters.map((q) => q.period).join(" / ") || "—"}`),
+            el("span", { class: "caption" }, `${pick("已覆盖季度", "Quarters")}: ${quarters.length}`),
           ),
-          searchForm,
-          searchErr ? el("p", { class: "macro-warn" }, `${pick("检索失败", "Search error")}: ${searchErr}`) : null,
+          callFilterForm(calls, applyCallFilters),
+          calls.total_count > excerpts.length
+            ? el("p", { class: "caption" }, pick(
+                `共 ${calls.total_count} 段，显示最近 ${excerpts.length} 段。选择季度查看该季全部匹配记录。`,
+                `Showing the latest ${excerpts.length} of ${calls.total_count} turns. Choose a quarter to view all matches for it.`,
+              ))
+            : null,
+          searchErr ? el("p", { class: "macro-warn" }, pick("暂时无法加载电话会记录。", "Call transcripts are currently unavailable.")) : null,
           !searchErr && excerpts.length
             ? el(
                 "div",
@@ -608,7 +680,8 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
                     el(
                       "div",
                       { class: "live-seg-meta" },
-                      el("span", { class: "live-speaker-tag is-chair" }, `${item.period || ""} · ${item.speaker || "Speaker"} (${item.section || ""})`),
+                      el("span", { class: "live-speaker-tag is-chair" },
+                        [item.period, item.speaker, item.role, callSectionLabel(item.section)].filter(Boolean).join(" · ")),
                       item.matched_terms?.length ? el("span", { class: "oss-pill oss-pill-warn" }, `${pick("命中", "Matched")}: ${item.matched_terms.join(", ")}`) : null,
                     ),
                     el("p", { class: "live-seg-en" }, item.text || ""),
@@ -620,7 +693,10 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
                   "div",
                   { class: "onb-empty-cta" },
                   el("p", { class: "caption" }, pick("暂无匹配的电话会记录。", "No matching earnings call excerpts.")),
-                  el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/earnings_calls") }, pick("查看电话会 JSON 导入指引 →", "How to import call transcripts →")),
+                  quarters.length ? null : el("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => state.onNavigate && state.onNavigate("onboarding/earnings_calls"),
+                  }, pick("查看电话会 JSON 导入指引 →", "How to import call transcripts →")),
                 )
               : null,
         ),
@@ -642,7 +718,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
           target: "co-header",
           titleZh: "核对标的分类、最新收盘与当前持仓",
           titleEn: "Check asset classification, close price & position",
-          lookZh: "顶部聚合资产类别、板块、周期暴露、最新收盘价与个人持仓权重；下方标签可在概览、K 线、财务估值和财报会议之间秒切。",
+          lookZh: "顶部显示资产类别、板块、周期暴露、最新收盘价与持仓权重。下方标签可切换概览、K 线、财务估值、财报会议和台账。",
           lookEn: "The sticky summary combines asset class, sector, cycle bucket, latest close, and your holding weight, with instant sub-tabs below.",
           readZh: `${inst.symbol || sym} 最新收盘 ${latestBar.available ? fmtNum(latestBar.close, 2) : "—"}，Wilder RSI(14) ${fmtNum(ind.rsi14, 1)}。`,
           readEn: `${inst.symbol || sym} latest close ${latestBar.available ? fmtNum(latestBar.close, 2) : "—"}, Wilder RSI(14) ${fmtNum(ind.rsi14, 1)}.`,
@@ -696,10 +772,20 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
           target: "co-calls",
           titleZh: "检索财报电话会原文",
           titleEn: "Search earnings call transcripts",
-          lookZh: "输入 margin、guidance 或 capex 等关键词，对比管理层在各季度的表述。",
-          lookEn: "Search for margin, guidance or capex and compare management’s comments across quarters.",
+          lookZh: "选择季度，分别查看管理层发言和问答环节。也可输入关键词，跨季度比较同一话题。",
+          lookEn: "Choose a quarter to read prepared remarks or Q&A. Add a keyword to follow a topic across quarters.",
           readZh: `覆盖 ${(calls.quarters || []).length} 季财报电话会。`,
           readEn: `${(calls.quarters || []).length} quarters of earnings calls loaded.`,
+        },
+        {
+          nameZh: "台账",
+          nameEn: "Ledger",
+          tab: "ledger",
+          target: "co-ledger",
+          titleZh: "复盘单只标的的成交与决策",
+          titleEn: "Review this symbol’s trades and decisions",
+          lookZh: "在 personal 模式下，核对先进先出法计算的持仓成本与已实现盈亏，再对照决策日志查看成交后各期相对 SPY 的表现。",
+          lookEn: "In personal mode, check FIFO cost and realized P&L, then compare the journal with each trade’s returns against SPY.",
         },
       ],
     });

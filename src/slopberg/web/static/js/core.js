@@ -27,6 +27,7 @@ export const I18N = {
     tab_co_kline: "K 线与技术面",
     tab_co_fund: "财务与估值",
     tab_co_calls: "财报会议",
+    tab_co_ledger: "台账",
     tab_lq_forward: "资金前瞻",
     tab_lq_balance: "资金面与准备金",
     tab_lq_rules: "规则提醒",
@@ -76,6 +77,7 @@ export const I18N = {
     tab_co_kline: "K-Line & Tech",
     tab_co_fund: "Financials & Valuation",
     tab_co_calls: "Earnings Calls",
+    tab_co_ledger: "Ledger",
     tab_lq_forward: "8W Forward",
     tab_lq_balance: "Funding & Reserves",
     tab_lq_rules: "Rule Alerts",
@@ -194,6 +196,8 @@ export const state = {
   selectedSymbol: null,
   companyTab: "overview",
   companyCallQuery: "",
+  companyCallQuarter: "",
+  companyCallSection: "",
   ...KLINE_DEFAULTS,
   tradesTab: "pnl",
   mrVixWindow: 63,
@@ -548,7 +552,6 @@ export function renderSignalCard(ev) {
             type: "button",
             class: "oss-sym-btn",
             onclick: () => {
-              state.selectedSymbol = ev.symbol;
               if (state.onNavigate) state.onNavigate(`company/${encodeURIComponent(ev.symbol)}`);
             },
           },
