@@ -1,4 +1,4 @@
-"""Slopberg command-line interface (`slopberg demo | engines | replay | mcp | serve | notify | sync | doctor`)."""
+"""Slopberg command-line interface (`slopberg demo | engines | replay | verify | mcp | serve | notify | sync | doctor`)."""
 
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ from slopberg.providers import (
     save_macro_json,
 )
 from slopberg.sdk.replay import format_replay_markdown, replay_engine
+from slopberg.sdk.verify import format_verification_markdown, verify_engine
 from slopberg.signals.contracts import SignalSide
 from slopberg.signals.registry import EngineRegistry
 from slopberg.signals.runner import SignalRunner
@@ -233,6 +234,51 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     else:
         print(format_replay_markdown(summary))
     return 0
+
+
+def _parse_symbols_flag(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not p for p in parts):
+        raise ValueError("--symbols must be a non-empty comma-separated list of ticker symbols.")
+    return [normalize_symbol(p) for p in parts]
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    try:
+        if args.samples < 2:
+            raise ValueError(f"--samples must be an integer >= 2, got {args.samples}")
+        symbols = _parse_symbols_flag(args.symbols)
+        if args.as_of is not None:
+            parse_iso_date(args.as_of)
+
+        def _run_verify() -> Any:
+            config, provider, registry = _load_runtime(args)
+            engine = registry.get(args.engine)
+            return verify_engine(
+                provider,
+                engine,
+                symbols,
+                sample_sessions=args.samples,
+                as_of=args.as_of,
+                settings=config.signals.settings_for(engine.manifest.engine_id),
+            )
+
+        if args.format == "json":
+            with redirect_stdout(StringIO()):
+                report = _run_verify()
+        else:
+            report = _run_verify()
+    except (KeyError, ValueError, FileNotFoundError) as exc:
+        print(f"Verification input error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_verification_markdown(report))
+    return 0 if report.passed else 1
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -492,6 +538,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--horizons", default="5,10,20", help="Comma-separated forward trading-day horizons")
     p_replay.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_replay.set_defaults(func=_cmd_replay)
+
+    p_verify = sub.add_parser("verify", parents=[common], help="Verify contract, determinism, PIT invariance, and privacy for a signal engine")
+    p_verify.add_argument("--engine", required=True, help="Signal engine ID to verify")
+    p_verify.add_argument("--symbols", help="Comma-separated symbols (default: all public instruments)")
+    p_verify.add_argument("--as-of", help="Upper session date bound (YYYY-MM-DD)")
+    p_verify.add_argument("--samples", type=int, default=8, help="Number of historical sessions to sample (default: 8)")
+    p_verify.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_verify.set_defaults(func=_cmd_verify)
 
     p_mcp = sub.add_parser("mcp", parents=[common], help="Run the read-only stdio MCP server or call one tool")
     mcp_mode = p_mcp.add_mutually_exclusive_group()

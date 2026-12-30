@@ -7,7 +7,14 @@ This standalone package shows how to implement and distribute a custom 5-factor 
 ```bash
 python -m pip install -e ./examples/custom_signal_plugin
 slopberg engines
+slopberg verify --engine donchian-breakout-v1
 slopberg demo --primary donchian-breakout-v1
+```
+
+## Run Plugin Conformance Tests
+
+```bash
+python -m unittest discover -s ./examples/custom_signal_plugin/tests -v
 ```
 
 ## Option 2: Load Directly from a Trusted Plugin Directory

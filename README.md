@@ -7,7 +7,7 @@ Slopberg separates **data governance, point-in-time (PIT) evidence, and visualiz
 ## Key Design Principles
 
 - **Strict Point-in-Time (PIT) Causality**: Every observation carries an observation date (`as_of`) and knowledge timestamp (`known_at`). The host filters all inputs *before* calling any signal engine so future bars, revisions, or filings cannot leak into historical runs or backtests.
-- **Pluggable Buy/Sell Signal Engines (`SignalEngine` Protocol)**: Core ranking, digesting, replay, and UI consume a strategy-agnostic `SignalEvaluation` contract (`severity_rank`, `action_tier`, arbitrary `factors[]`, dynamic `ladder[]`, `vetoes[]`, `evidence[]`). A 1-factor moving-average strategy and a 5-factor fundamental-momentum strategy plug into the exact same pipeline.
+- **Pluggable Buy/Sell Signal Engines (`SignalEngine` Protocol)**: Core ranking, digesting, replay, and UI consume a strategy-agnostic `SignalEvaluation` contract (`severity_rank`, `action_tier`, arbitrary `factors[]`, dynamic `ladder[]`, `vetoes[]`, `evidence[]`). A 1-factor moving-average strategy, a 4-factor fundamental-momentum strategy, and an external 5-factor breakout plugin all run on the exact same pipeline.
 - **Server-Side Privacy Tiers**: Enforced before querying data or evaluating signals (`research` -> `analytics` -> `personal`), with caches partitioned by privacy scope and engine version.
 - **Effective-Dated Instrument Classification**: Multi-asset classification (`equity`, `equity_etf`, `bond_etf`, `commodity_etf`, `cash_equivalent`, `crypto`, `other`) lives in an extensible catalog instead of hardcoded ticker lists.
 - **Zero-Dependency Core**: Pure Python 3.11+ standard library for the core engine, SDK, and offline demo.
@@ -24,7 +24,8 @@ slopberg engines
 # Run the built-in multi-asset offline demo (primary + shadow comparison engine)
 slopberg demo
 
-# Run a strictly causal point-in-time replay on any installed signal engine
+# Run a strictly causal point-in-time replay and automated plugin conformance check
+slopberg verify --engine value-momentum-v1
 slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT,SPY
 
 # Inspect or invoke the built-in 8-tool read-only MCP server (zero API keys needed)
@@ -137,6 +138,14 @@ my-strategy-v1 = "my_pkg.strategy:create_engine"
 
 Or drop a `.py` file exporting `create_engine()` into a directory listed under `plugin_dirs` in `slopberg.toml`.
 
+## Documentation
+
+- [Custom Signal Plugin Guide](docs/signal-plugin-guide.md) — contracts, packaging (`slopberg.signal_engines` / `plugin_dirs`), shadow comparison, and `slopberg verify`
+- [PIT Semantics, Privacy Tiers & Local Data](docs/pit-and-privacy.md) — `as_of` / `known_at` causality, `research` / `analytics` / `personal` boundaries, and `trades.csv` accounting
+- [MCP Server Reference](docs/mcp-reference.md) — client setup and example invocations for all 8 read-only tools
+- [Runnable PIT & Conformance Walkthrough](examples/pit_verification.py) — zero-dependency script verifying built-in and external engines
+- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+
 ## Architecture & Roadmap
 
 | Milestone | Scope | Status |
@@ -144,7 +153,7 @@ Or drop a `.py` file exporting `create_engine()` into a directory listed under `
 | **M1** | Clean-room core package, PIT contracts, effective-dated instrument catalog, 3-tier privacy enforcement, `SignalEngine` plugin SDK, 2 heterogeneous built-ins, causal replay SDK, CLI, and CI hygiene gate | **Implemented** |
 | **M2** | Read-only 8-tool MCP server (`outputSchema`, `fields` projection, cursor pagination, `get_data_status`, privacy tiers) | **Implemented** |
 | **M3** | Pluggable real-world data providers (Yahoo, FRED, SEC EDGAR, CSV FIFO ledger), strategy-agnostic web terminal (EN / zh-CN), and idempotent notification sinks | **Implemented** |
-| **M4** | Official end-to-end examples (60/40 allocation skill, custom signal plugin template, PIT validation notebook) & `v0.1.0` release | Planned |
+| **M4** | Automated plugin conformance & PIT verifier (`slopberg verify`), external plugin test template, runnable PIT walkthrough, developer docs, wheel packaging CI, and `v0.1.0` readiness | **Implemented** |
 
 ## License
 

@@ -29,23 +29,45 @@ jobs:
       - name: Run full test suite (including clean-room hygiene gate)
         run: python -m unittest discover -s tests -v
 
-      - name: Verify zero-network demo CLI, notifications, and MCP server
+      - name: Verify zero-network demo CLI, notifications, verification, and MCP server
         run: |
           slopberg doctor
           slopberg engines
           slopberg demo
           slopberg notify --dry-run --json > /dev/null
+          slopberg verify --engine value-momentum-v1
+          slopberg verify --engine ma-trend-v1
           slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT
           slopberg mcp --list-tools > /dev/null
           slopberg mcp --call get_data_status --args '{}' > /dev/null
           slopberg mcp --call get_research --args '{"view":"market","fields":["vix","macro_rates"]}' > /dev/null
 
-      - name: Verify external pip-installable signal plugin discovery
+      - name: Verify external pip-installable signal plugin discovery and conformance
         run: |
           python -m pip install -e ./examples/custom_signal_plugin
+          python -m unittest discover -s examples/custom_signal_plugin/tests -v
           slopberg engines --json | python -c '
           import json, sys
           ids = {row["engine_id"] for row in json.load(sys.stdin)["engines"]}
           assert "donchian-breakout-v1" in ids, ids
           '
+          slopberg verify --engine donchian-breakout-v1
           slopberg demo --primary donchian-breakout-v1
+          python examples/pit_verification.py > /dev/null
+
+      - name: Verify wheel packaging includes web static assets
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -c '
+          import glob, zipfile
+          wheels = glob.glob("dist/slopberg-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for rel in (
+              "slopberg/web/static/index.html",
+              "slopberg/web/static/styles.css",
+              "slopberg/web/static/app.js",
+          ):
+              assert rel in names, f"Missing {rel} in wheel"
+          '
