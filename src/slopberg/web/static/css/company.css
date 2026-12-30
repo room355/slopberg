@@ -1,0 +1,170 @@
+/* Company research uses the terminal's fixed rail, palette and compact market figures. */
+#co-workspace {
+  --co-gap:clamp(10px,1.15vw,18px);
+  --co-offset:158px;
+  min-width:0;
+  overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.co-switcher {
+  display:grid;
+  grid-template-columns:auto minmax(125px,210px) minmax(100px,220px) auto;
+  justify-content:start;
+  align-items:center;
+  gap:8px;
+  margin-bottom:8px;
+}
+.co-switcher label { color:var(--action);font-weight:650;letter-spacing:.08em;margin-right:6px }
+.co-switcher input,.co-switcher select {
+  min-width:0;
+  width:100%;
+  height:34px;
+  border:1px solid var(--frame);
+  background:var(--card);
+  color:var(--ink);
+  padding:4px 9px;
+  font:14px var(--num);
+}
+.co-switcher .btn { min-height:34px }
+.co-header {
+  position:sticky;
+  top:0;
+  z-index:6;
+  background:#0c0e12;
+  box-shadow:0 4px 12px #0008;
+  margin-bottom:var(--co-gap);
+}
+.co-summary {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(165px,auto) auto;
+  align-items:center;
+  gap:5px 14px;
+  border:1px solid var(--frame);
+  border-top:2px solid var(--action);
+  padding:7px 12px;
+}
+.co-identity>div,.co-actions,#co-signals,#co-position,.co-topic-pills {
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  align-items:center;
+}
+.co-identity { min-width:0 }
+.co-identity h1 { font:650 clamp(21px,1.8vw,28px)/1.1 var(--num);letter-spacing:-.025em }
+.co-identity p { color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+.co-summary .market-quote { grid-template-columns:auto auto;gap:0 8px;align-items:center;padding-left:14px }
+.co-summary .quote-value { font-size:21px }
+.co-summary .quote-info { grid-column:1/-1 }
+.co-summary .quote-label,.co-summary .quote-info { line-height:1.35 }
+.co-actions { justify-content:flex-end }
+#co-position,#co-signals { color:var(--muted);font-size:13px }
+#co-position { grid-column:1/3 }
+#co-position b { color:var(--ink);font:600 14px var(--num) }
+#co-position progress { accent-color:var(--action);width:78px;height:8px }
+#co-signals { justify-content:flex-end;gap:4px 12px }
+#co-signals>span { display:inline-flex;align-items:center;gap:4px }
+.co-warning,.co-uncovered,.co-source-notice {
+  padding:9px 12px;
+  border-left:2px solid var(--frame);
+  margin-top:10px;
+  background:var(--wash);
+  font-size:13px;
+}
+#co-sync:not([hidden]),#co-coverage:not(:empty) { margin-bottom:var(--co-gap) }
+.co-uncovered b,.co-warning,.co-source-notice:is([data-status="error"],[data-status="storage_offline"]) {
+  color:var(--amber-bright);
+  border-left-color:var(--action);
+}
+.co-overviews {
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  gap:var(--co-gap);
+  margin:var(--co-gap) 0;
+}
+@media(min-width:980px) {
+  .co-overviews { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+.co-overviews>.card { padding:var(--co-gap);min-width:0 }
+.co-card-title { display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px 6px;margin-bottom:10px }
+.co-card-title h2,.co-evidence h2,.co-watch-review h2 { color:var(--amber-bright) }
+.co-evidence h2,.co-watch-review>h2 { margin-bottom:10px }
+.co-jump { color:var(--action);font-size:13px;padding:3px 0 }
+.co-jump:hover { text-decoration:underline }
+.co-radars { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px }
+.co-radar { border:1px solid var(--line);padding:10px;background:var(--paper);font-size:13px }
+.co-radar .radar-embedded-head { gap:5px;margin-bottom:7px }
+.co-radar .radar-embedded-head h4 { margin:0;font-size:14px }
+.co-radar details { margin-top:8px;color:var(--muted) }
+.co-radar summary { cursor:pointer }
+.co-radar details[open] p { padding-top:5px }
+.co-technical-facts { font-size:13px;margin:10px 0 0 }
+.co-technical-facts>div { display:grid;grid-template-columns:80px 1fr;gap:10px;padding:9px 0;border-bottom:1px solid var(--line) }
+.co-technical-facts dt { color:var(--muted) }
+.co-technical-facts dd { margin:0 }
+.co-topic-pills { margin-top:4px }
+.co-topic-pills .calls-trend { white-space:normal }
+.co-call-trends { padding-top:12px;margin-top:12px;border-top:1px solid var(--line) }
+#co-calls-workbench,#co-review-host,.co-secondary { margin-top:var(--co-gap) }
+#co-valuation .val-card { margin:0 }
+#co-valuation .val-metrics>div { min-width:0 }
+#co-tabs {
+  display:flex;
+  border:1px solid var(--frame);
+  border-top:none;
+  background:var(--card);
+}
+#co-tabs a {
+  padding:8px clamp(9px,1.6vw,28px);
+  font-size:14px;
+  border-bottom:2px solid transparent;
+  color:var(--muted);
+}
+#co-tabs a:hover { color:var(--ink);background:var(--wash) }
+#co-tabs a[aria-current] { border-color:var(--action);color:var(--amber-bright);background:var(--tint) }
+#co-calls-workbench,#co-workspace :is(.k-report,.calls-results-card,button,input,summary,select,a) { scroll-margin-top:var(--co-offset) }
+#co-kline-host :is(.k-workspace,.k-body) { gap:var(--co-gap) }
+#co-kline-host .k-instrument { padding:10px 16px }
+#co-review-host .report-grid:has(aside:empty) { grid-template-columns:minmax(0,1fr) }
+.co-secondary>summary { padding:10px 14px;border:1px solid var(--frame);background:var(--card);color:var(--action);cursor:pointer }
+.co-secondary[open]>summary { margin-bottom:var(--co-gap) }
+.co-evidence h3 { margin:12px 0 6px;font-size:15px }
+.co-evidence p { font-size:13px }
+#co-ledger-host>.card+* { margin-top:12px }
+@media(max-width:1250px) {
+  #co-workspace { --co-offset:196px }
+  .co-summary { grid-template-columns:minmax(0,1fr) auto;gap:6px 10px }
+  #co-position,.co-actions { grid-column:1 }
+  #co-signals { grid-column:2;grid-row:2/4;max-width:320px }
+  .co-actions { justify-content:flex-start }
+}
+@media(max-width:880px) {
+  #co-review-host :is(.report-context,.report-downside) { order:4 }
+}
+@media(max-width:700px) {
+  #co-workspace { --co-offset:240px }
+  .co-switcher { grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:5px }
+  .co-switcher label { display:none }
+  .co-switcher select,.co-switcher input { font-size:13px;padding-inline:5px }
+  .co-summary { padding:6px;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:4px }
+  .co-summary .market-quote { grid-column:2;padding-left:0;grid-template-columns:auto auto;gap:0 4px;justify-content:end;justify-items:end }
+  .co-summary .quote-value { font-size:18px }
+  .co-summary .quote-label,.co-summary .quote-info { font-size:11px }
+  .co-summary .quote-info { text-align:right }
+  .co-identity>div { gap:3px }
+  .co-summary .exchange,.co-summary .pill { padding:1px 4px;font-size:11px }
+  .co-summary .btn { font-size:12px;padding:4px 6px;min-height:29px }
+  #co-position,#co-signals,.co-actions { grid-column:1/-1;grid-row:auto;justify-content:flex-start;max-width:none;font-size:12px }
+  #co-signals { gap:4px 8px }
+  #co-signals .radar-status-pill,#co-signals .val-badge { padding:1px 4px;font-size:11px }
+  #co-tabs a { flex:auto;padding:10px 2px;font-size:clamp(11px,3.2vw,14px);text-align:center }
+  #co-kline-host .k-selector-bar { gap:6px;max-width:100% }
+  #co-kline-host .k-selector-bar label { flex:1 1 180px;white-space:nowrap }
+  #co-kline-host .k-selector-bar select { flex:1 }
+  .co-radar { padding:7px }
+  .co-technical-facts>div { grid-template-columns:68px 1fr }
+}
+@media(max-height:520px) {
+  .co-header { display:contents }
+  #co-tabs { position:sticky;top:0;z-index:6;margin-bottom:var(--co-gap) }
+  #co-workspace { --co-offset:50px }
+}

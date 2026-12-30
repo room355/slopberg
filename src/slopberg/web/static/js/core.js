@@ -1,0 +1,423 @@
+export const I18N = {
+  "zh-CN": {
+    brand: "糊博终端",
+    workspace: "工作台",
+    refresh: "刷新",
+    loading: "正在读取工作台…",
+    group_research: "个股研究",
+    group_trading: "我的交易",
+    group_market: "市场环境",
+    nav_company: "公司研究",
+    nav_watch: "观察名单",
+    nav_portfolio: "我的持仓",
+    nav_trades: "交易台账",
+    nav_market_risk: "市场风险",
+    nav_liquidity: "流动性监控",
+    nav_macro: "宏观监控",
+    nav_live: "联储直播",
+    nav_health: "数据与引擎状态",
+    lbl_engine: "买卖信号引擎",
+    lbl_shadow: "显示影子对比引擎",
+    lbl_mcp: "MCP 工具",
+    btn_mcp_guide: "用法",
+    tab_pf_overview: "持仓总览",
+    tab_pf_risk: "风险与盘后复核",
+    tab_co_overview: "概览与信号",
+    tab_co_kline: "K 线与技术面",
+    tab_co_fund: "财务与估值",
+    tab_co_calls: "财报会议",
+    tab_lq_forward: "资金前瞻",
+    tab_lq_balance: "资金面与准备金",
+    tab_lq_rules: "规则提醒",
+    filter_all: "全部方向",
+    filter_buy: "买入 / 关注",
+    filter_trim: "减仓 / 风控",
+    filter_actionable: "仅看可执行",
+    kpi_actionable: "可执行信号",
+    kpi_vetoed: "熔断拦截",
+    kpi_watch: "观察信号",
+    kpi_quiet: "静默 / 不适用",
+    shadow_title: "影子对比引擎（不触发告警）",
+    ladder_label: "信号强度阶梯",
+    redacted: "已脱敏",
+    privacy_blocked_title: "当前隐私模式已隐藏持仓与交易明细",
+    privacy_blocked_hint: "如需查看组合权重或完整金额，请在本机使用 --privacy-mode analytics 或 personal 启动 slopberg serve。",
+    mcp_guide_title: "MCP 只读接入指南（8 工具）",
+    copy_cmd: "复制 CLI 命令",
+    copied: "已复制",
+    unavailable: "当前视图数据暂不可用。",
+  },
+  en: {
+    brand: "Slopberg",
+    workspace: "Workspace",
+    refresh: "Refresh",
+    loading: "Loading workspace…",
+    group_research: "Research",
+    group_trading: "Trading",
+    group_market: "Market",
+    nav_company: "Company",
+    nav_watch: "Watchlist",
+    nav_portfolio: "Portfolio",
+    nav_trades: "Trade Ledger",
+    nav_market_risk: "Market Risk",
+    nav_liquidity: "Liquidity",
+    nav_macro: "Macro",
+    nav_live: "Fed Live",
+    nav_health: "Data & Engines",
+    lbl_engine: "Signal Engine",
+    lbl_shadow: "Shadow comparisons",
+    lbl_mcp: "MCP Tools",
+    btn_mcp_guide: "Guide",
+    tab_pf_overview: "Overview",
+    tab_pf_risk: "Risk & Post-Close",
+    tab_co_overview: "Overview & Signals",
+    tab_co_kline: "K-Line & Tech",
+    tab_co_fund: "Financials & Valuation",
+    tab_co_calls: "Earnings Calls",
+    tab_lq_forward: "8W Forward",
+    tab_lq_balance: "Funding & Reserves",
+    tab_lq_rules: "Rule Alerts",
+    filter_all: "All Sides",
+    filter_buy: "Buy / Entry",
+    filter_trim: "Trim / Risk",
+    filter_actionable: "Actionable only",
+    kpi_actionable: "Actionable",
+    kpi_vetoed: "Veto-Blocked",
+    kpi_watch: "Watch",
+    kpi_quiet: "Quiet / N/A",
+    shadow_title: "Shadow Engine Comparisons (Non-Notifying)",
+    ladder_label: "Severity Ladder",
+    redacted: "redacted",
+    privacy_blocked_title: "Portfolio & ledger details are hidden under the active server privacy mode.",
+    privacy_blocked_hint: "Start slopberg serve on localhost with --privacy-mode analytics (weights & NAV) or personal (full values).",
+    mcp_guide_title: "Read-Only MCP Integration Guide (8 Tools)",
+    copy_cmd: "Copy CLI Command",
+    copied: "Copied",
+    unavailable: "Data is unavailable for this view.",
+  },
+};
+
+export const MCP_CLI_EXAMPLES = {
+  get_data_status: {},
+  list_instruments: { limit: 50 },
+  get_time_series: { dataset: "prices", symbols: ["AAPL"], interval: "1d", limit: 60 },
+  get_fundamentals: { symbols: ["AAPL"], period_type: "quarterly", periods: 4 },
+  get_portfolio: { view: "overview" },
+  get_research: { view: "scan" },
+  get_earnings_call_evidence: { mode: "catalog" },
+  get_events: { event_types: ["signals"] },
+};
+
+export const CYCLE_LABELS = {
+  growth_tech: { "zh-CN": "成长科技", en: "Growth Tech" },
+  cyclical: { "zh-CN": "顺周期", en: "Cyclical" },
+  defensive: { "zh-CN": "防御板块", en: "Defensive" },
+  financial_rate_sensitive: { "zh-CN": "金融利率敏感", en: "Financial / Rate-Sensitive" },
+  broad_market: { "zh-CN": "大盘宽基", en: "Broad Market" },
+  non_equity: { "zh-CN": "非权益资产", en: "Non-Equity" },
+  unclassified: { "zh-CN": "未分类", en: "Unclassified" },
+};
+
+export const ASSET_LABELS = {
+  equity: { "zh-CN": "个股", en: "Equity" },
+  equity_etf: { "zh-CN": "股票 ETF", en: "Equity ETF" },
+  bond_etf: { "zh-CN": "美债/债券 ETF", en: "Bond ETF" },
+  commodity_etf: { "zh-CN": "大宗商品 ETF", en: "Commodity ETF" },
+  cash_equivalent: { "zh-CN": "现金等价物", en: "Cash Equivalent" },
+  crypto: { "zh-CN": "加密资产", en: "Crypto" },
+  other: { "zh-CN": "其他", en: "Other" },
+};
+
+export const state = {
+  locale: "zh-CN",
+  meta: null,
+  tools: [],
+  instruments: [],
+  selectedEngine: null,
+  includeCompare: true,
+  sideFilter: "all",
+  actionableOnly: false,
+  selectedSymbol: null,
+  companyTab: "overview",
+  companyCallQuery: "",
+  liquidityScenario: "base",
+  liquidityShowCum: true,
+  liquidityWeekIdx: 0,
+  liquidityTab: "forward",
+  liquidityCalcGoal: null,
+  liquidityCalcAssets: "0",
+  liquidityCalcOther: "0",
+  macroCalTier: "all",
+  macroCalStatus: "upcoming",
+  liveSessionIdx: 0,
+  liveTopic: "all",
+  liveShowEn: true,
+  renderGeneration: 0,
+  onNavigate: null,
+  onRefresh: null,
+};
+
+export function isZh() {
+  return state.locale === "zh-CN";
+}
+
+export function tr(key) {
+  const dict = I18N[state.locale] || I18N["zh-CN"];
+  return dict[key] || I18N["zh-CN"][key] || key;
+}
+
+export function pick(zhText, enText) {
+  return isZh() ? zhText : (enText ?? zhText);
+}
+
+export function labelAsset(code) {
+  return ASSET_LABELS[code]?.[state.locale] || code || "—";
+}
+
+export function labelCycle(code) {
+  return CYCLE_LABELS[code]?.[state.locale] || code || "—";
+}
+
+export function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "onclick") node.addEventListener("click", v);
+    else if (k === "onchange") node.addEventListener("change", v);
+    else if (k === "oninput") node.addEventListener("input", v);
+    else if (k === "onsubmit") node.addEventListener("submit", v);
+    else if (v === true) node.setAttribute(k, "");
+    else node.setAttribute(k, String(v));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    if (Array.isArray(child)) {
+      for (const c of child) {
+        if (c !== null && c !== undefined && c !== false) {
+          node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+        }
+      }
+    } else if (typeof child === "string" || typeof child === "number") {
+      node.appendChild(document.createTextNode(String(child)));
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+export function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined) continue;
+    node.setAttribute(k, String(v));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) continue;
+    if (typeof child === "string" || typeof child === "number") {
+      node.appendChild(document.createTextNode(String(child)));
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+export async function fetchJson(url) {
+  const resp = await fetch(url, { cache: "no-store", headers: { Accept: "application/json" } });
+  const text = await resp.text();
+  try {
+    return { ok: resp.ok, status: resp.status, data: JSON.parse(text) };
+  } catch {
+    return {
+      ok: false,
+      status: resp.status,
+      data: { status: "error", reason_code: `HTTP_${resp.status}`, warnings: [resp.statusText || "Server error"] },
+    };
+  }
+}
+
+export function fmtNum(val, digits = 2, suffix = "") {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  return `${Number(val).toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits > 0 ? Math.min(digits, 2) : 0 })}${suffix}`;
+}
+
+export function fmtSigned(val, digits = 2, suffix = "") {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  const n = Number(val);
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${n.toFixed(digits)}${suffix}`;
+}
+
+export function fmtPct(ratio, alreadyPct = false, digits = 2) {
+  if (ratio === null || ratio === undefined || !Number.isFinite(Number(ratio))) return "—";
+  const v = alreadyPct ? Number(ratio) : Number(ratio) * 100;
+  return `${v.toFixed(digits)}%`;
+}
+
+export function fmtMoney(val, currency = "USD") {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return tr("redacted");
+  const sym = currency === "USD" ? "$" : `${currency} `;
+  const n = Number(val);
+  const abs = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return n < 0 ? `-${sym}${abs}` : `${sym}${abs}`;
+}
+
+export function notice(msg) {
+  const box = document.getElementById("message");
+  if (!box) return;
+  box.textContent = msg;
+  box.classList.add("show");
+  clearTimeout(notice._t);
+  notice._t = setTimeout(() => {
+    box.classList.remove("show");
+    box.textContent = "";
+  }, 2400);
+}
+
+export function openSheet(title, ...nodes) {
+  const dialog = document.getElementById("sheet");
+  document.getElementById("sheet-title").textContent = title;
+  const body = document.getElementById("sheet-body");
+  body.replaceChildren(...nodes);
+  if (!dialog.open) dialog.showModal();
+}
+
+export function closeSheet() {
+  const dialog = document.getElementById("sheet");
+  if (dialog && dialog.open) dialog.close();
+}
+
+export function pageBar(sectionTitle) {
+  return el(
+    "div",
+    { class: "pagebar" },
+    el(
+      "div",
+      { class: "crumb" },
+      el("span", {}, tr("workspace")),
+      el("span", { class: "sep" }, "/"),
+      el("strong", {}, sectionTitle),
+    ),
+    el(
+      "button",
+      { class: "btn", type: "button", onclick: () => state.onRefresh && state.onRefresh() },
+      tr("refresh"),
+    ),
+  );
+}
+
+export function privacyBanner(env) {
+  return el(
+    "section",
+    { class: "card card-pad" },
+    el("p", { class: "macro-warn" }, tr("privacy_blocked_title")),
+    el("p", { class: "caption" }, tr("privacy_blocked_hint")),
+    env?.reason_code ? el("p", { class: "caption" }, `reason_code: ${env.reason_code} · privacy_mode: ${env.privacy_mode}`) : null,
+  );
+}
+
+export function renderSignalCard(ev) {
+  const hasVeto = Array.isArray(ev.vetoes) && ev.vetoes.some((v) => v.blocks_action);
+  const cls = hasVeto
+    ? "is-veto"
+    : ev.action_tier === "actionable"
+      ? "is-actionable"
+      : ev.action_tier === "watch"
+        ? "is-watch"
+        : "";
+  const pillCls = hasVeto
+    ? "oss-pill-bad"
+    : ev.action_tier === "actionable"
+      ? "oss-pill-ok"
+      : ev.action_tier === "watch"
+        ? "oss-pill-warn"
+        : "oss-pill-muted";
+
+  const sideLbl = ev.side === "buy" ? pick("买入", "BUY") : pick("减仓", "TRIM");
+  const tierLbl = hasVeto
+    ? pick("熔断", "VETO")
+    : ev.action_tier === "actionable"
+      ? pick("可执行", "ACTIONABLE")
+      : ev.action_tier === "watch"
+        ? pick("观察", "WATCH")
+        : pick("静默", "QUIET");
+
+  const nodes = [
+    el(
+      "div",
+      { class: "oss-signal-head" },
+      el(
+        "div",
+        {},
+        el(
+          "button",
+          {
+            type: "button",
+            class: "oss-sym-btn",
+            onclick: () => {
+              state.selectedSymbol = ev.symbol;
+              if (state.onNavigate) state.onNavigate(`company/${encodeURIComponent(ev.symbol)}`);
+            },
+          },
+          ev.symbol,
+        ),
+        " ",
+        el("span", { class: "oss-pill" }, sideLbl),
+        " ",
+        el("span", { class: "oss-pill oss-pill-muted" }, `r=${ev.severity_rank}`),
+      ),
+      el("span", { class: `oss-pill ${pillCls}` }, tierLbl),
+    ),
+    el("div", {}, el("strong", {}, ev.label), " — ", ev.summary),
+  ];
+
+  if (ev.guidance) {
+    nodes.push(el("p", { class: "caption" }, ev.guidance));
+  }
+
+  if (Array.isArray(ev.vetoes) && ev.vetoes.length > 0) {
+    nodes.push(
+      el(
+        "div",
+        { class: "oss-veto-box" },
+        ev.vetoes.map((v) => `[${v.code}] ${v.label}: ${v.reason}`).join(" · "),
+      ),
+    );
+  }
+
+  if (Array.isArray(ev.factors) && ev.factors.length > 0) {
+    nodes.push(
+      el(
+        "div",
+        { class: "oss-factors" },
+        ...ev.factors.map((f) => {
+          const valStr = f.value === null || f.value === undefined ? f.state : `${f.value}${f.unit ? " " + f.unit : ""}`;
+          return el(
+            "span",
+            { class: `oss-factor is-${f.state}`, title: f.explanation || "" },
+            `${f.label}: ${valStr}`,
+          );
+        }),
+      ),
+    );
+  }
+
+  if (Array.isArray(ev.ladder) && ev.ladder.length > 0) {
+    nodes.push(
+      el(
+        "details",
+        {},
+        el("summary", { class: "caption" }, `${tr("ladder_label")} (${ev.ladder.length})`),
+        el(
+          "div",
+          { class: "caption" },
+          ...ev.ladder.map((s) => el("div", {}, `r=${s.rank} [${s.status}] ${s.label} — ${s.condition}`)),
+        ),
+      ),
+    );
+  }
+
+  return el("article", { class: `oss-signal-card ${cls}` }, ...nodes);
+}

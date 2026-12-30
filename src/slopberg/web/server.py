@@ -14,8 +14,19 @@ from urllib.parse import parse_qs, unquote, urlparse
 from slopberg import __version__
 from slopberg.core.i18n import SUPPORTED_LOCALES
 from slopberg.core.instruments import normalize_symbol
+from slopberg.core.pit import close_cutoff, is_visible
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import MCP_SCHEMA_VERSION, TOOL_SPECS, McpContext, call_tool
+
+from .terminal_data import (
+    build_company_view,
+    build_liquidity_view,
+    build_live_view,
+    build_macro_view,
+    build_market_risk_view,
+    build_portfolio_view,
+    build_trades_view,
+)
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 
@@ -25,6 +36,12 @@ _MIME_TYPES: dict[str, str] = {
     ".js": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".ttf": "font/ttf",
+    ".woff2": "font/woff2",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
 }
 
 _SECURITY_HEADERS: dict[str, str] = {
@@ -32,8 +49,8 @@ _SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self'; style-src 'self'; "
-        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     ),
 }
 
@@ -167,7 +184,7 @@ class WebApp:
         list_key: str,
         tail_limit: int,
         page_limit: int = 500,
-        max_pages: int = 25,
+        max_pages: int = 1000,
     ) -> dict[str, Any]:
         """Page through an MCP time-series/history tool and retain the latest `tail_limit` items."""
         args = {**base_args, "limit": page_limit}
@@ -184,8 +201,14 @@ class WebApp:
             collected.extend(next_env["data"].get(list_key) or [])
             cursor = next_env.get("next_cursor")
             pages += 1
+        truncated = bool(cursor)
         trailing = collected[-tail_limit:] if tail_limit > 0 else []
-        merged_data = {**env["data"], list_key: trailing, "returned_trailing": len(trailing)}
+        merged_data = {
+            **env["data"],
+            list_key: trailing,
+            "returned_trailing": len(trailing),
+            "truncated": truncated,
+        }
         return {**env, "data": merged_data, "next_cursor": None}
 
     def _json_response(self, status: int, payload: Any) -> tuple[int, dict[str, str], bytes]:
@@ -285,17 +308,45 @@ class WebApp:
                     {**entry.manifest.to_dict(), "source": entry.source}
                     for entry in self._ctx.registry.all_entries()
                 ]
+                as_of_day = self._ctx.provider.latest_session()
+                if self._ctx.privacy_mode is PrivacyMode.RESEARCH:
+                    watch_syms = {
+                        normalize_symbol(inst.symbol)
+                        for inst in self._ctx.provider.list_instruments(as_of=as_of_day)
+                    }
+                else:
+                    cutoff = close_cutoff(as_of_day)
+                    collected: list[str] = []
+                    raw_pf = self._ctx.provider.get_portfolio_snapshot(
+                        as_of=as_of_day,
+                        cutoff_instant=cutoff,
+                        privacy_mode=self._ctx.privacy_mode,
+                    )
+                    if raw_pf is not None and is_visible(
+                        raw_pf.as_of, raw_pf.known_at, as_of=as_of_day, cutoff_instant=cutoff
+                    ):
+                        collected.extend(
+                            pos.symbol
+                            for pos in raw_pf.positions
+                            if is_visible(pos.as_of, pos.known_at, as_of=as_of_day, cutoff_instant=cutoff)
+                        )
+                    collected.extend(self._ctx.provider.watchlist_symbols(as_of=as_of_day))
+                    if not collected:
+                        collected.extend(inst.symbol for inst in self._ctx.provider.list_instruments(as_of=as_of_day))
+                    watch_syms = {normalize_symbol(sym) for sym in collected}
             return self._json_response(
                 int(HTTPStatus.OK),
                 {
                     "version": __version__,
                     "schema_version": MCP_SCHEMA_VERSION,
                     "locale": self._ctx.config.locale,
+                    "ui_default_locale": "zh-CN",
                     "supported_locales": list(SUPPORTED_LOCALES),
                     "privacy_mode": self._ctx.privacy_mode.value,
                     "provider_id": self._ctx.provider.provider_id,
                     "primary_engine": self._ctx.config.signals.primary,
                     "compare_engines": list(self._ctx.config.signals.compare),
+                    "watch_universe_count": len(watch_syms),
                     "engines": engines,
                 },
             )
@@ -454,6 +505,69 @@ class WebApp:
                     "macro_series": macro_history,
                 },
             )
+
+        # Rich 8-panel terminal routes (read-only, strictly PIT and privacy-enforced)
+        if path == "/api/terminal/portfolio":
+            code, payload = build_portfolio_view(
+                self._ctx,
+                self._call_mcp,
+                self._call_mcp_trailing,
+                engine_id=_first(query, "engine_id"),
+                as_of=_first(query, "as_of"),
+            )
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/trades":
+            code, payload = build_trades_view(
+                self._ctx,
+                self._call_mcp,
+                self._call_mcp_trailing,
+                as_of=_first(query, "as_of"),
+            )
+            return self._json_response(code, payload)
+
+        if path.startswith("/api/terminal/company/"):
+            raw_sym = unquote(path[len("/api/terminal/company/") :]).strip()
+            if not raw_sym or "/" in raw_sym:
+                return self._error_response(int(HTTPStatus.BAD_REQUEST), "INVALID_SYMBOL", "Invalid company symbol.")
+            code, payload = build_company_view(
+                self._ctx,
+                self._call_mcp,
+                self._call_mcp_trailing,
+                raw_sym,
+                engine_id=_first(query, "engine_id"),
+                as_of=_first(query, "as_of"),
+                include_comparisons=_parse_bool(query, "include_comparisons", True),
+                bars_limit=_parse_int(query, "bars_limit", 180, minimum=20, maximum=400),
+                call_query=_first(query, "call_query"),
+            )
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/market-risk":
+            code, payload = build_market_risk_view(
+                self._ctx,
+                self._call_mcp,
+                self._call_mcp_trailing,
+                as_of=_first(query, "as_of"),
+            )
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/liquidity":
+            code, payload = build_liquidity_view(self._ctx, as_of=_first(query, "as_of"))
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/macro":
+            code, payload = build_macro_view(
+                self._ctx,
+                self._call_mcp,
+                self._call_mcp_trailing,
+                as_of=_first(query, "as_of"),
+            )
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/live":
+            code, payload = build_live_view(self._ctx, as_of=_first(query, "as_of"))
+            return self._json_response(code, payload)
 
         return self._error_response(int(HTTPStatus.NOT_FOUND), "NOT_FOUND", "Unknown API endpoint.")
 

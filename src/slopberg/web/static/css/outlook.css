@@ -1,0 +1,49 @@
+.lqo-shell,.lqo-calendar {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.lqo-shell .lq-panel {min-width:0}
+.lqo-shell .lq-muted {margin:6px 0;line-height:1.6}
+.lqo-shell .lq-pair>span:last-child {text-align:right}
+.lqo-shell .lq-note {overflow-wrap:anywhere}
+.lqo-head {display:flex;justify-content:space-between;align-items:center;gap:6px 12px;flex-wrap:wrap}
+.lqo-head strong {font-size:16px;font-weight:600}
+.lqo-head label {font-size:13px;color:var(--muted)}
+.lqo-head select {padding:4px 6px;min-height:32px;background:var(--paper);border:1px solid var(--frame);color:var(--ink)}
+.lqo-list {container-type:inline-size}
+.lqo-days {max-height:23rem;overflow:auto;scrollbar-color:var(--frame) var(--paper);margin-bottom:6px}
+.lqo-list .lqo-day {
+  display:grid;align-items:center;grid-template-columns:54px minmax(80px,1fr) minmax(148px,1.3fr) minmax(130px,1fr);
+  gap:5px;width:100%;padding:10px 8px;min-height:40px;line-height:1.45;
+  border:0;border-bottom:1px solid var(--line);text-align:left;font-size:14px;
+  background:transparent;color:var(--ink);font-weight:400;font-variant-numeric:tabular-nums;
+}
+.lqo-day:not(:has(.lqo-amounts)) {grid-template-columns:54px 1fr auto}
+.lqo-day span:last-child,.lqo-amounts {text-align:right}
+.lqo-day .lqo-amounts {font:13px var(--num);color:var(--muted)}
+.lqo-list .lqo-labels {font-size:13px;color:var(--muted);min-height:0;padding-block:6px}
+.lqo-list button.lqo-day:hover {background:var(--wash)}
+.lqo-list button.lqo-day[aria-pressed=true] {background:var(--tint);color:var(--ink);box-shadow:inset 2px 0 var(--rail)}
+.lqo-list button.lqo-day:focus-visible {outline-offset:-3px}
+.lqo-shell .lqo-net {font:600 21px/1.4 var(--num);margin:10px 0;color:var(--amber-bright)}
+.lqo-checks {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:12px;margin-top:9px}
+.lqo-checks>div {border-top:3px solid var(--lq-good);padding-top:9px}
+.lqo-shell details {min-width:0;max-width:100%}
+.lqo-shell .liquidity-scroll {max-width:100%;overflow-x:auto}
+@container (max-width:490px) {
+  .lqo-list .lqo-day {grid-template-columns:52px minmax(0,1fr) auto;padding-inline:6px;font-size:13px}
+  .lqo-amounts {display:none}
+}
+@container (max-width:285px) {
+  .lqo-list .lqo-day {grid-template-columns:48px minmax(0,1fr);gap:0 4px}
+  .lqo-day span:last-child {grid-column:2;text-align:left}
+  .lqo-list .lqo-labels {display:none}
+}
+@media (pointer:coarse) {
+  .lqo-list button.lqo-day,.lqo-head select {min-height:44px}
+  .lqo-head select {font-size:16px}
+}
+.lqo-shell .lqo-net,.lqo-list .lqo-amounts {font-variant-numeric:tabular-nums}
+.lqo-checks>div:nth-child(2) {border-color:var(--lq-watch)}
+.lqo-checks>div:last-child {border-color:var(--lq-bad)}
+@container monitor (max-width:750px) {
+  .lqo-checks {grid-template-columns:minmax(0,1fr);gap:8px}
+  .lqo-shell .lqo-net {font-size:18px}
+}

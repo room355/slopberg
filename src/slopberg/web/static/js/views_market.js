@@ -1,0 +1,963 @@
+import {
+  svgAreaLineChart,
+  svgBreadthGauge,
+  svgDualLineChart,
+  svgHawkDoveMeter,
+  svgLiquidityForward,
+} from "./charts.js";
+import {
+  el,
+  fetchJson,
+  fmtNum,
+  fmtSigned,
+  openSheet,
+  pageBar,
+  pick,
+  state,
+  tr,
+} from "./core.js";
+
+export async function renderMarketRiskView(root, gen) {
+  document.title = `${tr("nav_market_risk")} · ${tr("brand")}`;
+  const { ok, data: doc } = await fetchJson("/api/terminal/market-risk");
+  if (gen !== state.renderGeneration) return;
+
+  const nodes = [pageBar(tr("nav_market_risk"))];
+  if (!ok || !doc) {
+    nodes.push(el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, tr("unavailable"))));
+    root.replaceChildren(...nodes);
+    return;
+  }
+
+  const ov = doc.overview || {};
+  const vix = doc.vix || {};
+  const moves = doc.expected_moves || {};
+  const breadth = doc.breadth || {};
+  const cross = doc.cross_market || {};
+  const trend = doc.trend || {};
+
+  const stack = el("div", { class: "mr-page mr-stack" });
+  stack.appendChild(
+    el(
+      "header",
+      { class: "heading" },
+      el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_market_risk")), el("p", { class: "name-line" }, `${pick("截止收盘", "As of")} ${doc.as_of || "—"}`)),
+    ),
+  );
+
+  // Top overview posture strip
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card card-pad mr-overview" },
+      el(
+        "header",
+        {},
+        el("h2", {}, pick("市场风险总览", "Market Risk Posture")),
+        el("span", { class: `mr-overview-posture mr-tone-${vix.tone || "calm"}` }, pick(ov.posture_zh, ov.posture_en)),
+      ),
+      el(
+        "div",
+        { class: "mr-overview-grid" },
+        ...(ov.tiles || []).map((t) =>
+          el(
+            "article",
+            { class: `mr-overview-tile mr-tone-${t.tone || "muted"}` },
+            el("span", {}, pick(t.label_zh, t.label_en)),
+            el("strong", {}, pick(t.value, t.value_en || t.value)),
+            el("small", {}, pick(t.detail, t.detail_en || t.detail)),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  // VIX Term Structure + SVG trend + clean generic regime rules (zero course codes!)
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card mr-summary" },
+      el("header", {}, el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")), el("span", {}, `${pick("状态", "Regime")}: ${pick(vix.regime, vix.regime_en || vix.regime) || "—"}`)),
+      el(
+        "div",
+        { class: "mr-metrics" },
+        el("div", { class: "mr-primary" }, el("span", {}, "VIX / VIX3M (R)"), el("strong", {}, fmtNum(vix.ratio, 3)), el("b", {}, ` · ${pick(vix.regime, vix.regime_en || vix.regime) || ""}`)),
+        el("div", {}, el("span", {}, "VIX"), el("strong", {}, fmtNum(vix.vix, 2))),
+        el("div", {}, el("span", {}, "VIX3M"), el("strong", {}, fmtNum(vix.vix3m, 2))),
+      ),
+      el("div", { class: "oss-svg-box" }, svgAreaLineChart(vix.series || [], { valueKey: "vix", dateKey: "date", stroke: "#ffb000", height: 130 })),
+      el(
+        "details",
+        { class: "mr-rules" },
+        el("summary", { class: "caption" }, pick("查看 VIX 期限结构五档通用规则", "View VIX Term Structure Regimes")),
+        ...(vix.rules || []).map((r) =>
+          el("p", { class: "caption" }, el("strong", {}, `${pick(r.name_zh, r.name_en)} (${r.criteria}): `), pick(r.note_zh, r.note_en || r.note_zh)),
+        ),
+      ),
+    ),
+  );
+
+  // Expected moves (±1σ) + Index trend
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card card-pad" },
+      el("h2", {}, pick("标普 500 隐含预期波幅（±1σ / ~68%）", "Implied SPX Expected Move (±1σ)")),
+      el(
+        "p",
+        { class: "caption" },
+        `SPX ${fmtNum(moves.spx_ref, 1)}${moves.spx_proxy_source ? ` (${pick("按", "Proxy")} ${moves.spx_proxy_source})` : ""} · VIX ${fmtNum(moves.vix, 2)}`,
+      ),
+      el(
+        "div",
+        { class: "mr-table-scroll" },
+        (moves.horizons || []).length
+          ? el(
+              "table",
+              {},
+              el("thead", {}, el("tr", {}, el("th", {}, pick("期限", "Horizon")), el("th", {}, pick("波幅", "Move %")), el("th", {}, pick("点数", "Points")), el("th", {}, pick("指数区间", "Range")))),
+              el(
+                "tbody",
+                {},
+                ...(moves.horizons || []).map((h) =>
+                  el("tr", {}, el("th", { scope: "row" }, pick(h.label_zh, h.label_en)), el("td", {}, `±${fmtNum(h.pct, 2)}%`), el("td", {}, `±${fmtNum(h.points, 1)}`), el("td", {}, `${fmtNum(h.low, 1)} – ${fmtNum(h.high, 1)}`)),
+                ),
+              ),
+            )
+          : el("p", { class: "caption" }, pick("当前数据集未包含 VIX 或指数参考价，暂无法计算隐含波幅。", "VIX or index reference unavailable for implied move range.")),
+      ),
+    ),
+  );
+
+  // Market Breadth + Gamma
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card card-pad mr-context" },
+      el("h2", {}, pick("市场宽度与期权 Gamma 环境", "Market Breadth & Options Gamma")),
+      el(
+        "div",
+        { class: "mr-micro-hero" },
+        el(
+          "article",
+          { class: "mr-tone-calm" },
+          el("h3", {}, "SPX > SMA50 / SMA200"),
+          el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.spx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.spx_above_sma200_pct, 1)}%`),
+          svgBreadthGauge(breadth.spx_above_sma50_pct),
+        ),
+        el(
+          "article",
+          { class: "mr-tone-calm" },
+          el("h3", {}, "NDX > SMA50 / SMA200"),
+          el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.ndx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.ndx_above_sma200_pct, 1)}%`),
+          svgBreadthGauge(breadth.ndx_above_sma50_pct),
+        ),
+        el(
+          "article",
+          { class: breadth.gamma_direction === "negative" ? "mr-tone-alert mr-micro-alert" : (breadth.gamma_direction === "positive" ? "mr-tone-calm" : "mr-tone-muted") },
+          el("h3", {}, pick("期权 Gamma 环境", "Dealer Gamma")),
+          el("p", {}, breadth.gamma_direction === "negative" ? pick("负 Gamma（波动放大）", "Negative Gamma") : (breadth.gamma_direction === "positive" ? pick("正 Gamma（做市商缓冲）", "Positive Gamma") : "—")),
+          el("small", {}, breadth.gamma_flip_spx != null ? `Gamma Flip ≈ SPX ${fmtNum(breadth.gamma_flip_spx, 0)}` : "—"),
+        ),
+      ),
+    ),
+  );
+
+  // Cross-market 4 factors (Oil, DXY with 5D/20D trend + sparkline, Copper/Gold, Rates)
+  const metalIsGold = cross.copper == null && cross.gold != null;
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card card-pad mr-context" },
+      el("h2", {}, metalIsGold ? pick("原油、美元、黄金与美债利率", "Crude Oil, DXY, Gold & Rates") : pick("原油、美元、铜与美债利率", "Crude Oil, DXY, Copper & Rates")),
+      el(
+        "div",
+        { class: "mr-factors" },
+        el(
+          "article",
+          {},
+          el("h3", {}, pick("WTI 原油", "WTI Crude")),
+          el("strong", {}, cross.wti_oil != null ? `$${fmtNum(cross.wti_oil, 2)}` : "—"),
+          el("span", { class: "mr-factor-unit" }, cross.wti_5d_pct != null ? `/bbl · 5D ${fmtSigned(cross.wti_5d_pct, 2, "%")}` : "/bbl"),
+        ),
+        el(
+          "article",
+          {},
+          el("h3", {}, pick("美元指数 DXY", "US Dollar (DXY)")),
+          el("strong", {}, fmtNum(cross.dxy, 2)),
+          el(
+            "dl",
+            {},
+            el("div", {}, el("dt", {}, pick("5 日变化", "5D Chg")), el("dd", {}, fmtSigned(cross.dxy_5d_pct, 2, "%"))),
+            el("div", {}, el("dt", {}, pick("20 日变化", "20D Chg")), el("dd", {}, fmtSigned(cross.dxy_20d_pct, 2, "%"))),
+          ),
+        ),
+        metalIsGold
+          ? el(
+              "article",
+              {},
+              el("h3", {}, pick("黄金 (XAU)", "Gold")),
+              el("strong", {}, `$${fmtNum(cross.gold, 1)}`),
+              el("span", { class: "mr-factor-unit" }, cross.gold_5d_pct != null ? `/oz · 5D ${fmtSigned(cross.gold_5d_pct, 2, "%")}` : "/oz"),
+            )
+          : el("article", {}, el("h3", {}, pick("铜价 (HG)", "Copper")), el("strong", {}, cross.copper != null ? `$${fmtNum(cross.copper, 2)}` : "—"), el("span", { class: "mr-factor-unit" }, "/lb")),
+        el(
+          "article",
+          {},
+          el("h3", {}, pick("美债利率", "Treasury Yields")),
+          el("strong", {}, cross.dgs10 != null ? `${fmtNum(cross.dgs10, 2)}%` : "—"),
+          el(
+            "dl",
+            {},
+            el("div", {}, el("dt", {}, "2Y"), el("dd", {}, cross.dgs2 != null ? `${fmtNum(cross.dgs2, 2)}%` : "—")),
+            el("div", {}, el("dt", {}, "2s10s"), el("dd", {}, fmtSigned(cross.spread_2s10s, 2, "pp"))),
+          ),
+        ),
+      ),
+      el(
+        "div",
+        { class: "oss-svg-box" },
+        svgAreaLineChart(cross.dxy_series || [], { valueKey: "value", dateKey: "date", stroke: "#ffd166", height: 110 }),
+      ),
+    ),
+  );
+
+  // Index Trend Monitor
+  stack.appendChild(
+    el(
+      "section",
+      { class: "card card-pad mr-monitor" },
+      el("header", {}, el("h2", {}, pick("大盘指数趋势与均线触发位", "Index Trend & Moving-Average Triggers")), el("span", { class: "oss-pill" }, `${trend.symbol || "SPY"} · ${pick(trend.regime_label, trend.regime_label_en || trend.regime_label) || "—"}`)),
+      el(
+        "div",
+        { class: "mr-table-scroll" },
+        el(
+          "table",
+          {},
+          el("thead", {}, el("tr", {}, el("th", {}, pick("均线", "Line")), el("th", {}, pick("现价", "Close")), el("th", {}, pick("均线位置", "Level")), el("th", {}, pick("偏离幅度", "Distance")))),
+          el(
+            "tbody",
+            {},
+            ...(trend.lines || []).map((ln) =>
+              el("tr", {}, el("th", { scope: "row" }, ln.name), el("td", {}, fmtNum(trend.close, 2)), el("td", {}, fmtNum(ln.level, 2)), el("td", {}, fmtSigned(ln.distance_pct, 2, "%"))),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  nodes.push(stack);
+  root.replaceChildren(...nodes);
+}
+
+export async function renderLiquidityView(root, gen) {
+  document.title = `${tr("nav_liquidity")} · ${tr("brand")}`;
+  const { ok, data: doc } = await fetchJson("/api/terminal/liquidity");
+  if (gen !== state.renderGeneration) return;
+
+  const nodes = [pageBar(tr("nav_liquidity"))];
+  if (!ok || !doc || !doc.summary) {
+    nodes.push(
+      el("header", { class: "heading" }, el("h1", { class: "page-title" }, tr("nav_liquidity"))),
+      el("section", { class: "card card-pad" }, el("p", { class: "caption" }, pick("本地数据目录未配置 liquidity.json；切换至 --provider demo 可查看完整的八周财政准备金前瞻演示。", "No local liquidity.json loaded; run with --provider demo to preview the 8-week forward reserve model."))),
+    );
+    root.replaceChildren(...nodes);
+    return;
+  }
+
+  const sum = doc.summary;
+  const weeks = doc.forward_weeks || [];
+  const anchors = doc.anchors || {};
+  const balance = doc.balance_sheet || [];
+  const rules = doc.rules || [];
+
+  const drawPanel = () => {
+    const panel = el("div", { class: "macro-stack liquidity-panel" });
+    panel.appendChild(
+      el(
+        "header",
+        { class: "heading lq-heading" },
+        el(
+          "div",
+          { class: "headcopy" },
+          el(
+            "h1",
+            { class: "page-title" },
+            tr("nav_liquidity"),
+            el("span", { class: "lq-regime", "data-tone": sum.regime || "watch" }, pick(sum.regime_label_zh, sum.regime_label_en)),
+          ),
+          el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("数据源", "Source")}: ${doc.source}`),
+        ),
+      ),
+    );
+
+    // Top assessment card + 4 liquidity metrics (dynamic ON RRP & SOFR thresholds)
+    const rrpLow = sum.on_rrp_b != null && Number(sum.on_rrp_b) < 50;
+    const sofrPos = sum.sofr_effr_bp != null && Number(sum.sofr_effr_bp) > 0;
+    panel.appendChild(
+      el(
+        "section",
+        { class: "lq-assessment" },
+        el("h2", {}, pick("近期流动性综述", "Liquidity Assessment")),
+        el("p", {}, pick(sum.headline_zh, sum.headline_en)),
+        el(
+          "div",
+          { class: "lq-overview" },
+          el(
+            "div",
+            { class: "lq-tile", "data-tone": sum.on_rrp_b == null ? "muted" : (rrpLow ? "watch" : "calm") },
+            el("strong", {}, "ON RRP"),
+            el("b", {}, sum.on_rrp_b != null ? `$${fmtNum(sum.on_rrp_b, 1)}B` : "—"),
+            el("small", {}, sum.on_rrp_b == null ? "—" : (rrpLow ? pick("缓冲低于 $50B", "Below $50B buffer") : pick("缓冲充裕（≥$50B）", "Ample cushion (≥$50B)"))),
+          ),
+          el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, "TGA"), el("b", {}, sum.tga_b != null ? `$${fmtNum(sum.tga_b, 1)}B` : "—"), el("small", {}, pick("财政部一般账户", "Treasury General Account"))),
+          el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, pick("银行准备金", "Bank Reserves")), el("b", {}, sum.reserves_b != null ? `$${fmtNum(sum.reserves_b, 1)}B` : "—"), el("small", {}, "H.4.1")),
+          el("div", { class: "lq-tile", "data-tone": sum.sofr_effr_bp == null ? "muted" : (sofrPos ? "watch" : "calm") }, el("strong", {}, "SOFR − EFFR"), el("b", {}, sum.sofr_effr_bp != null ? `${fmtSigned(sum.sofr_effr_bp, 1)} bp` : "—"), el("small", {}, pick("非季末回购利差", "Repo Funding Spread"))),
+        ),
+      ),
+    );
+
+    // Sticky liquidity tabs
+    const lqTabs = [
+      ["forward", tr("tab_lq_forward")],
+      ["balance", tr("tab_lq_balance")],
+      ["rules", tr("tab_lq_rules")],
+    ];
+    panel.appendChild(
+      el(
+        "div",
+        { class: "lq-tabs" },
+        ...lqTabs.map(([k, lbl]) =>
+          el(
+            "button",
+            {
+              type: "button",
+              "aria-pressed": state.liquidityTab === k ? "true" : "false",
+              onclick: () => {
+                state.liquidityTab = k;
+                drawPanel();
+              },
+            },
+            lbl,
+          ),
+        ),
+      ),
+    );
+
+    if (state.liquidityTab === "forward" && weeks.length > 0) {
+      const selIdx = Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx));
+      const w = weeks[selIdx];
+      const scKey = state.liquidityScenario;
+      const scName = scKey === "tight" ? pick("偏紧", "Tight") : scKey === "loose" ? pick("偏松", "Loose") : pick("基准", "Base");
+      const scVal = scKey === "tight" ? w.tight_b : scKey === "loose" ? w.loose_b : w.base_b;
+      const scCum = scKey === "tight" ? w.cum_tight_b : scKey === "loose" ? w.cum_loose_b : w.cum_base_b;
+
+      const cumChk = el("input", {
+        type: "checkbox",
+        onchange: (e) => {
+          state.liquidityShowCum = e.target.checked;
+          drawPanel();
+        },
+      });
+      cumChk.checked = state.liquidityShowCum;
+
+      const valField = scKey === "tight" ? "tight_b" : scKey === "loose" ? "loose_b" : "base_b";
+      const validScWeeks = weeks.filter((wk) => wk[valField] != null && Number.isFinite(Number(wk[valField])));
+      const dynDrain = validScWeeks.length ? validScWeeks.reduce((a, b) => (Number(b[valField]) < Number(a[valField]) ? b : a)) : null;
+      const dynRelease = validScWeeks.length ? validScWeeks.reduce((a, b) => (Number(b[valField]) > Number(a[valField]) ? b : a)) : null;
+
+      panel.appendChild(
+        el(
+          "section",
+          { class: "lq-panel lw-panel" },
+          el("h2", {}, pick("未来八周 · 财政对准备金的影响", "8-Week Treasury Impact on Bank Reserves")),
+          el(
+            "div",
+            { class: "lq-buttons" },
+            el(
+              "div",
+              { class: "macro-filters" },
+              ...[["tight", pick("偏紧", "Tight")], ["base", pick("基准", "Base")], ["loose", pick("偏松", "Loose")]].map(([sc, lbl]) =>
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    "aria-pressed": scKey === sc ? "true" : "false",
+                    onclick: () => {
+                      state.liquidityScenario = sc;
+                      drawPanel();
+                    },
+                  },
+                  lbl,
+                ),
+              ),
+            ),
+            el("label", {}, cumChk, pick("累计线", "Cumulative")),
+          ),
+          el("p", { class: "lw-key" }, pick("银行视角 · ＋释放 / −回笼 · 竖线为偏紧至偏松情景范围 · 单位 B（十亿美元）", "Bank perspective: + Release / − Drain · Whiskers show tight-to-loose range ($B)")),
+          el(
+            "div",
+            { class: "oss-svg-box" },
+            svgLiquidityForward(weeks, {
+              scenario: scKey,
+              showCum: state.liquidityShowCum,
+              selectedIdx: selIdx,
+              onSelect: (idx) => {
+                state.liquidityWeekIdx = idx;
+                drawPanel();
+              },
+            }),
+          ),
+          el(
+            "div",
+            { class: "lw-parts" },
+            el("span", {}, `${pick("最强回笼", "Max Drain")}: `, el("strong", { class: "lq-negative" }, dynDrain ? `${dynDrain.week} ${fmtSigned(dynDrain[valField], 1)}B` : "—")),
+            el("span", {}, `${pick("最大释放", "Max Release")}: `, el("strong", { class: "lq-positive" }, dynRelease ? `${dynRelease.week} ${fmtSigned(dynRelease[valField], 1)}B` : "—")),
+          ),
+          el(
+            "div",
+            { class: "lw-read" },
+            el("strong", {}, `${w.week}（${w.start_date} – ${w.end_date}）· ${scName}`),
+            el(
+              "p",
+              {},
+              `${pick("当周影响", "Weekly")} `,
+              el("strong", { class: (scVal ?? 0) >= 0 ? "lq-positive" : "lq-negative" }, scVal != null ? `${fmtSigned(scVal, 2)}B` : "—"),
+              ` · ${pick("自起点累计", "Cumulative")} `,
+              el("strong", { class: (scCum ?? 0) >= 0 ? "lq-positive" : "lq-negative" }, scCum != null ? `${fmtSigned(scCum, 2)}B` : "—"),
+            ),
+            el("p", { class: "lq-muted" }, `${pick("税支影响", "Tax/Spend")} ${w.tax_spend_b != null ? `${fmtSigned(w.tax_spend_b, 1)}B` : "—"} · ${pick("债务净影响", "Debt Net")} ${w.debt_net_b != null ? `${fmtSigned(w.debt_net_b, 1)}B` : "—"} · ${pick("情景区间", "Range")} ${w.tight_b != null ? `${fmtSigned(w.tight_b, 1)}B` : "—"} ${pick("至", "to")} ${w.loose_b != null ? `${fmtSigned(w.loose_b, 1)}B` : "—"}`),
+            el("p", {}, pick(w.note, w.note_en || w.note)),
+          ),
+        ),
+      );
+
+      // Interactive client-side Reserve Scenario Calculator (persisted in state across redraws/locale switches)
+      const targets = anchors.targets || [];
+      if (targets.length > 0 && Number.isFinite(anchors.tga_start_b)) {
+        const goalSel = el(
+          "select",
+          {},
+          ...targets.map((t) => el("option", { value: t.value_b }, `${pick(t.label, t.label_en || t.label)} · $${t.value_b}B`)),
+        );
+        if (state.liquidityCalcGoal !== null && targets.some((t) => String(t.value_b) === String(state.liquidityCalcGoal))) {
+          goalSel.value = String(state.liquidityCalcGoal);
+        }
+        const assetsInp = el("input", { type: "number", step: "5", value: state.liquidityCalcAssets ?? "0" });
+        const otherInp = el("input", { type: "number", step: "5", value: state.liquidityCalcOther ?? "0" });
+        const calcOut = el("output", {});
+
+        const recalc = () => {
+          state.liquidityCalcGoal = goalSel.value;
+          state.liquidityCalcAssets = assetsInp.value;
+          state.liquidityCalcOther = otherInp.value;
+          const tgaDelta = Number(goalSel.value) - Number(anchors.tga_start_b);
+          const assetDelta = Number(assetsInp.value) || 0;
+          const otherDelta = Number(otherInp.value) || 0;
+          const resDelta = assetDelta - tgaDelta - otherDelta;
+          calcOut.textContent = `=> ${pick("预计准备金净变化", "Projected Reserve Change")}: ${fmtSigned(resDelta, 1)}B (${pick("TGA 变化", "TGA Δ")} ${fmtSigned(tgaDelta, 1)}B)`;
+        };
+        goalSel.addEventListener("change", recalc);
+        assetsInp.addEventListener("input", recalc);
+        otherInp.addEventListener("input", recalc);
+        recalc();
+
+        panel.appendChild(
+          el(
+            "section",
+            { class: "lq-panel lf-case" },
+            el("h2", {}, pick("准备金情景试算器", "Interactive Reserve Scenario Calculator")),
+            el("p", { class: "lq-muted" }, `${pick("以当前 TGA", "Starting TGA")} $${fmtNum(anchors.tga_start_b, 1)}B ${pick("为起点，测算余额变化对银行准备金的净影响。", "as baseline.")}`),
+            el(
+              "div",
+              { class: "lf-fields" },
+              el("label", {}, pick("财政 TGA 目标假设", "Target TGA"), goalSel),
+              el("label", {}, pick("联储总资产变化（B）", "Fed Assets Δ ($B)"), assetsInp),
+              el("label", {}, pick("其他负债/ON RRP 变化（B）", "Other Liabilities Δ ($B)"), otherInp),
+            ),
+            el("div", { class: "lq-expression" }, pick("预计准备金变化 = 联储总资产变化 − TGA 变化 − 其他负债变化", "ΔReserves = ΔFedAssets − ΔTGA − ΔOtherLiabilities"), " ", calcOut),
+          ),
+        );
+      }
+    }
+
+    if (state.liquidityTab === "balance") {
+      panel.appendChild(
+        el(
+          "section",
+          { class: "lq-panel" },
+          el("h2", {}, pick("美联储 H.4.1 资产负债表与准备金拆解", "Fed H.4.1 Balance Sheet & Reserves")),
+          el(
+            "table",
+            { class: "lq-table" },
+            el("thead", {}, el("tr", {}, el("th", {}, pick("科目", "Item")), el("th", {}, pick("余额 ($B)", "Balance ($B)")), el("th", {}, pick("周变动 ($B)", "WoW ($B)")))),
+            el(
+              "tbody",
+              {},
+              ...balance.map((row) =>
+                el("tr", { class: row.role === "measured" ? "lq-measured" : "" }, el("td", {}, pick(row.item_zh, row.item_en)), el("td", {}, fmtNum(row.level_b, 1)), el("td", { class: "lq-change" }, fmtSigned(row.wow_b, 1))),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (state.liquidityTab === "rules") {
+      panel.appendChild(
+        el(
+          "section",
+          { class: "lq-panel" },
+          el("h2", {}, pick("流动性预警规则", "Liquidity Monitoring Rules")),
+          el(
+            "div",
+            { class: "liquidity-rules" },
+            ...rules.map((r) =>
+              el(
+                "article",
+                { class: "liquidity-rule" },
+                el("div", { class: "liquidity-row" }, el("span", { class: `liquidity-badge liquidity-${r.status}` }, r.status.toUpperCase()), el("strong", {}, pick(r.label_zh, r.label_en || r.label_zh)), el("b", {}, r.value)),
+                el("p", {}, pick(r.detail_zh, r.detail_en || r.detail_zh)),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    root.replaceChildren(pageBar(tr("nav_liquidity")), panel);
+  };
+
+  drawPanel();
+}
+
+export async function renderMacroView(root, gen) {
+  document.title = `${tr("nav_macro")} · ${tr("brand")}`;
+  const { ok, data: doc } = await fetchJson("/api/terminal/macro");
+  if (gen !== state.renderGeneration) return;
+
+  if (!ok || !doc) {
+    root.replaceChildren(pageBar(tr("nav_macro")), el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, tr("unavailable"))));
+    return;
+  }
+
+  const drawMacro = () => {
+    const stack = el("div", { class: "macro-page macro-stack" });
+    stack.appendChild(
+      el(
+        "header",
+        { class: "heading" },
+        el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_macro")), el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"}`)),
+      ),
+    );
+
+    // Top 4 overview tiles
+    stack.appendChild(
+      el(
+        "section",
+        { class: "card macro-overview" },
+        el("h2", {}, pick("宏观核心脉搏", "Macro Pulse")),
+        el(
+          "div",
+          { class: "macro-overview-grid" },
+          ...(doc.overview_tiles || []).map((t) =>
+            el("article", { class: "macro-overview-tile", "data-tone": t.tone || "calm" }, el("span", {}, pick(t.label_zh, t.label_en)), el("strong", {}, pick(t.value, t.value_en || t.value)), el("small", {}, pick(t.detail, t.detail_en || t.detail))),
+          ),
+        ),
+      ),
+    );
+
+    // Hero cards: Next Tier-1 & Latest Tier-1
+    const nextT1 = doc.hero?.next_tier1;
+    const latestT1 = doc.hero?.latest_tier1;
+    if (nextT1 || latestT1) {
+      stack.appendChild(
+        el(
+          "div",
+          { class: "macro-hero" },
+          el(
+            "section",
+            { class: "card macro-section" },
+            el("h2", {}, pick("下一场重磅发布", "Next Tier-1 Release")),
+            nextT1
+              ? el("div", {}, el("h3", { class: "macro-title" }, pick(nextT1.name_zh, nextT1.name_en)), el("p", {}, `${nextT1.scheduled_date_et} · ${nextT1.time_et} · ${pick("参考期", "Ref")} ${nextT1.reference_period}`), el("dl", { class: "macro-facts" }, el("div", {}, el("dt", {}, pick("前值参考", "Prior")), el("dd", {}, nextT1.prior || "—"))))
+              : el("p", { class: "macro-empty" }, pick("暂无排期事件", "No upcoming Tier-1 event")),
+          ),
+          el(
+            "section",
+            { class: "card macro-section" },
+            el("h2", {}, pick("最新 Tier-1 结果", "Latest Tier-1 Result")),
+            latestT1
+              ? el("div", {}, el("h3", { class: "macro-title" }, pick(latestT1.name_zh, latestT1.name_en)), el("p", {}, `${latestT1.scheduled_date_et} · ${pick("参考期", "Ref")} ${latestT1.reference_period}`), el("strong", { class: "macro-actual" }, latestT1.actual != null ? String(latestT1.actual) : "—"))
+              : el("p", { class: "macro-empty" }, pick("暂无已公布结果", "No recent Tier-1 result")),
+          ),
+        ),
+      );
+    }
+
+    // Grouped indicators with click-to-chart sheet
+    const histMap = doc.series_history || {};
+    for (const grp of doc.groups || []) {
+      stack.appendChild(
+        el(
+          "section",
+          { class: "card macro-section" },
+          el("h2", {}, pick(grp.title_zh, grp.title_en)),
+          el(
+            "div",
+            { class: "macro-pinned-grid" },
+            ...(grp.items || []).map((item) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "macro-pin-card",
+                  onclick: () => {
+                    const pts = histMap[item.series_id] || [];
+                    openSheet(
+                      `${item.series_id} · ${pick(item.label_zh, item.label_en)}`,
+                      el(
+                        "div",
+                        { class: "macro-sheet" },
+                        el("p", {}, `${pick("最新值", "Latest")}: ${fmtNum(item.value, 2)} ${item.unit || ""}（${item.date}）`),
+                        el("div", { class: "oss-svg-box" }, svgAreaLineChart(pts, { valueKey: "value", dateKey: "date", height: 220 })),
+                      ),
+                    );
+                  },
+                },
+                el("div", { class: "macro-pin-top" }, el("span", {}, item.series_id), el("small", {}, item.date || "—")),
+                el("div", { class: "macro-pin-title" }, pick(item.label_zh, item.label_en)),
+                el("div", { class: "macro-pin-val" }, item.value != null ? `${fmtNum(item.value, 2)}${item.unit || ""}` : "—"),
+                el("div", { class: "macro-pin-cta" }, histMap[item.series_id]?.length ? pick("点击查看走势图 ↗", "View chart ↗") : pick("最新观测", "Latest")),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Macro Calendar with Tier & Status filters
+    const allCal = doc.calendar || [];
+    const filteredCal = allCal.filter((ev) => {
+      if (state.macroCalTier === "t1" && ev.tier !== 1) return false;
+      if (state.macroCalStatus === "upcoming" && ev.status !== "awaiting_release") return false;
+      if (state.macroCalStatus === "released" && ev.status !== "released_complete") return false;
+      return true;
+    });
+    stack.appendChild(
+      el(
+        "section",
+        { class: "card macro-section" },
+        el("h2", {}, pick("宏观日历", "Macro Calendar")),
+        el(
+          "div",
+          { class: "macro-controls" },
+          el(
+            "div",
+            { class: "macro-filters" },
+            el("button", { type: "button", "aria-pressed": state.macroCalTier === "all" ? "true" : "false", onclick: () => { state.macroCalTier = "all"; drawMacro(); } }, pick("全部", "All")),
+            el("button", { type: "button", "aria-pressed": state.macroCalTier === "t1" ? "true" : "false", onclick: () => { state.macroCalTier = "t1"; drawMacro(); } }, pick("仅 Tier-1", "Tier-1 Only")),
+          ),
+          el(
+            "div",
+            { class: "macro-filters" },
+            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "upcoming" ? "true" : "false", onclick: () => { state.macroCalStatus = "upcoming"; drawMacro(); } }, pick("即将公布", "Upcoming")),
+            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "released" ? "true" : "false", onclick: () => { state.macroCalStatus = "released"; drawMacro(); } }, pick("近期已公布", "Released")),
+            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "all" ? "true" : "false", onclick: () => { state.macroCalStatus = "all"; drawMacro(); } }, pick("全部日期", "All Dates")),
+          ),
+        ),
+        filteredCal.length
+          ? el(
+              "div",
+              {},
+              ...filteredCal.map((ev) =>
+                el(
+                  "div",
+                  { class: "macro-row" },
+                  el("div", {}, el("span", { class: "macro-tag" }, `Tier-${ev.tier}`), " ", el("strong", {}, pick(ev.name_zh, ev.name_en))),
+                  el("p", {}, `${ev.scheduled_date_et} ${ev.time_et} · ${pick("参考期", "Ref")} ${ev.reference_period}`),
+                  el("dl", { class: "macro-facts" }, el("div", {}, el("dt", {}, pick("前值", "Prior")), el("dd", {}, ev.prior != null ? String(ev.prior) : "—")), ev.actual != null ? el("div", {}, el("dt", {}, pick("实际", "Actual")), el("dd", {}, String(ev.actual))) : null),
+                ),
+              ),
+            )
+          : el("p", { class: "macro-empty" }, pick("当前筛选条件下暂无日历事件。", "No matching calendar events.")),
+      ),
+    );
+
+    // FOMC Statement Paragraph Diff
+    if (doc.fomc_diff?.paragraphs?.length) {
+      stack.appendChild(
+        el(
+          "section",
+          { class: "card macro-section" },
+          el("h2", {}, `${pick("FOMC 声明段落对比", "FOMC Statement Diff")} (${doc.fomc_diff.prev_meeting} → ${doc.fomc_diff.curr_meeting})`),
+          ...doc.fomc_diff.paragraphs.map((p) => {
+            const cls = p.status === "added" ? "oss-diff-add" : p.status === "removed" ? "oss-diff-del" : "oss-diff-eq";
+            const prefix = p.status === "added" ? "+ " : p.status === "removed" ? "− " : "  ";
+            return el("p", { class: cls }, prefix + p.text);
+          }),
+        ),
+      );
+    }
+
+    root.replaceChildren(pageBar(tr("nav_macro")), stack);
+  };
+
+  drawMacro();
+}
+
+export async function renderLiveView(root, gen) {
+  document.title = `${tr("nav_live")} · ${tr("brand")}`;
+  const { ok, data: doc } = await fetchJson("/api/terminal/live");
+  if (gen !== state.renderGeneration) return;
+
+  const sessions = (ok && doc && doc.sessions) || [];
+  if (!sessions.length) {
+    root.replaceChildren(
+      pageBar(tr("nav_live")),
+      el("header", { class: "heading" }, el("h1", { class: "page-title" }, tr("nav_live"))),
+      el("section", { class: "card card-pad" }, el("p", { class: "caption" }, pick("本地目录暂未加载 live_sessions.json；使用 --provider demo 可查看 FOMC 发布会鹰鸽温度计与双语逐字稿演示。", "No local live_sessions.json loaded; run --provider demo for the FOMC live monitor showcase."))),
+    );
+    return;
+  }
+
+  state.liveSessionIdx = Math.max(0, Math.min(sessions.length - 1, state.liveSessionIdx || 0));
+  const STANCE = {
+    hawkish: { zh: "偏鹰", en: "Hawkish", cls: "is-hawk" },
+    dovish: { zh: "偏鸽", en: "Dovish", cls: "is-dove" },
+    two_sided: { zh: "双向对冲", en: "Two-Sided", cls: "is-two" },
+    neutral: { zh: "中性", en: "Neutral", cls: "is-neutral" },
+  };
+  const TOPICS = {
+    all: { zh: "全部主题", en: "All Topics" },
+    rates_path: { zh: "利率路径", en: "Rates Path" },
+    inflation: { zh: "通胀", en: "Inflation" },
+    labor: { zh: "就业", en: "Labor" },
+    balance_sheet: { zh: "缩表/流动性", en: "Balance Sheet" },
+  };
+  const fmtOffset = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+
+  const drawLive = () => {
+    const sess = sessions[state.liveSessionIdx] || sessions[0];
+    const stats = sess.stats || {};
+    const signals = (sess.signals || []).filter((s) => state.liveTopic === "all" || s.topic === state.liveTopic);
+    const segments = sess.segments || [];
+
+    const enChk = el("input", {
+      type: "checkbox",
+      onchange: (e) => {
+        state.liveShowEn = e.target.checked;
+        drawLive();
+      },
+    });
+    enChk.checked = state.liveShowEn;
+
+    const page = el("div", { class: "live-board" });
+    page.appendChild(
+      el(
+        "header",
+        { class: "heading" },
+        el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_live")), el("p", { class: "name-line" }, pick(sess.title_zh, sess.title_en))),
+      ),
+    );
+
+    if (sessions.length > 1) {
+      page.appendChild(
+        el(
+          "div",
+          { class: "live-session-tabs" },
+          ...sessions.map((s, i) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: `live-session-pill ${i === state.liveSessionIdx ? "active" : ""}`,
+                onclick: () => {
+                  state.liveSessionIdx = i;
+                  drawLive();
+                },
+              },
+              pick(s.title_zh, s.title_en),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Hawk-Dove Thermometer card (explicit null check on net_score)
+    const hasNetScore = stats.net_score != null && Number.isFinite(Number(stats.net_score));
+    page.appendChild(
+      el(
+        "section",
+        { class: "card live-status-card" },
+        el(
+          "div",
+          { class: "live-status-top" },
+          el(
+            "div",
+            { class: "live-status-title-row" },
+            el("span", { class: `live-state-pill ${sess.status === "live" ? "is-live" : "is-done"}` }, sess.status === "live" ? pick("直播采集中", "LIVE") : pick("归档复盘", "ARCHIVED")),
+            el("h2", {}, pick("实时鹰鸽温度计（仅计入主讲人表态）", "Real-Time Hawk-Dove Meter (Speaker Only)")),
+          ),
+          el("span", { class: "oss-pill" }, `${pick("净分", "Net")} ${hasNetScore ? fmtSigned(stats.net_score, 0) : "—"}`),
+        ),
+        hasNetScore
+          ? el("div", { class: "oss-svg-box" }, svgHawkDoveMeter(stats.net_score))
+          : el("p", { class: "caption" }, pick("暂无主讲人评分数据。", "No speaker stance score available.")),
+      ),
+    );
+
+    // Policy signals panel
+    page.appendChild(
+      el(
+        "section",
+        { class: "card card-pad" },
+        el(
+          "div",
+          { class: "oss-toolbar" },
+          el("h2", {}, pick("关键政策信号流", "Policy Signal Feed")),
+          el(
+            "div",
+            { class: "macro-filters" },
+            ...Object.entries(TOPICS).map(([k, labels]) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  "aria-pressed": state.liveTopic === k ? "true" : "false",
+                  onclick: () => {
+                    state.liveTopic = k;
+                    drawLive();
+                  },
+                },
+                pick(labels.zh, labels.en),
+              ),
+            ),
+          ),
+        ),
+        ...signals.map((sig) => {
+          const st = STANCE[sig.stance] || STANCE.neutral;
+          const tp = TOPICS[sig.topic] || { zh: sig.topic, en: sig.topic };
+          return el(
+            "article",
+            { class: `live-sig ${st.cls}` },
+            el(
+              "div",
+              { class: "live-sig-head" },
+              el("span", { class: `live-stance-pill ${st.cls}` }, `${pick(st.zh, st.en)}${sig.score != null ? ` ${fmtSigned(sig.score, 0)}` : ""}`),
+              el("span", { class: "live-topic-tag" }, pick(tp.zh, tp.en)),
+              el("time", { class: "live-time" }, fmtOffset(sig.offset_s || 0)),
+            ),
+            el("p", { class: "live-sig-zh" }, pick(sig.summary_zh, sig.summary_en)),
+            sig.delta_vs_statement ? el("p", { class: "live-sig-delta" }, el("strong", {}, "Δ "), pick(sig.delta_vs_statement, sig.delta_vs_statement_en || sig.delta_vs_statement)) : null,
+            sig.quote_en ? el("blockquote", { class: "live-sig-quote" }, `“${sig.quote_en}”`) : null,
+          );
+        }),
+      ),
+    );
+
+    // Bilingual transcript stream
+    page.appendChild(
+      el(
+        "section",
+        { class: "card card-pad" },
+        el(
+          "div",
+          { class: "oss-toolbar" },
+          el("h2", {}, pick("双语逐字稿流", "Bilingual Transcript Stream")),
+          el("label", { class: "rail-check" }, enChk, pick("显示英文原文", "Show English original")),
+        ),
+        ...segments.map((seg) => {
+          const isChair = seg.speaker === "chair";
+          const cls = isChair ? "is-chair" : "is-reporter";
+          return el(
+            "article",
+            { class: `live-seg ${cls}` },
+            el("div", { class: "live-seg-meta" }, el("span", { class: `live-speaker-tag ${cls}` }, pick(seg.speaker_label || seg.speaker, seg.speaker_label_en || seg.speaker)), el("time", { class: "live-time" }, fmtOffset(seg.offset_s || 0))),
+            seg.text_zh ? el("p", { class: "live-seg-zh" }, seg.text_zh) : null,
+            state.liveShowEn && seg.text_en ? el("p", { class: "live-seg-en is-sub" }, seg.text_en) : null,
+          );
+        }),
+      ),
+    );
+
+    root.replaceChildren(pageBar(tr("nav_live")), page);
+  };
+
+  drawLive();
+}
+
+export async function renderHealthView(root, gen) {
+  document.title = `${tr("nav_health")} · ${tr("brand")}`;
+  const { ok, data: env } = await fetchJson("/api/health");
+  if (gen !== state.renderGeneration) return;
+
+  const nodes = [pageBar(tr("nav_health"))];
+  if (!ok || !env) {
+    nodes.push(el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, tr("unavailable"))));
+    root.replaceChildren(...nodes);
+    return;
+  }
+
+  const d = env.data || {};
+  const datasets = Object.values(d.datasets || {});
+  const engines = d.signals?.engines || [];
+
+  nodes.push(
+    el("header", { class: "heading" }, el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_health")), el("p", { class: "name-line" }, `provider: ${d.provider_id || "—"} · privacy: ${env.privacy_mode}`))),
+    el(
+      "section",
+      { class: "card card-pad" },
+      el("h2", {}, pick("本地数据集健康状态", "Dataset Health")),
+      el(
+        "div",
+        { class: "mr-table-scroll" },
+        el(
+          "table",
+          {},
+          el("thead", {}, el("tr", {}, el("th", {}, pick("数据集", "Dataset")), el("th", {}, pick("状态", "Status")), el("th", {}, pick("原因代码", "Reason")), el("th", {}, pick("截止", "As Of")), el("th", {}, pick("记录数", "Records")), el("th", {}, pick("说明", "Detail")))),
+          el(
+            "tbody",
+            {},
+            ...datasets.map((ds) =>
+              el(
+                "tr",
+                {},
+                el("th", { scope: "row" }, ds.dataset),
+                el("td", {}, el("span", { class: ds.status === "ready" ? "oss-pill oss-pill-ok" : "oss-pill oss-pill-warn" }, ds.status)),
+                el("td", {}, ds.reason_code),
+                el("td", {}, ds.as_of || "—"),
+                el("td", {}, ds.record_count ?? 0),
+                el("td", {}, ds.detail || ""),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+    el(
+      "section",
+      { class: "card card-pad" },
+      el("h2", {}, pick("已注册的买卖信号引擎插件", "Registered Signal Engine Plugins")),
+      el(
+        "div",
+        { class: "mr-table-scroll" },
+        el(
+          "table",
+          {},
+          el("thead", {}, el("tr", {}, el("th", {}, "Engine ID"), el("th", {}, pick("版本", "Version")), el("th", {}, pick("方向", "Sides")), el("th", {}, pick("最少 K 线", "Min Bars")), el("th", {}, pick("加载方式", "Source")))),
+          el(
+            "tbody",
+            {},
+            ...engines.map((e) =>
+              el("tr", {}, el("th", { scope: "row" }, e.engine_id), el("td", {}, e.version), el("td", {}, (e.sides || []).join(", ")), el("td", {}, e.min_bars), el("td", {}, e.source || "builtin")),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  root.replaceChildren(...nodes);
+}

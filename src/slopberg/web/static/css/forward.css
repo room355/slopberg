@@ -1,0 +1,93 @@
+.lf-deck {display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.lw-panel .lq-buttons {gap:14px;font-size:14px}
+.lw-panel .lq-buttons label {display:flex;align-items:center;gap:5px;cursor:pointer}
+.lw-panel input {accent-color:var(--action)}
+.lw-key,.lw-parts {display:flex;gap:5px 17px;flex-wrap:wrap;font:13px/1.55 var(--sans);margin:10px 0 0}
+.lw-line-key:before {content:"";display:inline-block;vertical-align:middle;width:20px;border-top:2px solid var(--rail);margin-right:6px}
+.lw-chart {--label:44px;--height:178px;position:relative;margin:5px 0 0 52px;font:13px/1 var(--lq-num)}
+.lw-date small {display:block;height:14px;font:11px/14px var(--sans);margin-top:4px}
+.lw-axis {position:absolute;left:-52px;top:var(--label);height:var(--height);width:48px;color:var(--lq-faded)}
+.lw-axis span {position:absolute;right:0;transform:translateY(-50%)}
+.lw-plot {position:relative;display:grid;grid-template-columns:repeat(8,minmax(0,1fr))}
+.lw-plot button {display:grid;grid-template-rows:var(--label) var(--height) var(--label);align-items:center;font:inherit;
+  padding:0;background:none;min-width:0;border:none;justify-items:center;font-variant-numeric:tabular-nums}
+.lw-plot button:hover,.lw-plot button[aria-pressed=true] {background:var(--wash);box-shadow:inset 0 -2px var(--rail)}
+.lw-plot button.lq-positive {color:var(--lq-good)}
+.lw-plot button.lq-negative {color:var(--lq-bad)}
+.lw-band {display:block;width:100%;height:100%;position:relative}
+.lw-band i,.lw-dot,.lw-missing {display:block;position:absolute}
+.lw-bar {left:23%;width:54%;background:currentColor;opacity:.7}
+.lw-range {left:50%;width:1px;background:var(--ink);opacity:.9}
+.lw-range:before,.lw-range:after {position:absolute;content:"";width:9px;left:-4px;border-top:1px solid var(--ink)}
+.lw-range:after {bottom:0}
+.lw-missing {left:50%;top:35%;transform:translateX(-50%);color:var(--lq-faded)}
+.lw-date {color:var(--lq-faded)}
+.lw-overlay {position:absolute;inset:var(--label) 0;pointer-events:none;background:linear-gradient(transparent 3.8%,var(--frame) 4%,transparent 4.4% 49.6%,var(--muted) 50%,transparent 50.4% 95.6%,var(--frame) 96%,transparent 96.2%)}
+.lw-overlay svg {width:100%;height:100%;display:block}
+.lw-overlay polyline {fill:none;stroke:var(--action);vector-effect:non-scaling-stroke;stroke-width:2px}
+.lw-dot {width:7px;height:7px;background:var(--action);border-radius:50%;transform:translate(-50%,-50%)}
+.lw-read {background:var(--wash);padding:11px 13px;margin:10px 0 9px;font-size:14px}
+.lw-panel details {font-size:14px;margin-top:10px}
+.lw-parts {color:var(--ink);font-size:14px}
+@container (max-width:710px) {
+  .lw-chart {font-size:11px;margin-left:39px;--height:158px}
+  .lw-amount {font-size:0}
+  .lw-amount::before {content:attr(data-short);font-size:11px}
+  .lw-date {font-size:10px}
+}
+@container (max-width:395px) {
+  .lw-chart {margin-left:0}
+  .lw-axis {display:none}
+  .lw-date {font-size:0}
+  .lw-date small {font-size:10px}
+  .lw-date:before {content:attr(data-short);font:11px var(--sans)}
+}
+.lf-choices,.lf-fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+.lf-choices button {border:1px solid var(--frame);background:var(--card);text-align:left;padding:11px 14px;display:grid;gap:7px;color:var(--ink);align-content:start}
+.lf-choices button:hover,.lf-choices [aria-pressed=true] {border-color:var(--rail);background:var(--tint)}
+.lf-choices span {color:var(--lq-faded);font:13px/1.5 var(--sans)}
+.lf-choices span:first-child {color:var(--action)}
+.lf-choices strong {font:600 17px/1.35 var(--sans)}
+.lf-deck .lq-panel {container-type:inline-size}
+.lf-deck .lf-line {width:100%;display:grid;align-items:center;gap:7px;
+  grid-template-columns:46px minmax(72px,1fr) minmax(82px,1fr) minmax(77px,auto) 104px;
+  font:13px/1.5 var(--lq-num);padding:10px 6px;border:0;border-bottom:1px solid var(--line);
+  text-align:right;color:var(--ink);background:none}
+.lf-days {max-height:425px;overflow-y:auto;scrollbar-color:var(--frame) var(--paper)}
+.lf-line span:nth-child(-n+2) {text-align:left}
+.lf-line span:nth-child(2) {font-family:var(--sans);overflow-wrap:anywhere}
+.lf-deck .lf-label {color:var(--lq-faded);font-family:var(--sans);margin-top:10px}
+.lf-deck .lf-line span:nth-child(3) {text-align:center}
+.lf-deck button.lf-line:hover,.lf-deck button.lf-line[aria-pressed=true] {background:var(--wash);box-shadow:inset 2px 0 var(--rail)}
+.lf-scale {height:21px;position:relative;background:linear-gradient(to right,transparent 49.5%,var(--muted) 49.5% 50.5%,transparent 50.5%)}
+.lf-scale i,.lf-scale b {position:absolute;top:50%;transform:translateY(-50%);height:4px;background:var(--lq-blue)}
+.lf-scale b {margin-left:-4px;border-radius:50%;height:8px;width:8px;background:var(--action)}
+.lf-fields {grid-template-columns:1.3fr 1fr 1fr;margin:14px 0}
+.lf-fields label {display:grid;align-content:end;gap:8px;color:var(--lq-faded);font-size:14px}
+.lf-fields input {width:100%;min-width:0;padding:6px;border:1px solid var(--frame);background:var(--paper);color:var(--ink)}
+.lf-case output {font:16px/1.4 var(--lq-num)}
+.lf-proof details {max-width:275px;overflow-wrap:anywhere;white-space:normal}
+.lf-proof small {font:11px/1.2 var(--lq-num)}
+@container (max-width:520px) {
+  .lf-deck .lf-line {grid-template-columns:42px minmax(64px,1fr) 82px 83px;gap:3px;padding-inline:2px}
+  .lf-line span:nth-child(3),.lf-legend {display:none}
+}
+@container (max-width:338px) {
+  .lf-deck .lf-line {grid-template-columns:43px 1fr 1fr;gap:4px}
+  .lf-line span:nth-child(2) {grid-column:1/-1;grid-row:2}
+  .lf-label span:nth-child(2) {display:none}
+}
+@container monitor (max-width:680px) {
+  .lf-choices,.lf-fields {grid-template-columns:1fr}
+  .lf-choices button {grid-template-columns:100px 1fr;gap:1px 8px;padding:7px 9px;align-items:center}
+  .lf-choices strong {font-size:15px}
+  .lf-choices span:last-child {grid-column:2}
+  .lf-choices span:first-child {grid-row:span 2}
+}
+.lf-perspective {color:var(--lq-good);border:1px solid currentColor;border-radius:4px;padding:1px 7px;font:600 13px/1.6 var(--sans)}
+.lf-perspective.lf-treasury {color:var(--lq-watch)}
+.lf-deck .lf-choices button {border-top:3px solid var(--lq-faded)}
+.lf-deck .lf-choices button:is(:hover,[aria-pressed=true]) {border-top-color:var(--lq-watch)}
+.lf-deck .lf-guidance {margin:0;border:0}
+.lf-deck .lf-guidance summary {font:500 14px/1.5 var(--sans);padding:2px 0}
+.lf-deck :is(.lf-line,.lf-choices button,.lw-read) {font-variant-numeric:tabular-nums}

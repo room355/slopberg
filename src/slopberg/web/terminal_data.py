@@ -1,0 +1,1795 @@
+"""Rich read-only, strictly PIT and privacy-enforced view builders for the 8-panel Slopberg Web Terminal."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import json
+from math import isfinite, sqrt
+from pathlib import Path
+from statistics import fmean, stdev
+from typing import Any, Callable, Mapping, Sequence
+
+from slopberg.core.instruments import normalize_symbol
+from slopberg.core.pit import parse_iso_date
+from slopberg.core.privacy import PrivacyMode
+from slopberg.mcp import McpContext
+
+CallMcpFn = Callable[[str, dict[str, Any]], dict[str, Any]]
+CallMcpTrailingFn = Callable[..., dict[str, Any]]
+
+_TRADING_DAYS_PER_YEAR = 252.0
+_SCAN_BATCH_SIZE = 25
+
+_CORE_MACRO_SERIES: tuple[str, ...] = (
+    "DGS10",
+    "DGS2",
+    "DGS3MO",
+    "T10Y2Y",
+    "CPI_YOY",
+    "UNRATE",
+    "VIXCLS",
+)
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and isfinite(float(val))
+
+
+def _as_float(val: Any) -> float | None:
+    return float(val) if _is_finite_number(val) else None
+
+
+def _as_str(val: Any, max_len: int = 2000) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s[:max_len] if s else None
+
+
+def _has_non_finite(obj: Any) -> bool:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return False
+    if isinstance(obj, (int, float)):
+        return not isfinite(float(obj))
+    if isinstance(obj, list):
+        return any(_has_non_finite(item) for item in obj)
+    if isinstance(obj, dict):
+        return any(_has_non_finite(v) for v in obj.values())
+    return False
+
+
+def _safe_shift_date(base: date, days: int) -> date:
+    ordinal = base.toordinal() + days
+    min_ord = date.min.toordinal()
+    max_ord = date.max.toordinal()
+    return date.fromordinal(max(min_ord, min(max_ord, ordinal)))
+
+
+def _parse_optional_date(raw: Any) -> date | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return parse_iso_date(text[:10])
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return dt.date()
+        except ValueError:
+            return None
+
+
+def _read_optional_local_json(ctx: McpContext, filename: str) -> Any | None:
+    """Safely read an allowlisted regular JSON file inside `data_dir` (never following symlinks)."""
+    data_dir = getattr(ctx.provider, "data_dir", None)
+    if not isinstance(data_dir, Path):
+        return None
+    raw_path = data_dir / filename
+    try:
+        # Block symlinks so an in-directory alias (e.g. liquidity.json -> watchlist.json) cannot leak data.
+        if raw_path.is_symlink():
+            return None
+        resolved_dir = data_dir.resolve()
+        candidate = raw_path.resolve()
+        if not candidate.is_relative_to(resolved_dir) or not candidate.is_file():
+            return None
+        parsed = json.loads(candidate.read_text(encoding="utf-8"), parse_constant=_reject_non_finite)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if _has_non_finite(parsed):
+        return None
+    return parsed
+
+
+def _call_mcp_all_pages(
+    call_mcp: CallMcpFn,
+    tool_name: str,
+    base_args: dict[str, Any],
+    *,
+    list_key: str,
+    page_limit: int = 200,
+    max_pages: int = 200,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Exhaust cursor pagination on an MCP list endpoint before aggregating totals."""
+    args = {**base_args, "limit": page_limit}
+    first = call_mcp(tool_name, args)
+    if first.get("status") not in ("ok", "partial") or not isinstance(first.get("data"), dict):
+        return first, [], False
+    rows = list(first["data"].get(list_key) or [])
+    cursor = first.get("next_cursor")
+    pages = 1
+    while cursor and pages < max_pages:
+        nxt = call_mcp(tool_name, {**args, "cursor": cursor})
+        if nxt.get("status") not in ("ok", "partial") or not isinstance(nxt.get("data"), dict):
+            break
+        rows.extend(nxt["data"].get(list_key) or [])
+        cursor = nxt.get("next_cursor")
+        pages += 1
+    return first, rows, bool(cursor)
+
+
+def _rolling_sma(values: Sequence[float], window: int) -> list[float | None]:
+    out: list[float | None] = []
+    running = 0.0
+    for idx, val in enumerate(values):
+        running += val
+        if idx >= window:
+            running -= values[idx - window]
+        if idx + 1 >= window:
+            out.append(round(running / window, 4))
+        else:
+            out.append(None)
+    return out
+
+
+def _rolling_wilder_rsi(values: Sequence[float], period: int = 14) -> list[float | None]:
+    """Compute rolling Wilder RSI matching `slopberg.signals.builtins.value_momentum.wilder_rsi`."""
+    n = len(values)
+    if n == 0:
+        return []
+    out: list[float | None] = [None] * n
+    if n < period + 1:
+        return out
+
+    gains: list[float] = []
+    losses: list[float] = []
+    for idx in range(1, period + 1):
+        delta = values[idx] - values[idx - 1]
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
+
+    avg_gain = fmean(gains)
+    avg_loss = fmean(losses)
+
+    def _rsi_from(ag: float, al: float) -> float:
+        if al == 0.0:
+            return 100.0 if ag > 0.0 else 50.0
+        rs = ag / al
+        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    out[period] = _rsi_from(avg_gain, avg_loss)
+    for idx in range(period + 1, n):
+        delta = values[idx] - values[idx - 1]
+        avg_gain = (avg_gain * (period - 1) + max(delta, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-delta, 0.0)) / period
+        out[idx] = _rsi_from(avg_gain, avg_loss)
+    return out
+
+
+def _compute_portfolio_risk_metrics(
+    points: Sequence[Mapping[str, Any]],
+    *,
+    rf_annual: float,
+    rf_label: str,
+    rf_label_en: str,
+    rf_source: str,
+) -> dict[str, Any]:
+    if len(points) < 20:
+        return {
+            "status": "insufficient_history",
+            "observations": len(points),
+            "minimum_observations": 20,
+            "risk_free_rate_used": round(rf_annual, 6),
+            "risk_free_label": rf_label,
+            "risk_free_label_en": rf_label_en,
+            "risk_free_source": rf_source,
+        }
+
+    daily_rets = [
+        float(p["daily_return_pct"]) / 100.0
+        for p in points[1:]
+        if _is_finite_number(p.get("daily_return_pct"))
+    ]
+    if len(daily_rets) < 15:
+        return {
+            "status": "insufficient_history",
+            "observations": len(daily_rets),
+            "minimum_observations": 15,
+            "risk_free_rate_used": round(rf_annual, 6),
+            "risk_free_label": rf_label,
+            "risk_free_label_en": rf_label_en,
+            "risk_free_source": rf_source,
+        }
+
+    first_nav = float(points[0]["nav_index"])
+    last_nav = float(points[-1]["nav_index"])
+    years = max(len(daily_rets) / _TRADING_DAYS_PER_YEAR, 1.0 / _TRADING_DAYS_PER_YEAR)
+    ann_ret = ((last_nav / first_nav) ** (1.0 / years) - 1.0) if first_nav > 0 and last_nav > 0 else 0.0
+
+    # Consistent daily arithmetic excess returns for Sharpe and Sortino
+    rf_daily = rf_annual / _TRADING_DAYS_PER_YEAR
+    excess = [r - rf_daily for r in daily_rets]
+    mean_excess = fmean(excess)
+    vol_daily = stdev(daily_rets) if len(daily_rets) >= 2 else 0.0
+    ann_vol = vol_daily * sqrt(_TRADING_DAYS_PER_YEAR)
+    ex_vol_daily = stdev(excess) if len(excess) >= 2 else 0.0
+    sharpe = (mean_excess / ex_vol_daily) * sqrt(_TRADING_DAYS_PER_YEAR) if ex_vol_daily > 1e-12 else None
+
+    downside_sq = [min(0.0, e) ** 2 for e in excess]
+    down_dev_daily = sqrt(fmean(downside_sq)) if downside_sq else 0.0
+    sortino = (mean_excess / down_dev_daily) * sqrt(_TRADING_DAYS_PER_YEAR) if down_dev_daily > 1e-12 else None
+
+    # Exact peak-to-trough max drawdown and recovery status
+    peak_nav = float(points[0]["nav_index"])
+    peak_day = str(points[0]["as_of"])
+    max_dd = 0.0
+    dd_peak_day = peak_day
+    dd_trough_day = peak_day
+    dd_trough_idx = 0
+    dd_peak_nav = peak_nav
+
+    for idx, pt in enumerate(points):
+        nav = float(pt["nav_index"])
+        day = str(pt["as_of"])
+        if nav > peak_nav:
+            peak_nav = nav
+            peak_day = day
+        dd = (nav / peak_nav - 1.0) if peak_nav > 0 else 0.0
+        if dd < max_dd:
+            max_dd = dd
+            dd_peak_day = peak_day
+            dd_trough_day = day
+            dd_trough_idx = idx
+            dd_peak_nav = peak_nav
+
+    recovered_date: str | None = None
+    if max_dd < 0:
+        for pt in points[dd_trough_idx + 1 :]:
+            if float(pt["nav_index"]) >= dd_peak_nav - 1e-6:
+                recovered_date = str(pt["as_of"])
+                break
+
+    # Strictly consecutive benchmark-aligned beta (reset on any missing benchmark observation)
+    bench_daily: list[float] = []
+    port_aligned: list[float] = []
+    prev_b: float | None = None
+    for pt in points:
+        b_cum = pt.get("benchmark_cumulative_return_pct")
+        p_ret = pt.get("daily_return_pct")
+        if _is_finite_number(b_cum):
+            b_lvl = 1.0 + float(b_cum) / 100.0
+            if prev_b is not None and prev_b > 0 and _is_finite_number(p_ret):
+                bench_daily.append(b_lvl / prev_b - 1.0)
+                port_aligned.append(float(p_ret) / 100.0)
+            prev_b = b_lvl
+        else:
+            prev_b = None
+
+    beta_vs_bench: float | None = None
+    if len(bench_daily) >= 15:
+        mean_b = fmean(bench_daily)
+        mean_p = fmean(port_aligned)
+        var_b = fmean((b - mean_b) ** 2 for b in bench_daily)
+        if var_b > 1e-12:
+            cov = fmean((p - mean_p) * (b - mean_b) for p, b in zip(port_aligned, bench_daily))
+            beta_vs_bench = round(cov / var_b, 2)
+
+    return {
+        "status": "available",
+        "observations": len(daily_rets),
+        "period_start": str(points[0]["as_of"]),
+        "period_end": str(points[-1]["as_of"]),
+        "annualized_return": round(ann_ret, 6),
+        "annualized_volatility": round(ann_vol, 6),
+        "sharpe_ratio": round(sharpe, 2) if sharpe is not None else None,
+        "sortino_ratio": round(sortino, 2) if sortino is not None else None,
+        "beta_vs_benchmark": beta_vs_bench,
+        "max_drawdown": round(max_dd, 6),
+        "peak_date": dd_peak_day,
+        "trough_date": dd_trough_day,
+        "recovered": recovered_date is not None if max_dd < 0 else True,
+        "recovered_date": recovered_date,
+        "risk_free_rate_used": round(rf_annual, 6),
+        "risk_free_label": rf_label,
+        "risk_free_label_en": rf_label_en,
+        "risk_free_source": rf_source,
+    }
+
+
+def _extract_cross_metric(cross: Mapping[str, Any], *keys: str) -> dict[str, float | None]:
+    """Read either flat numeric cross-market fields or structured nested dicts ({value, change_5d_pct, change_20d_pct})."""
+    for key in keys:
+        if key not in cross:
+            continue
+        raw = cross.get(key)
+        if _is_finite_number(raw):
+            return {"value": float(raw), "change_5d_pct": None, "change_20d_pct": None, "change_5d_bp": None}
+        if isinstance(raw, Mapping):
+            val = _as_float(raw.get("value"))
+            if val is not None:
+                return {
+                    "value": val,
+                    "change_5d_pct": _as_float(raw.get("change_5d_pct")),
+                    "change_20d_pct": _as_float(raw.get("change_20d_pct")),
+                    "change_5d_bp": _as_float(raw.get("change_5d_bp")),
+                }
+    return {"value": None, "change_5d_pct": None, "change_20d_pct": None, "change_5d_bp": None}
+
+
+def _classify_vix_regime(vix_val: float | None, ratio: float | None) -> tuple[str, str, str]:
+    """Single source of truth for VIX term-structure regime classification and UI rules."""
+    if vix_val is None or ratio is None:
+        return "暂缺", "Unavailable", "muted"
+    if ratio >= 1.0 and vix_val >= 25.0:
+        return "近端冲击（倒挂）", "Front-End Spike", "alert"
+    if ratio >= 1.0:
+        return "期限倒挂", "Inverted", "alert"
+    if vix_val >= 16.0 or ratio >= 0.90:
+        return "警戒边缘", "Watch Boundary", "watch"
+    return "平静升水", "Calm Contango", "calm"
+
+
+_VIX_RULES: list[dict[str, str]] = [
+    {
+        "name_zh": "平静升水",
+        "name_en": "Calm Contango",
+        "criteria": "VIX < 16 & R < 0.90",
+        "note_zh": "波动环境平稳，维持正常仓位节奏，留意盈利仓位止盈保护。",
+        "note_en": "Calm volatility backdrop; maintain normal pacing and protect winners.",
+    },
+    {
+        "name_zh": "警戒边缘",
+        "name_en": "Watch Boundary",
+        "criteria": "(VIX ≥ 16 或 R ≥ 0.90) & R < 1.00",
+        "note_zh": "波动中枢抬升或期限走平，控制杠杆与追高仓位，结合个股价格结构判断。",
+        "note_en": "Elevated vol or flattening term structure; restrain leverage and avoid chasing.",
+    },
+    {
+        "name_zh": "期限倒挂",
+        "name_en": "Inverted",
+        "criteria": "R ≥ 1.00 & VIX < 25",
+        "note_zh": "近端隐含波动已高于远端，市场进入事件防御期，减少新增高贝塔暴露。",
+        "note_en": "Front-month vol exceeds 3M vol; reduce incremental high-beta risk.",
+    },
+    {
+        "name_zh": "近端冲击",
+        "name_en": "Front-End Spike",
+        "criteria": "R ≥ 1.00 & VIX ≥ 25",
+        "note_zh": "高波动叠加倒挂，暂停加杠杆与追高，等待冲击充分消化。",
+        "note_en": "Acute vol shock with inversion; pause new leverage until pressure eases.",
+    },
+    {
+        "name_zh": "回落修复观察",
+        "name_en": "Post-Spike Unwind",
+        "criteria": "R 自 ≥1.00 回落至 <1.00",
+        "note_zh": "期限结构脱离倒挂后，待大盘均线结构企稳再分批复核配置机会。",
+        "note_en": "Once term structure exits inversion, wait for index stabilization before adding risk.",
+    },
+]
+
+
+def _compute_sahm_rule(unrate_points: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Causally compute the Sahm Rule Recession Indicator from monthly UNRATE history (>=14 obs)."""
+    vals = [float(p["value"]) for p in unrate_points if _is_finite_number(p.get("value"))]
+    if len(vals) < 14:
+        return {"status": "insufficient_history", "value_pp": None, "triggered": None, "observations": len(vals)}
+    ma3 = [fmean(vals[i - 2 : i + 1]) for i in range(2, len(vals))]
+    if len(ma3) < 12:
+        return {"status": "insufficient_history", "value_pp": None, "triggered": None, "observations": len(vals)}
+    curr_ma3 = ma3[-1]
+    prior_12m_min = min(ma3[-12:])
+    sahm_pp = round(curr_ma3 - prior_12m_min, 2)
+    return {
+        "status": "available",
+        "value_pp": sahm_pp,
+        "triggered": sahm_pp >= 0.50,
+        "observations": len(vals),
+    }
+
+
+def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    """Allowlist & PIT-validate local liquidity.json so private keys or future data can never leak."""
+    if not isinstance(raw, Mapping):
+        return None
+    doc_as_of = _parse_optional_date(raw.get("as_of"))
+    doc_known = _parse_optional_date(raw.get("known_at"))
+    if doc_as_of is None or doc_as_of > resolved_day:
+        return None
+    if doc_known is not None and doc_known > resolved_day:
+        return None
+
+    raw_sum = raw.get("summary")
+    summary: dict[str, Any] | None = None
+    if isinstance(raw_sum, Mapping):
+        summary = {
+            "regime": _as_str(raw_sum.get("regime"), 32) or "watch",
+            "regime_label_zh": _as_str(raw_sum.get("regime_label_zh"), 120) or "观察",
+            "regime_label_en": _as_str(raw_sum.get("regime_label_en"), 120) or "Watch",
+            "headline_zh": _as_str(raw_sum.get("headline_zh"), 500) or "",
+            "headline_en": _as_str(raw_sum.get("headline_en"), 500) or "",
+            "tga_b": _as_float(raw_sum.get("tga_b")),
+            "on_rrp_b": _as_float(raw_sum.get("on_rrp_b")),
+            "reserves_b": _as_float(raw_sum.get("reserves_b")),
+            "sofr_effr_bp": _as_float(raw_sum.get("sofr_effr_bp")),
+        }
+
+    weeks: list[dict[str, Any]] = []
+    if isinstance(raw.get("forward_weeks"), list):
+        for item in raw["forward_weeks"][:16]:
+            if not isinstance(item, Mapping):
+                continue
+            wk = _as_str(item.get("week"), 16)
+            if not wk:
+                continue
+            weeks.append(
+                {
+                    "week": wk,
+                    "tag": _as_str(item.get("tag"), 32) or "",
+                    "tag_en": _as_str(item.get("tag_en"), 32) or (_as_str(item.get("tag"), 32) or ""),
+                    "start_date": _as_str(item.get("start_date"), 24) or "",
+                    "end_date": _as_str(item.get("end_date"), 24) or "",
+                    "base_b": _as_float(item.get("base_b")),
+                    "tight_b": _as_float(item.get("tight_b")),
+                    "loose_b": _as_float(item.get("loose_b")),
+                    "tax_spend_b": _as_float(item.get("tax_spend_b")),
+                    "debt_net_b": _as_float(item.get("debt_net_b")),
+                    "cum_base_b": _as_float(item.get("cum_base_b")),
+                    "cum_tight_b": _as_float(item.get("cum_tight_b")),
+                    "cum_loose_b": _as_float(item.get("cum_loose_b")),
+                    "note": _as_str(item.get("note"), 400) or "",
+                    "note_en": _as_str(item.get("note_en"), 400) or (_as_str(item.get("note"), 400) or ""),
+                }
+            )
+
+    anchors: dict[str, Any] = {}
+    if isinstance(raw.get("anchors"), Mapping):
+        a = raw["anchors"]
+        targets: list[dict[str, Any]] = []
+        if isinstance(a.get("targets"), list):
+            for t in a["targets"][:10]:
+                if isinstance(t, Mapping) and _as_float(t.get("value_b")) is not None:
+                    lbl = _as_str(t.get("label"), 120) or "Target"
+                    targets.append(
+                        {
+                            "label": lbl,
+                            "label_en": _as_str(t.get("label_en"), 120) or lbl,
+                            "value_b": _as_float(t.get("value_b")),
+                        }
+                    )
+        anchors = {
+            "as_of": doc_as_of.isoformat(),
+            "tga_start_b": _as_float(a.get("tga_start_b")),
+            "targets": targets,
+        }
+
+    balance_sheet: list[dict[str, Any]] = []
+    if isinstance(raw.get("balance_sheet"), list):
+        for b in raw["balance_sheet"][:20]:
+            if not isinstance(b, Mapping):
+                continue
+            item_zh = _as_str(b.get("item_zh"), 120) or _as_str(b.get("item_en"), 120)
+            if not item_zh:
+                continue
+            balance_sheet.append(
+                {
+                    "item_zh": item_zh,
+                    "item_en": _as_str(b.get("item_en"), 120) or item_zh,
+                    "level_b": _as_float(b.get("level_b")),
+                    "wow_b": _as_float(b.get("wow_b")),
+                    "role": _as_str(b.get("role"), 32) or "item",
+                }
+            )
+
+    rules: list[dict[str, Any]] = []
+    if isinstance(raw.get("rules"), list):
+        for r in raw["rules"][:20]:
+            if not isinstance(r, Mapping):
+                continue
+            lbl_zh = _as_str(r.get("label_zh"), 120) or _as_str(r.get("label_en"), 120)
+            if not lbl_zh:
+                continue
+            rules.append(
+                {
+                    "code": _as_str(r.get("code"), 64) or "RULE",
+                    "status": _as_str(r.get("status"), 32) or "normal",
+                    "label_zh": lbl_zh,
+                    "label_en": _as_str(r.get("label_en"), 120) or lbl_zh,
+                    "value": _as_str(r.get("value"), 64) or "—",
+                    "detail_zh": _as_str(r.get("detail_zh"), 400) or "",
+                    "detail_en": _as_str(r.get("detail_en"), 400) or (_as_str(r.get("detail_zh"), 400) or ""),
+                }
+            )
+
+    if summary is None and not weeks and not balance_sheet and not rules:
+        return None
+    return {
+        "status": "ok",
+        "reason_code": "OK",
+        "as_of": doc_as_of.isoformat(),
+        "summary": summary,
+        "forward_weeks": weeks,
+        "anchors": anchors,
+        "balance_sheet": balance_sheet,
+        "rules": rules,
+    }
+
+
+def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Allowlist & PIT-filter local macro_calendar.json (suppressing future actuals & future FOMC diffs)."""
+    if not isinstance(raw, Mapping):
+        return [], None
+    events: list[dict[str, Any]] = []
+    if isinstance(raw.get("events"), list):
+        for idx, ev in enumerate(raw["events"][:200]):
+            if not isinstance(ev, Mapping):
+                continue
+            sched_str = _as_str(ev.get("scheduled_date_et"), 32)
+            sched_date = _parse_optional_date(sched_str)
+            if sched_date is None:
+                continue
+            known_date = _parse_optional_date(ev.get("known_at"))
+            tier = int(ev["tier"]) if isinstance(ev.get("tier"), int) and ev["tier"] in (1, 2, 3) else 2
+            name_zh = _as_str(ev.get("name_zh"), 160) or _as_str(ev.get("name_en"), 160)
+            if not name_zh:
+                continue
+            status = _as_str(ev.get("status"), 32) or "awaiting_release"
+            actual = ev.get("actual")
+            # PIT guard: never leak realized actuals for events scheduled or known after resolved_day
+            if sched_date > resolved_day or (known_date is not None and known_date > resolved_day):
+                status = "awaiting_release"
+                actual = None
+            events.append(
+                {
+                    "event_id": _as_str(ev.get("event_id"), 64) or f"evt-{idx}",
+                    "family": _as_str(ev.get("family"), 32) or "macro",
+                    "tier": tier,
+                    "name_zh": name_zh,
+                    "name_en": _as_str(ev.get("name_en"), 160) or name_zh,
+                    "status": status,
+                    "scheduled_date_et": sched_date.isoformat(),
+                    "time_et": _as_str(ev.get("time_et"), 32) or "",
+                    "reference_period": _as_str(ev.get("reference_period"), 32) or "",
+                    "prior": ev.get("prior") if isinstance(ev.get("prior"), (str, int, float)) and not isinstance(ev.get("prior"), bool) else None,
+                    "actual": actual if isinstance(actual, (str, int, float)) and not isinstance(actual, bool) else None,
+                }
+            )
+
+    fomc_diff: dict[str, Any] | None = None
+    raw_diff = raw.get("fomc_diff")
+    if isinstance(raw_diff, Mapping) and isinstance(raw_diff.get("paragraphs"), list):
+        diff_date = _parse_optional_date(raw_diff.get("known_at")) or _parse_optional_date(raw_diff.get("as_of"))
+        curr_m = _as_str(raw_diff.get("curr_meeting"), 32) or ""
+        # Require either explicit as_of/known_at <= resolved_day or curr_meeting YYYY-MM <= resolved_day YYYY-MM
+        allowed = False
+        if diff_date is not None:
+            allowed = diff_date <= resolved_day
+        elif len(curr_m) >= 7 and curr_m[:7] <= resolved_day.strftime("%Y-%m"):
+            allowed = True
+        if allowed:
+            paras: list[dict[str, str]] = []
+            for p in raw_diff["paragraphs"][:100]:
+                if isinstance(p, Mapping):
+                    txt = _as_str(p.get("text"), 2000)
+                    st = _as_str(p.get("status"), 16)
+                    if txt and st in ("added", "removed", "unchanged"):
+                        paras.append({"status": st, "text": txt})
+            if paras:
+                fomc_diff = {
+                    "prev_meeting": _as_str(raw_diff.get("prev_meeting"), 32) or "",
+                    "curr_meeting": curr_m,
+                    "paragraphs": paras,
+                }
+    return events, fomc_diff
+
+
+def _derive_live_stats(signals: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    counts = {"hawkish": 0, "dovish": 0, "two_sided": 0, "neutral": 0}
+    net = 0
+    for sig in signals:
+        st = sig.get("stance")
+        if st in counts:
+            counts[st] += 1
+        sc = sig.get("score")
+        if isinstance(sc, (int, float)) and not isinstance(sc, bool) and isfinite(float(sc)):
+            net += int(sc)
+    return {"net_score": net, **counts}
+
+
+def _sanitize_live_sessions(raw: Any, resolved_day: date) -> list[dict[str, Any]]:
+    """Allowlist & PIT-filter local live_sessions.json."""
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("sessions"), list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, sess in enumerate(raw["sessions"][:30]):
+        if not isinstance(sess, Mapping):
+            continue
+        started_raw = _as_str(sess.get("started_at"), 64)
+        known_date = _parse_optional_date(sess.get("known_at")) or _parse_optional_date(started_raw)
+        if known_date is None or known_date > resolved_day:
+            continue
+        title_zh = _as_str(sess.get("title_zh"), 200) or _as_str(sess.get("title_en"), 200) or f"Session {idx + 1}"
+        signals: list[dict[str, Any]] = []
+        if isinstance(sess.get("signals"), list):
+            for s_idx, sig in enumerate(sess["signals"][:200]):
+                if not isinstance(sig, Mapping):
+                    continue
+                summary_zh = _as_str(sig.get("summary_zh"), 600) or _as_str(sig.get("summary_en"), 600) or ""
+                stance = _as_str(sig.get("stance"), 24) or "neutral"
+                if stance not in ("hawkish", "dovish", "two_sided", "neutral"):
+                    stance = "neutral"
+                score = int(sig["score"]) if isinstance(sig.get("score"), int) and not isinstance(sig.get("score"), bool) else 0
+                signals.append(
+                    {
+                        "seq": int(sig["seq"]) if isinstance(sig.get("seq"), int) else s_idx + 1,
+                        "offset_s": max(0, int(sig["offset_s"])) if isinstance(sig.get("offset_s"), int) else 0,
+                        "stance": stance,
+                        "score": score,
+                        "topic": _as_str(sig.get("topic"), 32) or "rates_path",
+                        "summary_zh": summary_zh,
+                        "summary_en": _as_str(sig.get("summary_en"), 600) or summary_zh,
+                        "delta_vs_statement": _as_str(sig.get("delta_vs_statement"), 400),
+                        "delta_vs_statement_en": _as_str(sig.get("delta_vs_statement_en"), 400) or _as_str(sig.get("delta_vs_statement"), 400),
+                        "quote_en": _as_str(sig.get("quote_en"), 600),
+                    }
+                )
+        segments: list[dict[str, Any]] = []
+        if isinstance(sess.get("segments"), list):
+            for g_idx, seg in enumerate(sess["segments"][:500]):
+                if not isinstance(seg, Mapping):
+                    continue
+                spk = _as_str(seg.get("speaker"), 24) or "chair"
+                lbl_zh = _as_str(seg.get("speaker_label"), 64) or spk
+                segments.append(
+                    {
+                        "seq": int(seg["seq"]) if isinstance(seg.get("seq"), int) else g_idx + 1,
+                        "offset_s": max(0, int(seg["offset_s"])) if isinstance(seg.get("offset_s"), int) else 0,
+                        "speaker": spk,
+                        "speaker_label": lbl_zh,
+                        "speaker_label_en": _as_str(seg.get("speaker_label_en"), 64) or lbl_zh,
+                        "text_zh": _as_str(seg.get("text_zh"), 2000),
+                        "text_en": _as_str(seg.get("text_en"), 2000),
+                    }
+                )
+        out.append(
+            {
+                "session_id": _as_str(sess.get("session_id"), 64) or f"sess-{idx + 1}",
+                "title_zh": title_zh,
+                "title_en": _as_str(sess.get("title_en"), 200) or title_zh,
+                "status": "live" if sess.get("status") == "live" else "stopped",
+                "started_at": started_raw or known_date.isoformat(),
+                "stats": _derive_live_stats(signals),
+                "signals": signals,
+                "segments": segments,
+            }
+        )
+    return out
+
+
+def build_portfolio_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    call_trailing: CallMcpTrailingFn,
+    *,
+    engine_id: str | None = None,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    # Validate requested engine_id even if the portfolio has zero holdings
+    active_engine_id = engine_id or ctx.config.signals.primary
+    if active_engine_id not in {e.manifest.engine_id for e in ctx.registry.all_entries()}:
+        return 400, {
+            "status": "invalid_arguments",
+            "reason_code": "UNKNOWN_ENGINE",
+            "privacy_mode": ctx.privacy_mode.value,
+            "warnings": [f"Unknown signal engine: {active_engine_id!r}."],
+            "data": None,
+        }
+
+    ov_args: dict[str, Any] = {"view": "overview"}
+    if as_of:
+        ov_args["as_of"] = as_of
+    ov_env = call_mcp("get_portfolio", ov_args)
+    if ov_env.get("status") == "permission_denied":
+        return 403, ov_env
+    if ov_env.get("status") in ("invalid_arguments", "unavailable"):
+        return (400 if ov_env["status"] == "invalid_arguments" else 503), ov_env
+
+    hist_args: dict[str, Any] = {"view": "history"}
+    if as_of:
+        hist_args["as_of"] = as_of
+    hist_env = call_trailing("get_portfolio", hist_args, list_key="points", tail_limit=260)
+    if hist_env.get("status") in ("invalid_arguments", "unavailable"):
+        return (400 if hist_env["status"] == "invalid_arguments" else 503), hist_env
+    hist_points = (hist_env.get("data") or {}).get("points") or []
+
+    # Derive risk-free rate causally from Treasury macro series when available
+    rf_annual = 0.0
+    rf_label = "默认假设"
+    rf_label_en = "Default assumption"
+    rf_source = "default_zero"
+    mkt_args: dict[str, Any] = {"view": "market"}
+    if as_of:
+        mkt_args["as_of"] = as_of
+    mkt_env = call_mcp("get_research", mkt_args)
+    macro_rates = ((mkt_env.get("data") or {}).get("macro_rates")) or {}
+    for sid, label_zh, label_en in (
+        ("DGS3MO", "3M 美债收益率", "3M US Treasury"),
+        ("DGS2", "2Y 美债收益率", "2Y US Treasury"),
+        ("DGS10", "10Y 美债收益率", "10Y US Treasury"),
+    ):
+        if sid in macro_rates and _is_finite_number(macro_rates[sid].get("value")):
+            rf_annual = float(macro_rates[sid]["value"]) / 100.0
+            rf_label = f"{label_zh} ({macro_rates[sid]['observation_date']})"
+            rf_label_en = f"{label_en} ({macro_rates[sid]['observation_date']})"
+            rf_source = sid
+            break
+
+    risk_metrics = _compute_portfolio_risk_metrics(
+        hist_points,
+        rf_annual=rf_annual,
+        rf_label=rf_label,
+        rf_label_en=rf_label_en,
+        rf_source=rf_source,
+    )
+
+    ov_data = ov_env.get("data") or {}
+    positions = ov_data.get("positions") or []
+    catalog = ctx.provider.instrument_catalog()
+    resolved_as_of = parse_iso_date(ov_env["as_of"]) if ov_env.get("as_of") else ctx.provider.latest_session()
+
+    cycle_weights: dict[str, float] = {}
+    enriched_positions: list[dict[str, Any]] = []
+    held_symbols: list[str] = []
+    for pos in positions:
+        sym = pos["symbol"]
+        held_symbols.append(sym)
+        inst = catalog.resolve(sym, as_of=resolved_as_of)
+        bucket = inst.cycle_bucket.value
+        cycle_weights[bucket] = round(cycle_weights.get(bucket, 0.0) + float(pos.get("weight") or 0.0), 6)
+        tk_args: dict[str, Any] = {
+            "view": "ticker",
+            "symbol": sym,
+            "include_comparisons": False,
+            "fields": ["valuation", "latest_bar"],
+        }
+        if as_of:
+            tk_args["as_of"] = as_of
+        tk_env = call_mcp("get_research", tk_args)
+        tk_data = tk_env.get("data") or {}
+        enriched_positions.append(
+            {
+                **pos,
+                "name": inst.name or sym,
+                "cycle_bucket": bucket,
+                "valuation": tk_data.get("valuation"),
+                "latest_bar": tk_data.get("latest_bar"),
+            }
+        )
+
+    # Batch post-close risk scan in <=25 symbol chunks to respect MCP's 25-symbol scan cap
+    risk_evals: list[dict[str, Any]] = []
+    for start in range(0, len(held_symbols), _SCAN_BATCH_SIZE):
+        batch = held_symbols[start : start + _SCAN_BATCH_SIZE]
+        scan_args: dict[str, Any] = {
+            "view": "scan",
+            "symbols": batch,
+            "side": "trim",
+            "include_comparisons": False,
+            "engine_id": active_engine_id,
+        }
+        if as_of:
+            scan_args["as_of"] = as_of
+        scan_env = call_mcp("get_research", scan_args)
+        if scan_env.get("status") == "invalid_arguments":
+            return 400, scan_env
+        if scan_env.get("status") == "unavailable":
+            return 503, scan_env
+        if scan_env.get("status") in ("ok", "partial", "empty"):
+            risk_evals.extend((scan_env.get("data") or {}).get("primary") or [])
+
+    attention_count = sum(1 for ev in risk_evals if ev.get("action_tier") in ("actionable", "watch"))
+
+    return 200, {
+        "status": ov_env.get("status"),
+        "reason_code": ov_env.get("reason_code"),
+        "as_of": ov_env.get("as_of"),
+        "known_at": ov_env.get("known_at"),
+        "privacy_mode": ctx.privacy_mode.value,
+        "provider_id": ctx.provider.provider_id,
+        "engine_id": active_engine_id,
+        "overview": {**ov_data, "positions": enriched_positions},
+        "cycle_weights": dict(sorted(cycle_weights.items(), key=lambda kv: -kv[1])),
+        "risk_metrics": risk_metrics,
+        "history": hist_points,
+        "risk_review": {
+            "engine_id": active_engine_id,
+            "attention_count": attention_count,
+            "evaluations": risk_evals,
+        },
+    }
+
+
+def build_trades_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    call_trailing: CallMcpTrailingFn,
+    *,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    if ctx.privacy_mode is PrivacyMode.RESEARCH:
+        return 403, {
+            "status": "permission_denied",
+            "reason_code": "REDACTED_BY_PRIVACY_MODE",
+            "privacy_mode": ctx.privacy_mode.value,
+            "warnings": ["Trading desk requires privacy_mode=analytics (NAV only) or personal (full ledger)."],
+            "data": None,
+        }
+
+    hist_args: dict[str, Any] = {"view": "history"}
+    if as_of:
+        hist_args["as_of"] = as_of
+    hist_env = call_trailing("get_portfolio", hist_args, list_key="points", tail_limit=260)
+    if hist_env.get("status") == "invalid_arguments":
+        return 400, hist_env
+    if hist_env.get("status") == "unavailable":
+        return 503, hist_env
+    points = (hist_env.get("data") or {}).get("points") or []
+
+    transactions: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    ledger_status = "redacted_analytics"
+    truncated = False
+    if ctx.privacy_mode is PrivacyMode.PERSONAL:
+        tx_args: dict[str, Any] = {"view": "transactions"}
+        dec_args: dict[str, Any] = {"event_types": ["decisions"]}
+        if as_of:
+            tx_args["as_of"] = as_of
+            dec_args["as_of"] = as_of
+        tx_env, all_txs, tx_trunc = _call_mcp_all_pages(
+            call_mcp, "get_portfolio", tx_args, list_key="transactions", page_limit=200
+        )
+        if tx_env.get("status") == "invalid_arguments":
+            return 400, tx_env
+        dec_env, all_decs, dec_trunc = _call_mcp_all_pages(
+            call_mcp, "get_events", dec_args, list_key="events", page_limit=100
+        )
+        if dec_env.get("status") == "invalid_arguments":
+            return 400, dec_env
+        truncated = tx_trunc or dec_trunc
+        transactions = list(reversed(all_txs))
+        decisions = list(reversed(all_decs))
+        ledger_status = "ready" if transactions else "empty"
+
+    buy_count = sum(1 for tx in transactions if tx.get("action") == "buy")
+    sell_count = sum(1 for tx in transactions if tx.get("action") == "sell")
+    total_fees = round(sum(float(tx.get("fees") or 0.0) for tx in transactions), 2)
+
+    return 200, {
+        "status": "ok",
+        "reason_code": "OK",
+        "as_of": hist_env.get("as_of"),
+        "privacy_mode": ctx.privacy_mode.value,
+        "ledger_status": ledger_status,
+        "truncated": truncated,
+        "summary": {
+            "transaction_count": len(transactions) if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "buy_count": buy_count if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "sell_count": sell_count if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "total_fees": total_fees if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "decision_count": len(decisions) if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "latest_nav": points[-1]["nav_index"] if points else None,
+            "cumulative_return_pct": points[-1]["cumulative_return_pct"] if points else None,
+            "benchmark_cumulative_return_pct": points[-1].get("benchmark_cumulative_return_pct") if points else None,
+        },
+        "history": points,
+        "transactions": transactions,
+        "decisions": decisions,
+        "csv_schema": {
+            "required": ["trade_date", "symbol", "action", "quantity", "price"],
+            "optional": ["transaction_id", "known_at", "fees", "currency", "note"],
+            "target_path": "./local/data/trades.csv",
+        },
+    }
+
+
+def build_company_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    call_trailing: CallMcpTrailingFn,
+    symbol: str,
+    *,
+    engine_id: str | None = None,
+    as_of: str | None = None,
+    include_comparisons: bool = True,
+    bars_limit: int = 180,
+    call_query: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    canonical = normalize_symbol(symbol)
+    res_args: dict[str, Any] = {
+        "view": "ticker",
+        "symbol": canonical,
+        "include_comparisons": include_comparisons,
+    }
+    if engine_id:
+        res_args["engine_id"] = engine_id
+    if as_of:
+        res_args["as_of"] = as_of
+    research_env = call_mcp("get_research", res_args)
+    if research_env.get("status") == "invalid_arguments":
+        return 400, research_env
+    if research_env.get("status") == "unavailable":
+        return 503, research_env
+
+    research_data = dict(research_env.get("data") or {})
+    # Propagate portfolio currency into position dict when visible so non-USD holdings format accurately
+    pos = research_data.get("position")
+    if isinstance(pos, dict) and pos.get("available") and not pos.get("currency"):
+        ov_args: dict[str, Any] = {"view": "overview", "fields": ["currency"]}
+        if as_of:
+            ov_args["as_of"] = as_of
+        ov_env = call_mcp("get_portfolio", ov_args)
+        ov_ccy = (ov_env.get("data") or {}).get("currency")
+        if isinstance(ov_ccy, str) and ov_ccy:
+            research_data["position"] = {**pos, "currency": ov_ccy}
+
+    ts_args: dict[str, Any] = {"dataset": "prices", "symbols": [canonical], "interval": "1d"}
+    fund_args: dict[str, Any] = {"symbols": [canonical], "period_type": "all", "periods": 8, "limit": 16}
+    q_args: dict[str, Any] = {"mode": "quarters", "symbol": canonical, "max_quarters": 4, "limit": 8}
+    if as_of:
+        ts_args["as_of"] = as_of
+        fund_args["as_of"] = as_of
+        q_args["as_of"] = as_of
+
+    # Pull enough trailing bars for SMA200 + Wilder RSI convergence (exact match with default engine)
+    raw_bars_env = call_trailing(
+        "get_time_series",
+        ts_args,
+        list_key="points",
+        tail_limit=max(bars_limit + 260, 420),
+    )
+    raw_bars_data = raw_bars_env.get("data") or {}
+    all_pts = raw_bars_data.get("points") or []
+    closes = [float(p["close"]) for p in all_pts]
+    sma20 = _rolling_sma(closes, 20)
+    sma50 = _rolling_sma(closes, 50)
+    sma200 = _rolling_sma(closes, 200)
+    rsi14 = _rolling_wilder_rsi(closes, 14)
+
+    enriched_bars = [
+        {**pt, "sma20": sma20[i], "sma50": sma50[i], "sma200": sma200[i], "rsi14": rsi14[i]}
+        for i, pt in enumerate(all_pts)
+    ][-bars_limit:]
+
+    funds_env = call_mcp("get_fundamentals", fund_args)
+    calls_q_env = call_mcp("get_earnings_call_evidence", q_args)
+
+    call_excerpts: list[dict[str, Any]] = []
+    search_error: str | None = None
+    if call_query and call_query.strip():
+        search_args: dict[str, Any] = {
+            "mode": "search",
+            "symbol": canonical,
+            "query": call_query.strip(),
+            "max_quarters": 4,
+            "limit": 20,
+        }
+        if as_of:
+            search_args["as_of"] = as_of
+        s_env = call_mcp("get_earnings_call_evidence", search_args)
+        if s_env.get("status") == "invalid_arguments":
+            return 400, s_env
+        if s_env.get("status") not in ("ok", "partial"):
+            search_error = "; ".join(s_env.get("warnings") or [str(s_env.get("reason_code") or "SEARCH_ERROR")])
+        else:
+            call_excerpts = (s_env.get("data") or {}).get("hits") or []
+    else:
+        turns_args: dict[str, Any] = {"mode": "turns", "symbol": canonical, "max_quarters": 2, "limit": 12}
+        if as_of:
+            turns_args["as_of"] = as_of
+        t_env = call_mcp("get_earnings_call_evidence", turns_args)
+        call_excerpts = (t_env.get("data") or {}).get("turns") or []
+
+    latest_ind = enriched_bars[-1] if enriched_bars else {}
+    return 200, {
+        "status": research_env.get("status"),
+        "reason_code": research_env.get("reason_code"),
+        "as_of": research_env.get("as_of"),
+        "known_at": research_env.get("known_at"),
+        "privacy_mode": ctx.privacy_mode.value,
+        "symbol": canonical,
+        "research": research_data,
+        "kline": {
+            "bars": enriched_bars,
+            "truncated": bool(raw_bars_data.get("truncated")),
+            "rsi_method": "wilder_14",
+            "latest_indicators": {
+                "close": latest_ind.get("close"),
+                "sma20": latest_ind.get("sma20"),
+                "sma50": latest_ind.get("sma50"),
+                "sma200": latest_ind.get("sma200"),
+                "rsi14": latest_ind.get("rsi14"),
+            },
+        },
+        "fundamentals": (funds_env.get("data") or {}).get("records") or [],
+        "earnings_calls": {
+            "quarters": (calls_q_env.get("data") or {}).get("quarters") or [],
+            "query": call_query or "",
+            "excerpts": call_excerpts,
+            "search_error": search_error,
+        },
+    }
+
+
+def build_market_risk_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    call_trailing: CallMcpTrailingFn,
+    *,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    mkt_args: dict[str, Any] = {"view": "market"}
+    if as_of:
+        mkt_args["as_of"] = as_of
+    mkt_env = call_mcp("get_research", mkt_args)
+    if mkt_env.get("status") == "invalid_arguments":
+        return 400, mkt_env
+    if mkt_env.get("status") == "unavailable":
+        return 503, mkt_env
+
+    mdata = mkt_env.get("data") or {}
+    is_demo = ctx.provider.provider_id == "demo"
+    vix_data = mdata.get("vix") or {}
+    breadth = mdata.get("breadth") or {}
+    cross = mdata.get("cross_market") or {}
+    rates = mdata.get("macro_rates") or {}
+    indicators = mdata.get("macro_indicators") or {}
+    all_macro = {**rates, **indicators}
+
+    resolved_day = parse_iso_date(mkt_env["as_of"]) if mkt_env.get("as_of") else ctx.provider.latest_session()
+
+    # Pull VIX from provider market-risk snapshot OR local VIXCLS macro series (never fabricate missing history)
+    vix_val = _as_float(vix_data.get("vix"))
+    vix3m_val = _as_float(vix_data.get("vix3m"))
+    if vix_val is None and "VIXCLS" in all_macro:
+        vix_val = _as_float(all_macro["VIXCLS"].get("value"))
+    ratio = round(vix_val / vix3m_val, 3) if (vix_val is not None and vix3m_val is not None and vix3m_val > 0) else None
+    vix_regime_zh, vix_regime_en, vix_tone = _classify_vix_regime(vix_val, ratio)
+
+    # Pull SPY bars causally to compute index trend & SPY×10 SPX proxy
+    spy_args: dict[str, Any] = {"dataset": "prices", "symbols": ["SPY"], "interval": "1d"}
+    if as_of:
+        spy_args["as_of"] = as_of
+    spy_env = call_trailing("get_time_series", spy_args, list_key="points", tail_limit=220)
+    spy_data = spy_env.get("data") or {}
+    spy_pts = spy_data.get("points") or []
+    spy_closes = [float(p["close"]) for p in spy_pts]
+    spy_last = spy_closes[-1] if spy_closes else None
+    spx_est = round(spy_last * 10.0, 2) if spy_last is not None else None
+    sma30 = _rolling_sma(spy_closes, 30)[-1] if len(spy_closes) >= 30 else None
+    sma50 = _rolling_sma(spy_closes, 50)[-1] if len(spy_closes) >= 50 else None
+    sma200 = _rolling_sma(spy_closes, 200)[-1] if len(spy_closes) >= 200 else None
+
+    def _dist(level: float | None) -> float | None:
+        return round((spy_last / level - 1.0) * 100.0, 2) if (spy_last is not None and level and level > 0) else None
+
+    if spy_last is None:
+        trend_tone, trend_label_zh, trend_label_en = "muted", "暂缺", "Unavailable"
+    elif sma50 is None and sma200 is None:
+        trend_tone, trend_label_zh, trend_label_en = "muted", "均线样本不足", "Insufficient History"
+    elif sma50 is not None and sma200 is not None and spy_last > sma50 > sma200:
+        trend_tone, trend_label_zh, trend_label_en = "calm", "多头排列", "Bullish Stack"
+    elif sma200 is not None and spy_last < sma200:
+        trend_tone, trend_label_zh, trend_label_en = "alert", "跌破长期均线", "Below SMA200"
+    else:
+        trend_tone, trend_label_zh, trend_label_en = "watch", "震荡整理", "Consolidating"
+
+    # Implied ±1σ expected move table using exact 252 trading-day scaling (round ONLY after computing points)
+    expected_moves: list[dict[str, Any]] = []
+    if vix_val is not None and spx_est is not None:
+        for key, label_zh, label_en, trading_days in (
+            ("1d", "1 个交易日", "1 Trading Day", 1.0),
+            ("1w", "1 周（5 日）", "1 Week (5d)", 5.0),
+            ("1m", "1 个月（21 日）", "1 Month (21d)", 21.0),
+        ):
+            raw_pct = vix_val * sqrt(trading_days / _TRADING_DAYS_PER_YEAR)
+            raw_pts = spx_est * raw_pct / 100.0
+            expected_moves.append(
+                {
+                    "horizon": key,
+                    "label_zh": label_zh,
+                    "label_en": label_en,
+                    "pct": round(raw_pct, 2),
+                    "points": round(raw_pts, 1),
+                    "low": round(spx_est - raw_pts, 1),
+                    "high": round(spx_est + raw_pts, 1),
+                }
+            )
+
+    # Read actual nested cross-market observations (dxy, wti, copper/gold, dgs10)
+    dxy_info = _extract_cross_metric(cross, "dxy")
+    wti_info = _extract_cross_metric(cross, "wti", "wti_oil")
+    copper_info = _extract_cross_metric(cross, "copper")
+    gold_info = _extract_cross_metric(cross, "gold")
+    dgs10_cross = _extract_cross_metric(cross, "dgs10")
+
+    dxy_val = dxy_info["value"]
+    dxy_5d_pct = dxy_info["change_5d_pct"]
+    dxy_20d_pct = dxy_info["change_20d_pct"]
+    oil_val = wti_info["value"]
+    copper_val = copper_info["value"]
+    gold_val = gold_info["value"]
+
+    # Build VIX & DXY sparklines causally: use actual macro series if present, or anchor demo curves cleanly to headline values
+    vix_series: list[dict[str, Any]] = []
+    if "VIXCLS" in set(ctx.provider.list_macro_series()):
+        vix_ts_args: dict[str, Any] = {"dataset": "macro", "symbols": ["VIXCLS"], "interval": "1d"}
+        if as_of:
+            vix_ts_args["as_of"] = as_of
+        vix_ts_env = call_trailing("get_time_series", vix_ts_args, list_key="points", tail_limit=60)
+        for pt in (vix_ts_env.get("data") or {}).get("points") or []:
+            v_num = _as_float(pt.get("value"))
+            if v_num is not None:
+                vix_series.append({"date": pt.get("date") or "", "vix": v_num})
+    elif is_demo and vix_val is not None:
+        # Anchor the final point strictly to `vix_val` so the chart never contradicts the headline number
+        offsets = [-0.9, -0.5, -0.2, 0.4, 0.8, 0.3, -0.1, -0.6, -0.3, 0.2, 0.5, 0.9, 0.4, 0.1, -0.4, -0.2, 0.3, 0.6, 0.2, -0.1, 0.0]
+        vix_series = [
+            {
+                "date": _safe_shift_date(resolved_day, -(20 - i)).isoformat(),
+                "vix": round(max(10.0, vix_val + offsets[i]), 2),
+            }
+            for i in range(21)
+        ]
+
+    dxy_series: list[dict[str, Any]] = []
+    if is_demo and dxy_val is not None:
+        start_val = dxy_val / (1.0 + (dxy_20d_pct or 0.0) / 100.0)
+        day15_val = dxy_val / (1.0 + (dxy_5d_pct or 0.0) / 100.0)
+        for i in range(21):
+            if i <= 15:
+                frac = i / 15.0
+                val = start_val + (day15_val - start_val) * frac
+            else:
+                frac = (i - 15) / 5.0
+                val = day15_val + (dxy_val - day15_val) * frac
+            dxy_series.append({"date": _safe_shift_date(resolved_day, -(20 - i)).isoformat(), "value": round(val, 2)})
+
+    spx50 = _as_float(breadth.get("spx_above_sma50_pct"))
+    breadth_tone = (
+        "calm" if (spx50 is not None and spx50 >= 55)
+        else ("alert" if (spx50 is not None and spx50 < 35) else ("watch" if spx50 is not None else "muted"))
+    )
+    # Never fabricate Gamma Flip without options data (demo displays proxy only when demo vix & spy exist)
+    gamma_dir: str | None = ("positive" if vix_val < 20.0 else "negative") if (is_demo and vix_val is not None) else None
+    gamma_flip_spx: float | None = round(spx_est * 0.985, 0) if (is_demo and vix_val is not None and spx_est is not None) else None
+
+    dgs10_val = _as_float(rates.get("DGS10", {}).get("value"))
+    if dgs10_val is None:
+        dgs10_val = dgs10_cross["value"]
+    dgs2_val = _as_float(rates.get("DGS2", {}).get("value"))
+    t10y2y_val = _as_float(all_macro.get("T10Y2Y", {}).get("value"))
+    spread_2s10s = (
+        round(dgs10_val - dgs2_val, 2)
+        if (dgs10_val is not None and dgs2_val is not None)
+        else t10y2y_val
+    )
+
+    sections_present = sum(
+        1
+        for flag in (
+            vix_val is not None,
+            spy_last is not None,
+            spx50 is not None,
+            any(x is not None for x in (dxy_val, oil_val, copper_val, gold_val, dgs10_val)),
+        )
+        if flag
+    )
+    status = "empty" if sections_present == 0 else ("ok" if sections_present >= 3 else "partial")
+    reason_code = "NO_MARKET_RISK_DATA" if status == "empty" else ("OK" if status == "ok" else "PARTIAL_MARKET_RISK")
+    dist200 = _dist(sma200)
+
+    return 200, {
+        "status": status,
+        "reason_code": reason_code,
+        "as_of": resolved_day.isoformat(),
+        "privacy_mode": ctx.privacy_mode.value,
+        "overview": {
+            "posture_zh": "数据暂缺" if status == "empty" else ("正常偏稳" if vix_tone == "calm" and trend_tone == "calm" else ("防御警戒" if "alert" in (vix_tone, trend_tone, breadth_tone) else "中性观察")),
+            "posture_en": "No Data" if status == "empty" else ("Constructive" if vix_tone == "calm" and trend_tone == "calm" else ("Defensive" if "alert" in (vix_tone, trend_tone, breadth_tone) else "Neutral Watch")),
+            "tiles": [
+                {
+                    "id": "vix",
+                    "label_zh": "波动率与期限结构",
+                    "label_en": "VIX Term Structure",
+                    "value": f"R {ratio:.2f} · {vix_regime_zh}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+                    "value_en": f"R {ratio:.2f} · {vix_regime_en}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+                    "detail": f"VIX {vix_val:.2f} / VIX3M {vix3m_val:.2f}" if (vix_val is not None and vix3m_val is not None) else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+                    "tone": vix_tone,
+                },
+                {
+                    "id": "trend",
+                    "label_zh": "大盘趋势",
+                    "label_en": "Index Trend",
+                    "value": trend_label_zh,
+                    "value_en": trend_label_en,
+                    "detail": f"SPY {spy_last:.2f} · SMA200 {f'{dist200:+.1f}%' if dist200 is not None else '—'}" if spy_last is not None else "—",
+                    "tone": trend_tone,
+                },
+                {
+                    "id": "breadth",
+                    "label_zh": "市场宽度与 Gamma",
+                    "label_en": "Breadth & Gamma",
+                    "value": f"SPX>50D {spx50:.1f}%" if spx50 is not None else "—",
+                    "value_en": f"SPX>50D {spx50:.1f}%" if spx50 is not None else "—",
+                    "detail": ("正 Gamma（波动收敛）" if gamma_dir == "positive" else ("负 Gamma（波动放大）" if gamma_dir == "negative" else "—")),
+                    "detail_en": ("Positive Gamma (Pinning)" if gamma_dir == "positive" else ("Negative Gamma (Amplified)" if gamma_dir == "negative" else "—")),
+                    "tone": breadth_tone,
+                },
+                {
+                    "id": "cross",
+                    "label_zh": "跨市场因子",
+                    "label_en": "Cross-Market",
+                    "value": f"DXY {dxy_val:.2f}{f' ({dxy_5d_pct:+.2f}% 5D)' if dxy_5d_pct is not None else ''}" if dxy_val is not None else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"),
+                    "value_en": f"DXY {dxy_val:.2f}{f' ({dxy_5d_pct:+.2f}% 5D)' if dxy_5d_pct is not None else ''}" if dxy_val is not None else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"),
+                    "detail": f"10Y {f'{dgs10_val:.2f}%' if dgs10_val is not None else '—'} · 2s10s {f'{spread_2s10s:+.2f}pp' if spread_2s10s is not None else '—'}",
+                    "tone": "watch" if (dxy_5d_pct is not None and abs(dxy_5d_pct) > 1.5) else ("calm" if (dxy_val is not None or dgs10_val is not None) else "muted"),
+                },
+            ],
+        },
+        "vix": {
+            "vix": vix_val,
+            "vix3m": vix3m_val,
+            "ratio": ratio,
+            "regime": vix_regime_zh,
+            "regime_en": vix_regime_en,
+            "tone": vix_tone,
+            "series": vix_series,
+            "rules": _VIX_RULES,
+        },
+        "expected_moves": {
+            "spx_ref": spx_est,
+            "spx_proxy_source": "SPY×10" if spx_est is not None else None,
+            "vix": vix_val,
+            "horizons": expected_moves,
+        },
+        "breadth": {
+            "spx_above_sma50_pct": spx50,
+            "spx_above_sma200_pct": _as_float(breadth.get("spx_above_sma200_pct")),
+            "ndx_above_sma50_pct": _as_float(breadth.get("ndx_above_sma50_pct")),
+            "ndx_above_sma200_pct": _as_float(breadth.get("ndx_above_sma200_pct")),
+            "gamma_direction": gamma_dir,
+            "gamma_flip_spx": gamma_flip_spx,
+        },
+        "cross_market": {
+            "wti_oil": oil_val,
+            "wti_5d_pct": wti_info["change_5d_pct"],
+            "copper": copper_val,
+            "gold": gold_val,
+            "gold_5d_pct": gold_info["change_5d_pct"],
+            "dxy": dxy_val,
+            "dxy_5d_pct": dxy_5d_pct,
+            "dxy_20d_pct": dxy_20d_pct,
+            "dxy_series": dxy_series,
+            "dgs10": dgs10_val,
+            "dgs2": dgs2_val,
+            "spread_2s10s": spread_2s10s,
+        },
+        "trend": {
+            "symbol": "SPY",
+            "close": spy_last,
+            "truncated": bool(spy_data.get("truncated")),
+            "regime_label": trend_label_zh,
+            "regime_label_en": trend_label_en,
+            "tone": trend_tone,
+            "lines": [
+                {"name": "SMA 30", "level": sma30, "distance_pct": _dist(sma30)},
+                {"name": "SMA 50", "level": sma50, "distance_pct": _dist(sma50)},
+                {"name": "SMA 200", "level": sma200, "distance_pct": _dist(sma200)},
+            ],
+        },
+    }
+
+
+def build_liquidity_view(
+    ctx: McpContext,
+    *,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    resolved_day = parse_iso_date(as_of) if as_of else ctx.provider.latest_session()
+    raw_custom = _read_optional_local_json(ctx, "liquidity.json")
+    sanitized = _sanitize_liquidity_payload(raw_custom, resolved_day)
+    if sanitized is not None:
+        return 200, {**sanitized, "privacy_mode": ctx.privacy_mode.value, "source": ctx.provider.provider_id}
+
+    if ctx.provider.provider_id != "demo":
+        return 200, {
+            "status": "empty",
+            "reason_code": "NO_LOCAL_LIQUIDITY",
+            "as_of": resolved_day.isoformat(),
+            "privacy_mode": ctx.privacy_mode.value,
+            "source": ctx.provider.provider_id,
+            "summary": None,
+            "forward_weeks": [],
+        }
+
+    # Coherent 8-week Treasury/TGA reserve impact model (bank reserve perspective: + release, - drain)
+    raw_weeks = [
+        ("W1", "季末", "Qtr-End", 24.1, -37.4, 91.2, 84.7, -60.6, "季末结算与社保批次释放，国债净发行部分对冲。", "Quarter-end benefit outlays offset partially by net Treasury issuance."),
+        ("W2", "", "", -6.2, -52.0, 41.5, 18.4, -24.6, "常规国债滚动发行，财政收支接近平衡。", "Routine bill rollovers; fiscal flows near neutral."),
+        ("W3", "税期", "Tax", -70.5, -124.0, -18.2, -45.2, -25.3, "企业与个人预估税入库叠加中长期国债交割，形成八周最强回笼。", "Estimated tax receipts plus coupon settlements create the largest weekly reserve drain."),
+        ("W4", "", "", 15.4, -34.0, 68.0, 39.2, -23.8, "税期回落，财政常规支出小幅回补银行准备金。", "Post-tax outlays modestly replenish bank reserves."),
+        ("W5", "FOMC", "FOMC", -31.2, -82.5, 19.8, -11.0, -20.2, "FOMC 窗口与月末国债交割，需同步跟踪 SOFR-EFFR 利差。", "FOMC window plus month-end Treasury settlements; monitor SOFR-EFFR spread."),
+        ("W6", "", "", 110.1, 32.5, 184.0, 128.6, -18.5, "月初社保、医保与利息集中支付，预计形成最大单周流动性释放。", "Start-of-month Social Security, Medicare, and coupon disbursements drive peak reserve release."),
+        ("W7", "", "", 10.3, -40.5, 62.0, 26.8, -16.5, "净影响趋于温和，重点核对短债拍卖规模变化。", "Moderate net reserve flow; watch T-bill auction sizing."),
+        ("W8", "", "", 24.0, -28.0, 78.5, 42.0, -18.0, "远期按历史同期财政收支中位数估算，其他联储科目保持不变。", "Outer week anchored to seasonal fiscal medians holding other Fed items constant."),
+    ]
+    weeks: list[dict[str, Any]] = []
+    cum_b, cum_t, cum_l = 0.0, 0.0, 0.0
+    for idx, (wk, tag_zh, tag_en, base, tight, loose, tax_spend, debt_net, note_zh, note_en) in enumerate(raw_weeks):
+        w_start = _safe_shift_date(resolved_day, idx * 7)
+        w_end = _safe_shift_date(w_start, 4)
+        cum_b = round(cum_b + base, 2)
+        cum_t = round(cum_t + tight, 2)
+        cum_l = round(cum_l + loose, 2)
+        weeks.append(
+            {
+                "week": wk,
+                "tag": tag_zh,
+                "tag_en": tag_en,
+                "start_date": w_start.isoformat(),
+                "end_date": w_end.isoformat(),
+                "base_b": base,
+                "tight_b": tight,
+                "loose_b": loose,
+                "tax_spend_b": tax_spend,
+                "debt_net_b": debt_net,
+                "cum_base_b": cum_b,
+                "cum_tight_b": cum_t,
+                "cum_loose_b": cum_l,
+                "note": note_zh,
+                "note_en": note_en,
+            }
+        )
+
+    return 200, {
+        "status": "ok",
+        "reason_code": "OK",
+        "as_of": resolved_day.isoformat(),
+        "privacy_mode": ctx.privacy_mode.value,
+        "source": ctx.provider.provider_id,
+        "summary": {
+            "regime": "watch",
+            "regime_label_zh": "观察 · 缓冲偏薄",
+            "regime_label_en": "Watch · Thin Buffer",
+            "headline_zh": "ON RRP 已降至 500 亿美元以下，后续税期与国债交割冲击将更直接传导至银行准备金与回购利差。",
+            "headline_en": "ON RRP sits below $50B; upcoming tax receipts and Treasury settlements pass through more directly into bank reserves and repo spreads.",
+            "tga_b": 742.5,
+            "on_rrp_b": 42.8,
+            "reserves_b": 3218.4,
+            "sofr_effr_bp": 4.0,
+        },
+        "forward_weeks": weeks,
+        "anchors": {
+            "as_of": resolved_day.isoformat(),
+            "tga_start_b": 742.5,
+            "targets": [
+                {"label": "季末 TGA 基准假设", "label_en": "Quarter-End TGA Base", "value_b": 750.0},
+                {"label": "税期 TGA 峰值情景", "label_en": "Tax-Peak TGA Scenario", "value_b": 860.0},
+                {"label": "财政支出回落情景", "label_en": "Fiscal Drawdown Scenario", "value_b": 650.0},
+            ],
+        },
+        "balance_sheet": [
+            {"item_zh": "联储总资产 (WALCL)", "item_en": "Fed Total Assets (WALCL)", "level_b": 6892.0, "wow_b": -14.2, "role": "supply"},
+            {"item_zh": "财政部一般账户 (TGA)", "item_en": "Treasury General Account (TGA)", "level_b": 742.5, "wow_b": 18.6, "role": "drain"},
+            {"item_zh": "隔夜逆回购 (ON RRP)", "item_en": "Overnight RRP", "level_b": 42.8, "wow_b": -9.4, "role": "buffer"},
+            {"item_zh": "流通中货币", "item_en": "Currency in Circulation", "level_b": 2354.1, "wow_b": 3.1, "role": "drain"},
+            {"item_zh": "存款机构准备金余额", "item_en": "Bank Reserve Balances", "level_b": 3218.4, "wow_b": -26.5, "role": "measured"},
+        ],
+        "rules": [
+            {
+                "code": "ON_RRP_LOW",
+                "status": "watch",
+                "label_zh": "ON RRP 缓冲低于 $50B",
+                "label_en": "ON RRP Buffer Below $50B",
+                "value": "$42.8B",
+                "detail_zh": "缓冲垫较薄，税期与发债净吸金更易直接消耗准备金。",
+                "detail_en": "Thin RRP cushion means tax drains and net issuance transmit directly into bank reserves.",
+            },
+            {
+                "code": "SOFR_EFFR_SPREAD",
+                "status": "watch",
+                "label_zh": "非季末 SOFR − EFFR 转正",
+                "label_en": "Non-Quarter-End SOFR − EFFR Positive",
+                "value": "+4.0 bp",
+                "detail_zh": "回购市场边际融资成本抬升，关注季末是否进一步走阔。",
+                "detail_en": "Marginal repo funding cost is firmer; monitor for quarter-end widening.",
+            },
+            {
+                "code": "RESERVES_ADEQUACY",
+                "status": "normal",
+                "label_zh": "准备金总量安全垫",
+                "label_en": "Reserve Adequacy Cushion",
+                "value": "$3.22T",
+                "detail_zh": "仍高于历史充裕下沿，但需连续跟踪八周窗口累计变化。",
+                "detail_en": "Still above ample-reserves floor, though cumulative 8-week drains warrant tracking.",
+            },
+        ],
+    }
+
+
+def build_macro_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    call_trailing: CallMcpTrailingFn,
+    *,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    mkt_args: dict[str, Any] = {"view": "market"}
+    if as_of:
+        mkt_args["as_of"] = as_of
+    mkt_env = call_mcp("get_research", mkt_args)
+    if mkt_env.get("status") == "invalid_arguments":
+        return 400, mkt_env
+    if mkt_env.get("status") == "unavailable":
+        return 503, mkt_env
+
+    mdata = mkt_env.get("data") or {}
+    macro_latest = {**(mdata.get("macro_rates") or {}), **(mdata.get("macro_indicators") or {})}
+    resolved_day = parse_iso_date(mkt_env["as_of"]) if mkt_env.get("as_of") else ctx.provider.latest_session()
+    is_demo = ctx.provider.provider_id == "demo"
+
+    # Prioritize core macro series, then scan remaining series keeping ONLY PIT-visible non-empty charts
+    all_sids = list(ctx.provider.list_macro_series())
+    ordered_sids = [sid for sid in _CORE_MACRO_SERIES if sid in all_sids] + [
+        sid for sid in all_sids if sid not in _CORE_MACRO_SERIES
+    ]
+    series_history: dict[str, list[dict[str, Any]]] = {}
+    for sid in ordered_sids:
+        ts_args: dict[str, Any] = {"dataset": "macro", "symbols": [sid], "interval": "1m"}
+        if as_of:
+            ts_args["as_of"] = as_of
+        ts_env = call_trailing("get_time_series", ts_args, list_key="points", tail_limit=60)
+        pts = (ts_env.get("data") or {}).get("points") or []
+        if pts:
+            series_history[sid] = pts
+            if len(series_history) >= 16:
+                break
+
+    def _obs(sid: str, unit: str) -> dict[str, Any]:
+        entry = macro_latest.get(sid)
+        if entry and _is_finite_number(entry.get("value")):
+            return {
+                "series_id": sid,
+                "value": float(entry["value"]),
+                "unit": entry.get("unit") or unit,
+                "date": entry.get("observation_date"),
+            }
+        pts = series_history.get(sid) or []
+        if pts and _is_finite_number(pts[-1].get("value")):
+            return {
+                "series_id": sid,
+                "value": float(pts[-1]["value"]),
+                "unit": unit,
+                "date": pts[-1].get("date"),
+            }
+        return {"series_id": sid, "value": None, "unit": unit, "date": None}
+
+    dgs10 = _obs("DGS10", "%")
+    dgs2 = _obs("DGS2", "%")
+    t10y2y = _obs("T10Y2Y", "pp")
+    unrate = _obs("UNRATE", "%")
+    cpi = _obs("CPI_YOY", "%")
+    spread = (
+        round(float(dgs10["value"]) - float(dgs2["value"]), 2)
+        if (dgs10["value"] is not None and dgs2["value"] is not None)
+        else t10y2y["value"]
+    )
+    spread_date = dgs10["date"] or t10y2y["date"]
+
+    # Causal Sahm Rule calculation directly from visible UNRATE monthly history (never fabricated!)
+    sahm = _compute_sahm_rule(series_history.get("UNRATE") or [])
+    if sahm["status"] == "available" and sahm["value_pp"] is not None:
+        sahm_zh = f"萨姆指标 {sahm['value_pp']:+.2f}pp（{'触发 ≥0.50pp' if sahm['triggered'] else '低于 0.50pp'}）· {unrate['date'] or ''}"
+        sahm_en = f"Sahm {sahm['value_pp']:+.2f}pp ({'Triggered ≥0.50pp' if sahm['triggered'] else 'Below 0.50pp'}) · {unrate['date'] or ''}"
+    elif unrate["date"]:
+        sahm_zh = f"萨姆指标需 ≥14 月 UNRATE 历史（当前 {sahm['observations']} 期）· {unrate['date']}"
+        sahm_en = f"Sahm needs ≥14m UNRATE history ({sahm['observations']} obs) · {unrate['date']}"
+    else:
+        sahm_zh = "—"
+        sahm_en = "—"
+
+    custom_cal = _read_optional_local_json(ctx, "macro_calendar.json")
+    if custom_cal is not None:
+        calendar_events, fomc_diff = _sanitize_calendar_payload(custom_cal, resolved_day)
+    elif is_demo and bool(macro_latest):
+        # Anchor demo calendar dates & reference periods causally to `resolved_day`
+        prev_month_day = _safe_shift_date(resolved_day.replace(day=1), -1)
+        next_month_day = _safe_shift_date(resolved_day.replace(day=28), 5)
+        curr_ym = resolved_day.strftime("%Y-%m")
+        prev_ym = prev_month_day.strftime("%Y-%m")
+        next_ym = next_month_day.strftime("%Y-%m")
+        cpi_prior = f"{cpi['value']}% YoY" if cpi["value"] is not None else "—"
+        unrate_prior = f"{unrate['value']}%" if unrate["value"] is not None else "—"
+        calendar_events = [
+            {"event_id": "evt-fomc-next", "family": "fomc", "tier": 1, "name_zh": "FOMC 利率决议", "name_en": "FOMC Rate Decision", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 29).isoformat(), "time_et": "14:00 ET", "reference_period": next_ym, "prior": "4.00–4.25%", "actual": None},
+            {"event_id": "evt-cpi-next", "family": "cpi", "tier": 1, "name_zh": "美国 CPI 通胀", "name_en": "US CPI Inflation", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 15).isoformat(), "time_et": "08:30 ET", "reference_period": curr_ym, "prior": cpi_prior, "actual": None},
+            {"event_id": "evt-nfp-next", "family": "nfp", "tier": 1, "name_zh": "非农就业与失业率", "name_en": "Nonfarm Payrolls & Unemployment", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 10).isoformat(), "time_et": "08:30 ET", "reference_period": curr_ym, "prior": unrate_prior, "actual": None},
+            {"event_id": "evt-claims-1", "family": "claims", "tier": 2, "name_zh": "初请失业金人数", "name_en": "Initial Jobless Claims", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 2).isoformat(), "time_et": "08:30 ET", "reference_period": resolved_day.isoformat(), "prior": "221K", "actual": None},
+            {"event_id": "evt-cpi-prev", "family": "cpi", "tier": 1, "name_zh": "美国 CPI 通胀（前次）", "name_en": "US CPI Inflation (Prior)", "status": "released_complete", "scheduled_date_et": _safe_shift_date(resolved_day, -16).isoformat(), "time_et": "08:30 ET", "reference_period": prev_ym, "prior": "2.7% YoY", "actual": cpi_prior},
+            {"event_id": "evt-nfp-prev", "family": "nfp", "tier": 1, "name_zh": "非农就业与失业率（前次）", "name_en": "Nonfarm Payrolls (Prior)", "status": "released_complete", "scheduled_date_et": _safe_shift_date(resolved_day, -23).isoformat(), "time_et": "08:30 ET", "reference_period": prev_ym, "prior": "4.2%", "actual": unrate_prior},
+        ]
+        fomc_diff = {
+            "prev_meeting": prev_ym,
+            "curr_meeting": curr_ym,
+            "paragraphs": [
+                {"status": "unchanged", "text": "Recent indicators suggest that economic activity has continued to expand at a solid pace."},
+                {"status": "removed", "text": "Inflation has made further progress toward the Committee's 2 percent objective but remains elevated."},
+                {"status": "added", "text": "Inflation has eased closer to the Committee's 2 percent objective, though core services remain sticky."},
+                {"status": "added", "text": "In considering the extent and timing of additional adjustments to the target range, the Committee will carefully assess incoming data, the evolving outlook, and the balance of risks."},
+            ],
+        }
+    else:
+        calendar_events = []
+        fomc_diff = None
+
+    # Sort calendar chronologically and select true chronological min upcoming / max released Tier-1
+    calendar_events.sort(key=lambda e: (e["scheduled_date_et"], e["time_et"], e["event_id"]))
+    upcoming_t1 = [e for e in calendar_events if e["tier"] == 1 and e["status"] == "awaiting_release"]
+    released_t1 = [e for e in calendar_events if e["tier"] == 1 and e["status"] == "released_complete"]
+    next_t1 = min(upcoming_t1, key=lambda e: (e["scheduled_date_et"], e["time_et"])) if upcoming_t1 else None
+    latest_t1 = max(released_t1, key=lambda e: (e["scheduled_date_et"], e["time_et"])) if released_t1 else None
+
+    # Build indicator groups, plus any additional visible series so local macro datasets are never hidden
+    known_core = {"DGS10", "DGS2", "T10Y2Y", "CPI_YOY", "UNRATE"}
+    groups: list[dict[str, Any]] = [
+        {
+            "id": "rates",
+            "title_zh": "美债利率与曲线",
+            "title_en": "Treasury Rates & Yield Curve",
+            "items": [
+                {"series_id": "DGS10", "label_zh": "10Y 美债收益率", "label_en": "10Y Treasury", "value": dgs10["value"], "unit": "%", "date": dgs10["date"]},
+                {"series_id": "DGS2", "label_zh": "2Y 美债收益率", "label_en": "2Y Treasury", "value": dgs2["value"], "unit": "%", "date": dgs2["date"]},
+                {"series_id": "T10Y2Y", "label_zh": "10Y − 2Y 利差", "label_en": "10Y − 2Y Spread", "value": spread, "unit": "pp", "date": spread_date},
+            ],
+        },
+        {
+            "id": "inflation",
+            "title_zh": "通胀观测",
+            "title_en": "Inflation",
+            "items": [
+                {"series_id": "CPI_YOY", "label_zh": "CPI 同比", "label_en": "CPI YoY", "value": cpi["value"], "unit": "%", "date": cpi["date"]},
+            ],
+        },
+        {
+            "id": "labor",
+            "title_zh": "就业与萨姆法则",
+            "title_en": "Labor Market & Sahm Rule",
+            "items": [
+                {"series_id": "UNRATE", "label_zh": "美国失业率", "label_en": "Unemployment Rate", "value": unrate["value"], "unit": "%", "date": unrate["date"]},
+            ],
+        },
+    ]
+
+    extra_items: list[dict[str, Any]] = []
+    for sid, pts in series_history.items():
+        if sid in known_core:
+            continue
+        obs = _obs(sid, "")
+        if obs["value"] is not None:
+            extra_items.append(
+                {
+                    "series_id": sid,
+                    "label_zh": sid,
+                    "label_en": sid,
+                    "value": obs["value"],
+                    "unit": obs["unit"] if obs["unit"] in ("%", "pp") else "",
+                    "date": obs["date"],
+                }
+            )
+    if extra_items:
+        groups.append(
+            {
+                "id": "additional",
+                "title_zh": "其他宏观序列",
+                "title_en": "Additional Macro Series",
+                "items": extra_items,
+            }
+        )
+
+    has_series = bool(macro_latest) or bool(series_history)
+    has_cal = bool(calendar_events) or fomc_diff is not None
+    if has_series:
+        status, reason_code = "ok", "OK"
+    elif has_cal:
+        status, reason_code = "partial", "PARTIAL_MACRO"
+    else:
+        status, reason_code = "empty", "NO_MACRO_DATA"
+
+    return 200, {
+        "status": status,
+        "reason_code": reason_code,
+        "as_of": resolved_day.isoformat(),
+        "privacy_mode": ctx.privacy_mode.value,
+        "sahm_rule": sahm,
+        "overview_tiles": [
+            {
+                "id": "rates",
+                "label_zh": "美债利率与曲线",
+                "label_en": "Rates & Curve",
+                "value": f"10Y {dgs10['value']}%" if dgs10["value"] is not None else "—",
+                "value_en": f"10Y {dgs10['value']}%" if dgs10["value"] is not None else "—",
+                "detail": f"2Y {dgs2['value'] if dgs2['value'] is not None else '—'}% · 2s10s {f'{spread:+.2f}pp' if spread is not None else '—'}",
+                "tone": "watch" if (spread is not None and spread < 0) else ("calm" if (dgs10["value"] is not None or spread is not None) else "muted"),
+            },
+            {
+                "id": "inflation",
+                "label_zh": "通胀",
+                "label_en": "Inflation",
+                "value": f"CPI {cpi['value']}%" if cpi["value"] is not None else "—",
+                "value_en": f"CPI {cpi['value']}%" if cpi["value"] is not None else "—",
+                "detail": f"截至 {cpi['date']}" if cpi["date"] else "—",
+                "detail_en": f"As of {cpi['date']}" if cpi["date"] else "—",
+                "tone": "watch" if (cpi["value"] is not None and cpi["value"] >= 3.0) else ("calm" if cpi["value"] is not None else "muted"),
+            },
+            {
+                "id": "labor",
+                "label_zh": "就业与萨姆法则",
+                "label_en": "Labor & Sahm",
+                "value": f"失业率 {unrate['value']}%" if unrate["value"] is not None else "—",
+                "value_en": f"Unemp {unrate['value']}%" if unrate["value"] is not None else "—",
+                "detail": sahm_zh,
+                "detail_en": sahm_en,
+                "tone": "alert" if sahm["triggered"] else ("watch" if (unrate["value"] is not None and unrate["value"] >= 4.5) else ("calm" if unrate["value"] is not None else "muted")),
+            },
+            {
+                "id": "policy",
+                "label_zh": "下场 Tier-1",
+                "label_en": "Next Tier-1",
+                "value": next_t1["name_zh"] if next_t1 else "暂无排期",
+                "value_en": next_t1.get("name_en", next_t1["name_zh"]) if next_t1 else "None scheduled",
+                "detail": f"{next_t1['scheduled_date_et']} {next_t1['time_et']}" if next_t1 else "—",
+                "tone": "calm" if next_t1 else "muted",
+            },
+        ],
+        "hero": {"next_tier1": next_t1, "latest_tier1": latest_t1},
+        "groups": groups,
+        "series_history": series_history,
+        "calendar": calendar_events,
+        "fomc_diff": fomc_diff,
+    }
+
+
+def build_live_view(
+    ctx: McpContext,
+    *,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    resolved_day = parse_iso_date(as_of) if as_of else ctx.provider.latest_session()
+    raw_custom = _read_optional_local_json(ctx, "live_sessions.json")
+    if raw_custom is not None:
+        sessions = _sanitize_live_sessions(raw_custom, resolved_day)
+        return 200, {
+            "status": "ok" if sessions else "empty",
+            "reason_code": "OK" if sessions else "NO_LIVE_SESSIONS",
+            "privacy_mode": ctx.privacy_mode.value,
+            "source": ctx.provider.provider_id,
+            "sessions": sessions,
+        }
+
+    if ctx.provider.provider_id != "demo":
+        return 200, {
+            "status": "empty",
+            "reason_code": "NO_LIVE_SESSIONS",
+            "privacy_mode": ctx.privacy_mode.value,
+            "source": ctx.provider.provider_id,
+            "sessions": [],
+        }
+
+    demo_signals = [
+        {
+            "seq": 1,
+            "offset_s": 145,
+            "stance": "hawkish",
+            "score": 2,
+            "topic": "rates_path",
+            "summary_zh": "主席强调不急于进一步降息，后续路径完全取决于通胀继续向 2% 回落的实证数据。",
+            "summary_en": "Chair emphasized there is no hurry to cut further; future steps remain strictly data-dependent.",
+            "delta_vs_statement": "较声明措辞更强调“保持耐心”与政策限制性。",
+            "delta_vs_statement_en": "More emphatic on patience and policy restrictiveness than the written statement.",
+            "quote_en": "We do not need to be in a hurry to adjust our policy stance while the economy remains strong.",
+        },
+        {
+            "seq": 2,
+            "offset_s": 420,
+            "stance": "two_sided",
+            "score": 0,
+            "topic": "labor",
+            "summary_zh": "劳动力市场降温但未失速，就业与通胀双向风险已更趋平衡。",
+            "summary_en": "Labor market has cooled from overheated levels without stalling; risks are roughly balanced.",
+            "delta_vs_statement": "与声明保持一致。",
+            "delta_vs_statement_en": "Consistent with the statement.",
+            "quote_en": "Labor market conditions have eased, yet remain solid and broadly consistent with maximum employment.",
+        },
+        {
+            "seq": 3,
+            "offset_s": 780,
+            "stance": "dovish",
+            "score": -1,
+            "topic": "balance_sheet",
+            "summary_zh": "回应准备金与 ON RRP 余额问题时，提示将密切观察货币市场利差，适时放缓缩表节奏。",
+            "summary_en": "Noted close monitoring of money-market spreads and ON RRP balances to calibrate balance-sheet runoff smoothly.",
+            "delta_vs_statement": "问答环节首次明确点出关注回购利差信号。",
+            "delta_vs_statement_en": "First explicit reference in Q&A to repo-spread monitoring.",
+            "quote_en": "We are watching money market indicators closely to ensure a smooth transition toward ample reserves.",
+        },
+    ]
+
+    demo_session = {
+        "session_id": f"fomc-demo-{resolved_day.isoformat()}",
+        "title_zh": f"FOMC 利率决议与主席新闻发布会（演示归档） · {resolved_day.isoformat()}",
+        "title_en": f"FOMC Press Conference (Demo Archive) · {resolved_day.isoformat()}",
+        "status": "stopped",
+        "started_at": f"{resolved_day.isoformat()}T19:30:00Z",
+        "stats": _derive_live_stats(demo_signals),
+        "signals": demo_signals,
+        "segments": [
+            {
+                "seq": 1,
+                "offset_s": 120,
+                "speaker": "chair",
+                "speaker_label": "美联储主席",
+                "speaker_label_en": "Fed Chair",
+                "text_zh": "下午好。我的同事与我始终致力于实现充分就业和物价稳定的双重使命。当前经济活动继续稳健扩张，因此我们在调整政策立场方面无需操之过急。",
+                "text_en": "Good afternoon. My colleagues and I remain squarely focused on achieving our dual mandate goals. Economic activity continues to expand at a solid pace, so we do not need to be in a hurry to adjust our policy stance.",
+            },
+            {
+                "seq": 2,
+                "offset_s": 395,
+                "speaker": "reporter",
+                "speaker_label": "记者提问",
+                "speaker_label_en": "Reporter Q&A",
+                "text_zh": "考虑到近期核心服务通胀粘性与劳动力市场降温，委员会如何权衡下一次会议维持利率不变与继续降息？",
+                "text_en": "Given sticky core services inflation alongside softer hiring, how is the Committee weighing a pause versus another cut at the next meeting?",
+            },
+            {
+                "seq": 3,
+                "offset_s": 420,
+                "speaker": "chair",
+                "speaker_label": "美联储主席",
+                "speaker_label_en": "Fed Chair",
+                "text_zh": "我们将逐次会议评估即将公布的数据。劳动力市场已从过热状态回归更平衡水平，但通胀回落仍可能出现波折。",
+                "text_en": "We will take decisions meeting by meeting based on incoming data. Labor market conditions have eased into better balance, while the path down on inflation can be bumpy.",
+            },
+            {
+                "seq": 4,
+                "offset_s": 780,
+                "speaker": "chair",
+                "speaker_label": "美联储主席",
+                "speaker_label_en": "Fed Chair",
+                "text_zh": "关于资产负债表，准备金整体仍然充裕，我们正持续跟踪隔夜逆回购与回购市场利差，确保平稳过渡。",
+                "text_en": "On the balance sheet, reserves remain abundant and we are watching ON RRP and repo market spreads closely to ensure a smooth transition.",
+            },
+        ],
+    }
+    return 200, {
+        "status": "ok",
+        "reason_code": "OK",
+        "privacy_mode": ctx.privacy_mode.value,
+        "source": ctx.provider.provider_id,
+        "sessions": [demo_session],
+    }

@@ -1,83 +1,130 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Slopberg Terminal</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="糊博终端">
+  <title>糊博终端 · Slopberg</title>
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
+  <link rel="icon" href="/static/favicon.ico" sizes="any">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="preload" href="/static/fonts/fusion-pixel/fusion-pixel-12px-proportional-zh_hans.otf.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/css/portfolio.css">
+  <link rel="stylesheet" href="/static/css/kline.css">
+  <link rel="stylesheet" href="/static/css/market-risk.css">
+  <link rel="stylesheet" href="/static/css/macro.css">
+  <link rel="stylesheet" href="/static/css/monitor.css">
+  <link rel="stylesheet" href="/static/css/forward.css">
+  <link rel="stylesheet" href="/static/css/outlook.css">
+  <link rel="stylesheet" href="/static/css/valuation-card.css">
+  <link rel="stylesheet" href="/static/css/company.css">
+  <link rel="stylesheet" href="/static/css/trades.css">
+  <link rel="stylesheet" href="/static/css/guide.css">
+  <script type="module" src="/static/app.js"></script>
 </head>
 <body>
-  <div class="shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-title">SLOPBERG</div>
-        <div class="brand-meta">
-          <span id="meta-version" class="pill pill-muted">v0.1</span>
-          <span id="meta-privacy" class="pill pill-amber">RESEARCH</span>
-        </div>
+  <a class="skip" href="#main" id="skip-link">跳至主内容</a>
+  <header class="mobile-bar">
+    <button id="show-nav" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="打开导航">☰</button>
+    <span id="mobile-brand">糊博终端</span>
+  </header>
+  <button class="scrim" id="scrim" type="button" aria-label="关闭导航" hidden></button>
+
+  <aside class="rail" id="sidebar" aria-label="工作台导航">
+    <header class="rail-header">
+      <a class="brand" href="#portfolio" id="brand-link" aria-label="糊博终端 Slopberg">
+        <svg class="brand-alpaca" viewBox="36 18 136 172" aria-hidden="true">
+          <g fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="butt" stroke-linejoin="miter">
+            <path d="M51 44 L57 24 L63 44"/><path d="M67 45 Q77 35 87 45"/><path d="M91 45 Q101 35 111 45"/>
+            <path d="M115 44 L121 24 L127 44"/><path d="M47 50 Q38 60 47 70"/>
+            <circle cx="54" cy="60" r="4.8" fill="currentColor" stroke="none"/><path d="M67 50 Q59 60 67 70"/>
+            <path d="M72.5 53 Q73.8 56.2 71.2 58.6" stroke-width="3.2" stroke-linecap="round"/>
+            <path d="M89 51 C89 58 84.5 64 78 68.5"/><path d="M88.5 57 C92 62 95.5 65.5 100 68.5"/>
+            <path d="M105.5 53 Q106.8 56.2 104.2 58.6" stroke-width="3.2" stroke-linecap="round"/>
+            <path d="M111 50 Q119 60 111 70"/><circle cx="124" cy="60" r="4.8" fill="currentColor" stroke="none"/>
+            <path d="M131 50 Q140 60 131 70"/><path d="M65 75 Q57 84 65 93"/><path d="M79 75 Q89 83 99 75"/>
+            <path d="M113 75 Q121 84 113 93"/><path d="M65 98 Q57 107 65 116"/><path d="M113 98 Q121 107 113 116"/>
+            <path d="M153 116 L163 94 L163 116"/><path d="M65 121 Q57 130 65 139"/>
+            <path d="M118 129 Q127.5 120 137 129"/><path d="M140 129 Q149.5 120 159 129"/>
+            <path d="M161 121 Q169 130 161 139"/><path d="M65 144 Q57 153 65 162"/><path d="M161 144 Q169 153 161 162"/>
+            <path d="M69 164 Q78.5 173 88 164"/><path d="M93 163 L93 184"/><path d="M99 163 L99 184"/>
+            <path d="M104 164 Q113.5 173 123 164"/><path d="M128 163 L128 184"/><path d="M134 163 L134 184"/>
+            <path d="M139 164 Q148.5 173 158 164"/>
+          </g>
+        </svg>
+        <span class="brand-type"><span id="brand-name">糊博终端</span><small lang="en">SLOPBERG</small></span>
+      </a>
+      <div class="oss-badges">
+        <span id="meta-version" class="oss-pill">v0.1.0</span>
+        <span id="meta-privacy" class="oss-pill oss-pill-warn">RESEARCH</span>
       </div>
+    </header>
 
-      <nav class="nav" aria-label="Primary navigation">
-        <button class="nav-btn active" data-view="signals" id="nav-signals">Signals</button>
-        <button class="nav-btn" data-view="portfolio" id="nav-portfolio">Portfolio</button>
-        <button class="nav-btn" data-view="company" id="nav-company">Company</button>
-        <button class="nav-btn" data-view="market" id="nav-market">Market &amp; Macro</button>
-        <button class="nav-btn" data-view="health" id="nav-health">Data Health</button>
-      </nav>
-
-      <section class="sidebar-block">
-        <div class="sidebar-label" id="lbl-engine">Signal Engine</div>
-        <select id="engine-select" class="select-input" aria-label="Primary signal engine"></select>
-        <label class="toggle-row">
-          <input type="checkbox" id="toggle-compare" checked>
-          <span id="lbl-shadow">Show shadow comparisons</span>
-        </label>
+    <nav class="nav-main" aria-label="工作台">
+      <section class="nav-group" aria-labelledby="nav-research-heading">
+        <h2 id="nav-research-heading">个股研究</h2>
+        <button id="nav-company" type="button" data-route="company"><span id="lbl-nav-company">公司研究</span></button>
+        <button id="nav-watch" type="button" data-route="watch"><span id="lbl-nav-watch">观察名单</span><span class="rail-count" id="watch-count"></span></button>
       </section>
-
-      <section class="sidebar-block">
-        <div class="sidebar-label" id="lbl-locale">Language</div>
-        <div class="seg-group" role="group" aria-label="Language switch">
-          <button class="seg-btn active" data-locale="en" id="loc-en">EN</button>
-          <button class="seg-btn" data-locale="zh-CN" id="loc-zh">中文</button>
-        </div>
+      <section class="nav-group" aria-labelledby="nav-trading-heading">
+        <h2 id="nav-trading-heading">我的交易</h2>
+        <button id="nav-portfolio" type="button" data-route="portfolio"><span id="lbl-nav-portfolio">我的持仓</span></button>
+        <button id="nav-trades" type="button" data-route="trades"><span id="lbl-nav-trades">交易台账</span></button>
       </section>
-
-      <section class="sidebar-block mcp-block">
-        <div class="sidebar-label" id="lbl-mcp">MCP Tools (Read-Only)</div>
-        <div id="mcp-tool-list" class="mcp-tool-list"></div>
+      <section class="nav-group" aria-labelledby="nav-market-heading">
+        <h2 id="nav-market-heading">市场环境</h2>
+        <button id="nav-market-risk" type="button" data-route="market-risk"><span id="lbl-nav-market-risk">市场风险</span></button>
+        <button id="nav-liquidity" type="button" data-route="liquidity"><span id="lbl-nav-liquidity">流动性监控</span></button>
+        <button id="nav-macro" type="button" data-route="macro"><span id="lbl-nav-macro">宏观监控</span></button>
+        <button id="nav-live" type="button" data-route="live"><span id="lbl-nav-live">联储直播</span><span class="rail-live-dot" id="live-dot" hidden></span></button>
       </section>
-    </aside>
+    </nav>
 
-    <main class="main">
-      <header class="topbar">
-        <div>
-          <h1 id="view-title" class="page-title">Signal Board</h1>
-          <div id="view-subtitle" class="page-subtitle">Point-in-time evaluation · Loading…</div>
-        </div>
-        <div class="topbar-actions">
-          <span id="provider-badge" class="pill pill-muted">provider: demo</span>
-          <button id="btn-refresh" class="action-btn">Refresh</button>
-        </div>
-      </header>
-
-      <div id="content" class="content" aria-live="polite"></div>
-    </main>
-  </div>
-
-  <div id="mcp-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
-    <div class="modal-backdrop" id="mcp-modal-backdrop"></div>
-    <div class="modal-panel">
-      <div class="modal-head">
-        <div>
-          <div class="sidebar-label">MCP TOOL SPEC</div>
-          <h2 id="mcp-modal-title" class="modal-title">tool</h2>
-        </div>
-        <button id="mcp-modal-close" class="action-btn">Close</button>
+    <section class="rail-controls">
+      <div>
+        <label for="engine-select" id="lbl-engine">买卖信号引擎</label>
+        <select id="engine-select" class="rail-select" aria-label="主信号引擎"></select>
       </div>
-      <div id="mcp-modal-body" class="modal-body"></div>
+      <label class="rail-check">
+        <input type="checkbox" id="toggle-compare" checked>
+        <span id="lbl-shadow">显示影子对比引擎</span>
+      </label>
+      <div class="rail-seg" role="group" aria-label="语言切换">
+        <button type="button" id="loc-zh" data-locale="zh-CN" class="active">中文</button>
+        <button type="button" id="loc-en" data-locale="en">EN</button>
+      </div>
+    </section>
+
+    <section class="rail-list" id="mcp-rail" aria-labelledby="rail-mcp-heading">
+      <div class="rail-heading">
+        <h2 id="rail-mcp-heading"><span id="lbl-mcp">MCP 工具</span> <span class="rail-count" id="mcp-count"></span></h2>
+        <button class="rail-help" id="btn-mcp-guide" type="button">用法</button>
+      </div>
+      <div id="mcp-links"></div>
+    </section>
+
+    <div class="rail-foot">
+      <button id="nav-health" type="button" data-route="health"><span id="lbl-nav-health">数据与引擎状态</span></button>
     </div>
-  </div>
+  </aside>
 
-  <script type="module" src="/static/app.js"></script>
+  <main id="main" tabindex="-1"><div class="loading">正在读取工作台…</div></main>
+
+  <dialog id="sheet">
+    <header>
+      <h2 id="sheet-title"></h2>
+      <button class="icon-button" id="dismiss" type="button" aria-label="关闭">×</button>
+    </header>
+    <div id="sheet-body"></div>
+  </dialog>
+  <div id="message" role="status" aria-live="polite"></div>
 </body>
 </html>

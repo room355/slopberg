@@ -1,0 +1,69 @@
+.lg-start {
+  display:inline-flex;align-items:center;white-space:nowrap;gap:7px;padding:6px 13px;color:var(--action);
+  font-size:15px;border:1px solid #966220;border-radius:5px;background:var(--tint)
+}
+.lg-start:hover {background:#36280d;color:var(--amber-bright)}
+/* The parent sizes the grid. The grid sizes the sheet and the workspace sizes charts. */
+:where(:has(> .lg-layout)) {container-type:inline-size}
+.lg-layout {container:guide-page / inline-size;min-width:0}
+.lg-workspace {
+  container:monitor / inline-size;display:grid;grid-template-columns:minmax(0,1fr);
+  min-width:0;gap:13px;align-content:start
+}
+#co-workspace .lg-workspace,.portfolio-page .lg-workspace,.trades-page .lg-workspace {gap:0}
+@container monitor (max-width:680px) {
+  .portfolio-grid {grid-template-columns:minmax(0,1fr)}
+}
+@container monitor (max-width:860px) {
+  .co-overviews,.report-grid,.ledger-grid {grid-template-columns:minmax(0,1fr)}
+  .allocation-layout {flex-wrap:wrap;justify-content:center}
+  .mr-factors {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .macro-pinned-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+  .macro-rates dl {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+.lg-highlight {outline:2px solid var(--rail);outline-offset:2px;box-shadow:0 0 16px #ffb00018}
+[data-guide-card] {
+  display:flex;flex-direction:column;gap:11px;min-width:0;position:sticky;align-self:start;top:var(--guide-top, 12px);
+  background:linear-gradient(160deg,#221c10,#111318 30%);box-shadow:0 10px 32px #0009;
+  border:1px solid #89632b;border-radius:8px;padding:16px;font-size:15px;line-height:1.6;
+  max-height:calc(100dvh - var(--guide-top, 12px) - 52px);z-index:5
+}
+.lg-top,.lg-progress,.lg-actions {flex-shrink:0}
+.lg-top span {margin-right:auto}
+[data-guide-card].lg-folded>:not(.lg-top) {display:none}
+.lg-top,.lg-actions,.lg-progress {display:flex;align-items:center;justify-content:space-between;gap:4px}
+.lg-top {font-size:14px;color:var(--action)}
+.lg-top button {color:var(--lq-faded, var(--muted));padding:3px}
+.lg-progress button {flex:1;color:var(--lq-faded, var(--muted));padding:6px 0;font-size:13px;border-top:3px solid #484744}
+.lg-progress button[aria-current=step] {border-color:var(--rail);color:var(--action);background:var(--tint)}
+.lg-copy {overflow:auto;overflow-wrap:anywhere;overscroll-behavior:contain;scrollbar-width:thin}
+.lg-copy h2 {margin:0;font-size:19px;line-height:1.5;outline:none}
+.lg-copy p {margin:7px 0 12px;color:#ddd9cf}
+.lg-reading {font-size:14px;background:#191f25;color:#d9e9fa;border-left:2px solid var(--lq-blue, #91bff7);padding:10px 12px}
+.lg-reading strong {color:var(--lq-blue, #91bff7)}
+.lg-copy details {font-size:14px;margin:10px 0 0}
+.lg-copy summary {color:var(--action)}
+.lg-actions {border-top:1px solid #393633;padding-top:12px}
+.lg-actions button {padding:8px 10px;border-radius:4px;font-size:14px}
+.lg-actions button:last-child {background:var(--action);color:#161008;font-weight:600;padding-inline:16px}
+.lg-actions button:disabled {opacity:.4;cursor:default}
+[data-guide-card] button:not(:disabled):hover {color:var(--amber-bright);background:#392a12}
+@container (min-width:900px) {
+  .lg-layout:has([data-guide-card]:not([hidden])) {
+    display:grid;grid-template-columns:minmax(0,1fr) clamp(306px,29cqw,350px);gap:20px
+  }
+}
+@container guide-page (width < 900px) {
+  [data-guide-card] {top:auto;bottom:max(48px,env(safe-area-inset-bottom));max-height:46dvh;gap:5px;margin-top:12px;padding:9px 12px;font-size:14px}
+  [data-guide-card] .lg-progress button {min-height:28px;padding:3px 0}
+  [data-guide-card] .lg-top button {min-height:30px}
+  .lg-actions {padding-top:5px}
+  .lg-actions button,.lg-actions button:last-child {padding:4px 7px}
+  .lg-copy h2 {font-size:16px}
+  .lg-copy p,.lg-copy details {margin:4px 0}
+  .lg-reading {padding:6px 9px}
+}
+@media(max-height:480px) {
+  [data-guide-card] {max-height:calc(100dvh - var(--guide-top, 12px) - 56px)}
+  [data-guide-card] .lg-progress {display:none}
+}
