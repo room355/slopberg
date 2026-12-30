@@ -24,6 +24,7 @@ from .terminal_data import (
     build_live_view,
     build_macro_view,
     build_market_risk_view,
+    build_onboarding_view,
     build_portfolio_view,
     build_trades_view,
 )
@@ -334,6 +335,11 @@ class WebApp:
                     if not collected:
                         collected.extend(inst.symbol for inst in self._ctx.provider.list_instruments(as_of=as_of_day))
                     watch_syms = {normalize_symbol(sym) for sym in collected}
+            try:
+                _, onb_payload = build_onboarding_view(self._ctx, self._call_mcp)
+                onb_summary = onb_payload.get("summary") if isinstance(onb_payload, dict) else None
+            except Exception:
+                onb_summary = None
             return self._json_response(
                 int(HTTPStatus.OK),
                 {
@@ -347,6 +353,7 @@ class WebApp:
                     "primary_engine": self._ctx.config.signals.primary,
                     "compare_engines": list(self._ctx.config.signals.compare),
                     "watch_universe_count": len(watch_syms),
+                    "onboarding_summary": onb_summary,
                     "engines": engines,
                 },
             )
@@ -567,6 +574,10 @@ class WebApp:
 
         if path == "/api/terminal/live":
             code, payload = build_live_view(self._ctx, as_of=_first(query, "as_of"))
+            return self._json_response(code, payload)
+
+        if path == "/api/terminal/onboarding":
+            code, payload = build_onboarding_view(self._ctx, self._call_mcp)
             return self._json_response(code, payload)
 
         return self._error_response(int(HTTPStatus.NOT_FOUND), "NOT_FOUND", "Unknown API endpoint.")

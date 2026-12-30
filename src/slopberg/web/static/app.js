@@ -4,6 +4,7 @@ import {
   el,
   fetchJson,
   notice,
+  onboardingBanner,
   openSheet,
   pick,
   state,
@@ -11,6 +12,7 @@ import {
 } from "./js/core.js";
 import { renderCompanyView, renderWatchlistView } from "./js/views_research.js";
 import { renderPortfolioView, renderTradesView } from "./js/views_trading.js";
+import { renderOnboardingView } from "./js/views_onboarding.js";
 import {
   renderHealthView,
   renderLiquidityView,
@@ -28,6 +30,7 @@ const ROUTE_NAV_MAP = {
   liquidity: "nav-liquidity",
   macro: "nav-macro",
   live: "nav-live",
+  onboarding: "nav-onboarding",
   health: "nav-health",
 };
 
@@ -88,6 +91,7 @@ function syncChromeLabels() {
   document.getElementById("lbl-nav-liquidity").textContent = tr("nav_liquidity");
   document.getElementById("lbl-nav-macro").textContent = tr("nav_macro");
   document.getElementById("lbl-nav-live").textContent = tr("nav_live");
+  document.getElementById("lbl-nav-onboarding").textContent = tr("nav_onboarding");
   document.getElementById("lbl-nav-health").textContent = tr("nav_health");
   document.getElementById("lbl-mcp").textContent = tr("lbl_mcp");
   document.getElementById("btn-mcp-guide").textContent = tr("btn_mcp_guide");
@@ -172,8 +176,13 @@ async function renderRoute() {
   const gen = ++state.renderGeneration;
   const page = ROUTE_NAV_MAP[parts[0]] ? parts[0] : "portfolio";
   highlightNav(page);
-  const main = document.getElementById("main");
-  main.replaceChildren(el("div", { class: "loading" }, tr("loading")));
+  const bannerSlot = document.getElementById("onb-banner-slot");
+  const viewRoot = document.getElementById("view-root") || document.getElementById("main");
+  if (bannerSlot) {
+    const banner = page !== "onboarding" ? onboardingBanner() : null;
+    bannerSlot.replaceChildren(...(banner ? [banner] : []));
+  }
+  viewRoot.replaceChildren(el("div", { class: "loading" }, tr("loading")));
 
   try {
     if (page === "company") {
@@ -181,27 +190,29 @@ async function renderRoute() {
       if (nextSym && state.selectedSymbol && nextSym !== state.selectedSymbol) {
         state.companyCallQuery = "";
       }
-      await renderCompanyView(main, gen, nextSym, state.companyCallQuery || "");
+      await renderCompanyView(viewRoot, gen, nextSym, state.companyCallQuery || "");
     } else if (page === "watch") {
-      await renderWatchlistView(main, gen);
+      await renderWatchlistView(viewRoot, gen);
     } else if (page === "portfolio") {
-      await renderPortfolioView(main, gen, parts[1] === "risk" ? "risk" : "overview");
+      await renderPortfolioView(viewRoot, gen, parts[1] === "risk" ? "risk" : "overview");
     } else if (page === "trades") {
-      await renderTradesView(main, gen);
+      await renderTradesView(viewRoot, gen);
     } else if (page === "market-risk") {
-      await renderMarketRiskView(main, gen);
+      await renderMarketRiskView(viewRoot, gen);
     } else if (page === "liquidity") {
-      await renderLiquidityView(main, gen);
+      await renderLiquidityView(viewRoot, gen);
     } else if (page === "macro") {
-      await renderMacroView(main, gen);
+      await renderMacroView(viewRoot, gen);
     } else if (page === "live") {
-      await renderLiveView(main, gen);
+      await renderLiveView(viewRoot, gen);
+    } else if (page === "onboarding") {
+      await renderOnboardingView(viewRoot, gen, parts[1] || null);
     } else {
-      await renderHealthView(main, gen);
+      await renderHealthView(viewRoot, gen);
     }
   } catch (err) {
     if (gen !== state.renderGeneration) return;
-    main.replaceChildren(el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, `${pick("读取失败", "Load error")}: ${err.message}`)));
+    viewRoot.replaceChildren(el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, `${pick("读取失败", "Load error")}: ${err.message}`)));
   }
 }
 
@@ -235,7 +246,14 @@ async function bootstrap() {
   state.selectedEngine = state.meta.primary_engine || null;
 
   // Default to zh-CN as requested; honor explicit user toggle persisted in localStorage.
-  const savedLoc = window.localStorage ? window.localStorage.getItem("slopberg.locale") : null;
+  let savedLoc = null;
+  try {
+    savedLoc = window.localStorage ? window.localStorage.getItem("slopberg.locale") : null;
+    const dismissKey = `slopberg.onb_dismissed.${state.meta.provider_id || "demo"}`;
+    state.onboardingBannerDismissed = Boolean(window.localStorage?.getItem(dismissKey));
+  } catch {
+    state.onboardingBannerDismissed = false;
+  }
   state.locale = savedLoc === "en" || savedLoc === "zh-CN" ? savedLoc : (state.meta.ui_default_locale || "zh-CN");
 
   document.getElementById("meta-version").textContent = `v${state.meta.version || "0.1.0"}`;
@@ -243,6 +261,11 @@ async function bootstrap() {
   const watchCount = state.meta.watch_universe_count ?? instruments.length;
   document.getElementById("watch-count").textContent = String(watchCount || "");
   document.getElementById("mcp-count").textContent = String(state.tools.length || "");
+  const onbSum = state.meta.onboarding_summary;
+  const onbBadge = document.getElementById("onboarding-badge");
+  if (onbBadge && onbSum) {
+    onbBadge.textContent = onbSum.is_demo ? "DEMO" : `${onbSum.ready_count}/${onbSum.total_steps}`;
+  }
 
   for (const btn of document.querySelectorAll(".rail-seg button")) {
     btn.addEventListener("click", () => {

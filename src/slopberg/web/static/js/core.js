@@ -15,6 +15,7 @@ export const I18N = {
     nav_liquidity: "流动性监控",
     nav_macro: "宏观监控",
     nav_live: "联储直播",
+    nav_onboarding: "接入向导",
     nav_health: "数据与引擎状态",
     lbl_engine: "买卖信号引擎",
     lbl_shadow: "显示影子对比引擎",
@@ -63,6 +64,7 @@ export const I18N = {
     nav_liquidity: "Liquidity",
     nav_macro: "Macro",
     nav_live: "Fed Live",
+    nav_onboarding: "Setup Guide",
     nav_health: "Data & Engines",
     lbl_engine: "Signal Engine",
     lbl_shadow: "Shadow comparisons",
@@ -152,6 +154,8 @@ export const state = {
   liveSessionIdx: 0,
   liveTopic: "all",
   liveShowEn: true,
+  onboardingFilter: "all",
+  onboardingBannerDismissed: false,
   renderGeneration: 0,
   onNavigate: null,
   onRefresh: null,
@@ -274,6 +278,67 @@ export function notice(msg) {
     box.classList.remove("show");
     box.textContent = "";
   }, 2400);
+}
+
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      notice(tr("copied"));
+      return;
+    }
+  } catch {
+    // Fallback below if clipboard permission is restricted
+  }
+  notice(pick("请手动选中复制上方命令", "Select and copy the snippet above"));
+}
+
+export function onboardingBanner() {
+  const sum = state.meta?.onboarding_summary;
+  if (!sum || !sum.banner_needed || state.onboardingBannerDismissed) return null;
+  const headline = sum.is_demo
+    ? pick(
+        "当前正在浏览内置演示数据（Demo）· 想接入自己的券商持仓、SEC 财报和实时行情？",
+        "Viewing built-in Demo data · Ready to connect your broker CSV, SEC filings, and live prices?",
+      )
+    : pick(
+        `本地模式尚有 ${sum.missing_count} 项数据源待接入（已就绪 ${sum.ready_count}/${sum.total_steps}）`,
+        `${sum.missing_count} local dataset(s) still need setup (${sum.ready_count}/${sum.total_steps} ready)`,
+      );
+  return el(
+    "div",
+    { class: "whats-new-banner", role: "region", "aria-label": tr("nav_onboarding") },
+    el("span", { class: "whats-new-dot", "aria-hidden": "true" }),
+    el("span", { class: "whats-new-headline" }, headline),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "whats-new-link",
+        onclick: () => state.onNavigate && state.onNavigate("onboarding"),
+      },
+      pick("打开接入向导 →", "Open Setup Guide →"),
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "whats-new-dismiss",
+        "aria-label": pick("关闭引导条", "Dismiss banner"),
+        onclick: () => {
+          state.onboardingBannerDismissed = true;
+          try {
+            const key = `slopberg.onb_dismissed.${state.meta?.provider_id || "demo"}`;
+            window.localStorage?.setItem(key, "1");
+          } catch {
+            // Ignore restricted storage
+          }
+          if (state.onRefresh) state.onRefresh();
+        },
+      },
+      "×",
+    ),
+  );
 }
 
 export function openSheet(title, ...nodes) {

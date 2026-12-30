@@ -260,7 +260,12 @@ export async function renderLiquidityView(root, gen) {
   if (!ok || !doc || !doc.summary) {
     nodes.push(
       el("header", { class: "heading" }, el("h1", { class: "page-title" }, tr("nav_liquidity"))),
-      el("section", { class: "card card-pad" }, el("p", { class: "caption" }, pick("本地数据目录未配置 liquidity.json；切换至 --provider demo 可查看完整的八周财政准备金前瞻演示。", "No local liquidity.json loaded; run with --provider demo to preview the 8-week forward reserve model."))),
+      el(
+        "section",
+        { class: "card card-pad onb-empty-cta" },
+        el("p", { class: "caption" }, pick("本地数据目录未配置 liquidity.json；切换至 --provider demo 可查看完整的八周财政准备金前瞻演示。", "No local liquidity.json loaded; run with --provider demo to preview the 8-week forward reserve model.")),
+        el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity") }, pick("查看 liquidity.json 格式与接入指引 →", "View liquidity.json setup guide →")),
+      ),
     );
     root.replaceChildren(...nodes);
     return;
@@ -717,7 +722,12 @@ export async function renderLiveView(root, gen) {
     root.replaceChildren(
       pageBar(tr("nav_live")),
       el("header", { class: "heading" }, el("h1", { class: "page-title" }, tr("nav_live"))),
-      el("section", { class: "card card-pad" }, el("p", { class: "caption" }, pick("本地目录暂未加载 live_sessions.json；使用 --provider demo 可查看 FOMC 发布会鹰鸽温度计与双语逐字稿演示。", "No local live_sessions.json loaded; run --provider demo for the FOMC live monitor showcase."))),
+      el(
+        "section",
+        { class: "card card-pad onb-empty-cta" },
+        el("p", { class: "caption" }, pick("本地目录暂未加载 live_sessions.json；使用 --provider demo 可查看 FOMC 发布会鹰鸽温度计与双语逐字稿演示。", "No local live_sessions.json loaded; run --provider demo for the FOMC live monitor showcase.")),
+        el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity") }, pick("查看接入向导 →", "Open Setup Guide →")),
+      ),
     );
     return;
   }

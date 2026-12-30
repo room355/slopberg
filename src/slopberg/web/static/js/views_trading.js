@@ -543,7 +543,20 @@ export async function renderTradesView(root, gen) {
     el(
       "section",
       { class: "card card-pad" },
-      el("h2", {}, pick("接入本地券商 CSV 账本（只读安全架构）", "Connect Local Broker CSV Ledger")),
+      el(
+        "div",
+        { class: "co-card-title" },
+        el("h2", {}, pick("接入本地券商 CSV 账本（只读安全架构）", "Connect Local Broker CSV Ledger")),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-small",
+            onclick: () => state.onNavigate && state.onNavigate("onboarding/portfolio"),
+          },
+          pick("打开完整导入向导 →", "Open Import Guide →"),
+        ),
+      ),
       el("p", { class: "caption" }, pick("将任意券商导出的成交 CSV 放入 gitignore 保护目录 ./local/data/trades.csv，并用 --provider local --data-dir ./local/data 启动即可自动重建 FIFO 持仓与现金流净值。", "Place your CSV at ./local/data/trades.csv and start with --provider local --data-dir ./local/data.")),
       el("pre", { class: "oss-code" }, "trade_date,symbol,action,quantity,price,fees,currency,note\n2026-01-05,AAPL,buy,10,192.50,0,USD,Initial entry"),
     ),

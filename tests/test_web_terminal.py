@@ -6,8 +6,10 @@ from datetime import date
 from io import BytesIO
 import json
 from pathlib import Path
+import shlex
 import tempfile
 import threading
+import tomllib
 import unittest
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -22,7 +24,7 @@ from slopberg.signals.builtins.value_momentum import wilder_rsi
 from slopberg.signals.registry import EngineRegistry
 from slopberg.web import STATIC_DIR, WebApp, create_server, is_loopback_host
 from slopberg.web.server import _SlopbergRequestHandler
-from slopberg.web.terminal_data import _compute_portfolio_risk_metrics, _rolling_wilder_rsi
+from slopberg.web.terminal_data import _compute_portfolio_risk_metrics, _rolling_wilder_rsi, build_onboarding_view
 
 
 class TestWebTerminal(unittest.TestCase):
@@ -51,6 +53,7 @@ class TestWebTerminal(unittest.TestCase):
             ("js/views_research.js", "application/javascript"),
             ("js/views_trading.js", "application/javascript"),
             ("js/views_market.js", "application/javascript"),
+            ("js/views_onboarding.js", "application/javascript"),
             ("css/portfolio.css", "text/css"),
             ("css/macro.css", "text/css"),
             ("css/monitor.css", "text/css"),
@@ -104,6 +107,8 @@ class TestWebTerminal(unittest.TestCase):
         self.assertEqual(meta["privacy_mode"], "research")
         self.assertEqual(meta["ui_default_locale"], "zh-CN")
         self.assertGreater(meta["watch_universe_count"], 0)
+        self.assertTrue(meta["onboarding_summary"]["is_demo"])
+        self.assertTrue(meta["onboarding_summary"]["banner_needed"])
         self.assertIn("value-momentum-v1", {e["engine_id"] for e in meta["engines"]})
         self.assertIn("ma-trend-v1", {e["engine_id"] for e in meta["engines"]})
 
@@ -499,6 +504,114 @@ class TestWebTerminal(unittest.TestCase):
             self.assertEqual(tr_big["summary"]["transaction_count"], 206)
             self.assertAlmostEqual(tr_big["summary"]["total_fees"], 206.0, places=2)
             self.assertEqual(len(tr_big["transactions"]), 206)
+
+    def test_onboarding_readiness_privacy_secret_isolation_and_valid_templates(self) -> None:
+        # Demo mode: research hides portfolio readiness; personal shows demo status
+        app_r = self._make_app(PrivacyMode.RESEARCH)
+        st_r, _, b_r = app_r.dispatch("GET", "/api/terminal/onboarding")
+        self.assertEqual(st_r, 200)
+        doc_r = json.loads(b_r)
+        self.assertTrue(doc_r["summary"]["is_demo"])
+        self.assertEqual(len(doc_r["steps"]), 7)
+        pf_step_r = next(s for s in doc_r["steps"] if s["id"] == "portfolio")
+        self.assertEqual(pf_step_r["status"], "redacted")
+        self.assertIsNone(pf_step_r["record_count"])
+
+        # Validate starter TOML, shell examples, CLI flags & JSON templates
+        parsed_toml = tomllib.loads(doc_r["toml_starter"])
+        self.assertEqual(parsed_toml["data"]["provider"], "local")
+        steps_by_id = {s["id"]: s for s in doc_r["steps"]}
+        # Step 1 verification launch command must use safe research mode
+        self.assertIn("--privacy-mode research", steps_by_id["prices"]["commands"][1]["code"])
+        # Step 3 SEC sync must use SYMBOL=CIK format (not colon)
+        sec_cmd = steps_by_id["fundamentals"]["commands"][0]["code"]
+        self.assertIn("--sec-cik AAPL=0000320193", sec_cmd)
+        self.assertNotIn("AAPL:0000320193", sec_cmd)
+        # Step 5 FRED sync must use native FRED series IDs (CPIAUCSL, not CPI_YOY)
+        macro_cmd = steps_by_id["macro_liquidity"]["commands"][0]["code"]
+        self.assertIn("CPIAUCSL", macro_cmd)
+        self.assertNotIn("CPI_YOY", macro_cmd)
+        # All env export examples must be shell-parseable (properly quoted)
+        for ev in doc_r["env_vars"]:
+            tokens = shlex.split(ev["example"])
+            self.assertEqual(tokens[0], "export")
+        for step in doc_r["steps"]:
+            tmpl = step.get("template")
+            if tmpl and tmpl["content"].lstrip().startswith("{"):
+                json.loads(tmpl["content"])
+
+        # Local provider with real secrets in env & hostile optional JSON:
+        # never leak secret values, host paths, or private ledger outside personal mode, and never crash /api/meta
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            prices_dir = data_dir / "prices"
+            prices_dir.mkdir()
+            save_bars_json(
+                prices_dir / "AAPL.json",
+                [Bar(date=date(2026, 1, 5), open=100.0, high=101.0, low=99.0, close=100.0, volume=1000, close_at=close_cutoff(date(2026, 1, 5)))],
+            )
+            (data_dir / "trades.csv").write_text(
+                "trade_date,symbol,action,quantity,price,fees,currency,note\n2026-01-05,AAPL,buy,10,100.0,0,USD,init\n",
+                encoding="utf-8",
+            )
+            # Hostile deeply nested JSON + huge integer in liquidity.json must not crash /api/meta
+            (data_dir / "liquidity.json").write_text("[" * 50 + str(10**400) + "]" * 50, encoding="utf-8")
+            fake_env = {
+                "SLOPBERG_SEC_USER_AGENT": "SecretAgent/1.0 (private-email@example.com)",
+                "SLOPBERG_TELEGRAM_BOT_TOKEN": "999999:SUPER_SECRET_BOT_TOKEN_XYZ",
+                "SLOPBERG_TELEGRAM_CHAT_ID": "123456789",
+            }
+
+            # Research AND analytics modes both hide ledger existence & never leak secrets or host paths
+            for non_personal in (PrivacyMode.RESEARCH, PrivacyMode.ANALYTICS):
+                ctx_np = McpContext.build(
+                    config=SlopbergConfig(privacy_mode=non_personal),
+                    provider=LocalCompositeProvider(data_dir=data_dir),
+                    registry=EngineRegistry.discover(),
+                )
+                app_np = WebApp(ctx_np)
+                st_meta, _, _ = app_np.dispatch("GET", "/api/meta")
+                self.assertEqual(st_meta, 200)
+                code_np, payload_np = build_onboarding_view(ctx_np, app_np._call_mcp, env=fake_env)
+                self.assertEqual(code_np, 200)
+                serialized = json.dumps(payload_np)
+                self.assertNotIn("SUPER_SECRET_BOT_TOKEN_XYZ", serialized)
+                self.assertNotIn("private-email@example.com", serialized)
+                self.assertNotIn(str(data_dir), serialized)
+                steps_np = {s["id"]: s for s in payload_np["steps"]}
+                self.assertEqual(steps_np["prices"]["status"], "ready")
+                self.assertEqual(steps_np["portfolio"]["status"], "redacted")
+                self.assertIsNone(steps_np["portfolio"]["record_count"])
+                self.assertEqual(steps_np["fundamentals"]["status"], "missing")
+
+            env_map = {e["name"]: e["configured"] for e in payload_np["env_vars"]}
+            self.assertTrue(env_map["SLOPBERG_SEC_USER_AGENT"])
+            self.assertTrue(env_map["SLOPBERG_TELEGRAM_BOT_TOKEN"])
+            self.assertFalse(env_map["SLOPBERG_WEBHOOK_URL"])
+
+            # Personal mode detects valid local trades.csv as ready
+            ctx_pers = McpContext.build(
+                config=SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL),
+                provider=LocalCompositeProvider(data_dir=data_dir),
+                registry=EngineRegistry.discover(),
+            )
+            app_pers = WebApp(ctx_pers)
+            code_pers, payload_pers = build_onboarding_view(ctx_pers, app_pers._call_mcp, env=fake_env)
+            self.assertEqual(code_pers, 200)
+            steps_pers = {s["id"]: s for s in payload_pers["steps"]}
+            self.assertEqual(steps_pers["portfolio"]["status"], "ready")
+
+            # Corrupt trades.csv surfaces provider error code instead of claiming file is absent
+            (data_dir / "trades.csv").write_text("bad_col\n123\n", encoding="utf-8")
+            ctx_bad = McpContext.build(
+                config=SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL),
+                provider=LocalCompositeProvider(data_dir=data_dir),
+                registry=EngineRegistry.discover(),
+            )
+            app_bad = WebApp(ctx_bad)
+            _, payload_bad = build_onboarding_view(ctx_bad, app_bad._call_mcp, env=fake_env)
+            pf_bad = next(s for s in payload_bad["steps"] if s["id"] == "portfolio")
+            self.assertIn("异常", pf_bad["status_detail_zh"])
 
     def test_http_request_handler_wire_framing(self) -> None:
         app = self._make_app(PrivacyMode.RESEARCH)

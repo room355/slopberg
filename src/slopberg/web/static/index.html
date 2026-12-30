@@ -101,11 +101,15 @@
         <button type="button" id="loc-zh" data-locale="zh-CN" class="active">中文</button>
         <button type="button" id="loc-en" data-locale="en">EN</button>
       </div>
+      <button id="nav-onboarding" type="button" data-route="onboarding"><span id="lbl-nav-onboarding">接入向导</span><span class="rail-count" id="onboarding-badge"></span></button>
       <button id="nav-health" type="button" data-route="health"><span id="lbl-nav-health">数据与引擎状态</span></button>
     </div>
   </aside>
 
-  <main id="main" tabindex="-1"><div class="loading">正在读取工作台…</div></main>
+  <main id="main" tabindex="-1">
+    <div id="onb-banner-slot"></div>
+    <div id="view-root"><div class="loading">正在读取工作台…</div></div>
+  </main>
 
   <dialog id="sheet">
     <header>

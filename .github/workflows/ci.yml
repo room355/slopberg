@@ -76,6 +76,7 @@ jobs:
               "slopberg/web/static/js/views_research.js",
               "slopberg/web/static/js/views_trading.js",
               "slopberg/web/static/js/views_market.js",
+              "slopberg/web/static/js/views_onboarding.js",
               "slopberg/web/static/css/portfolio.css",
               "slopberg/web/static/css/company.css",
               "slopberg/web/static/css/trades.css",

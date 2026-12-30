@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 import json
 from math import isfinite, sqrt
+import os
 from pathlib import Path
 from statistics import fmean, stdev
 from typing import Any, Callable, Mapping, Sequence
@@ -50,15 +51,24 @@ def _as_str(val: Any, max_len: int = 2000) -> str | None:
     return s[:max_len] if s else None
 
 
-def _has_non_finite(obj: Any) -> bool:
+_MAX_OPTIONAL_JSON_BYTES = 5 * 1024 * 1024
+_MAX_JSON_DEPTH = 32
+
+
+def _has_non_finite(obj: Any, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_JSON_DEPTH:
+        return True
     if isinstance(obj, bool) or obj is None or isinstance(obj, str):
         return False
-    if isinstance(obj, (int, float)):
-        return not isfinite(float(obj))
+    if isinstance(obj, int):
+        # Reject absurdly oversized integers that could fail float conversion or DoS serialization
+        return obj.bit_length() > 1024
+    if isinstance(obj, float):
+        return not isfinite(obj)
     if isinstance(obj, list):
-        return any(_has_non_finite(item) for item in obj)
+        return any(_has_non_finite(item, _depth=_depth + 1) for item in obj)
     if isinstance(obj, dict):
-        return any(_has_non_finite(v) for v in obj.values())
+        return any(_has_non_finite(v, _depth=_depth + 1) for v in obj.values())
     return False
 
 
@@ -99,10 +109,15 @@ def _read_optional_local_json(ctx: McpContext, filename: str) -> Any | None:
         candidate = raw_path.resolve()
         if not candidate.is_relative_to(resolved_dir) or not candidate.is_file():
             return None
+        if candidate.stat().st_size > _MAX_OPTIONAL_JSON_BYTES:
+            return None
         parsed = json.loads(candidate.read_text(encoding="utf-8"), parse_constant=_reject_non_finite)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, json.JSONDecodeError, RecursionError):
         return None
-    if _has_non_finite(parsed):
+    try:
+        if _has_non_finite(parsed):
+            return None
+    except RecursionError:
         return None
     return parsed
 
@@ -1792,4 +1807,622 @@ def build_live_view(
         "privacy_mode": ctx.privacy_mode.value,
         "source": ctx.provider.provider_id,
         "sessions": [demo_session],
+    }
+
+
+def build_onboarding_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Build a read-only, privacy-safe live setup & data onboarding guide (never leaks secret values or host paths)."""
+    environ = env if env is not None else os.environ
+    health_env = call_mcp("get_data_status", {"include_engines": True})
+    if health_env.get("status") == "invalid_arguments":
+        return 400, health_env
+    if health_env.get("status") == "unavailable":
+        return 503, health_env
+
+    hdata = health_env.get("data") or {}
+    datasets = hdata.get("datasets") or {}
+    engines = (hdata.get("signals") or {}).get("engines") or []
+    is_demo = ctx.provider.provider_id == "demo"
+    mode = ctx.privacy_mode
+
+    def _has_env(name: str) -> bool:
+        return bool(str(environ.get(name) or "").strip())
+
+    def _ds_state(name: str) -> tuple[str, int | None, str | None, str, str]:
+        ds = datasets.get(name)
+        if not isinstance(ds, Mapping):
+            return ("demo" if is_demo else "missing"), None, None, "", ""
+        raw_st = str(ds.get("status") or "")
+        raw_rc = str(ds.get("reason_code") or "")
+        raw_detail = str(ds.get("detail") or "")
+        cnt = ds.get("record_count") if isinstance(ds.get("record_count"), int) else None
+        as_of_val = ds.get("as_of") if isinstance(ds.get("as_of"), str) else None
+        if raw_rc == "REDACTED_BY_PRIVACY_MODE" or raw_st == "redacted":
+            return "redacted", None, None, raw_rc, ""
+        if is_demo:
+            return "demo", cnt, as_of_val, raw_rc, raw_detail
+        if raw_st == "ready" and (cnt is None or cnt > 0):
+            return "ready", cnt, as_of_val, raw_rc, raw_detail
+        if raw_st in ("degraded", "error", "invalid"):
+            return "error", cnt, as_of_val, raw_rc, raw_detail
+        return "missing", cnt, as_of_val, raw_rc, raw_detail
+
+    prices_st, prices_cnt, prices_dt, prices_rc, prices_err = _ds_state("prices")
+    portfolio_st, portfolio_cnt, portfolio_dt, portfolio_rc, portfolio_err = _ds_state("portfolio")
+    fund_st, fund_cnt, fund_dt, fund_rc, fund_err = _ds_state("fundamentals")
+    calls_st, calls_cnt, calls_dt, calls_rc, calls_err = _ds_state("earnings_calls")
+    macro_st, macro_cnt, macro_dt, macro_rc, macro_err = _ds_state("macro")
+
+    # Detect optional local JSON extensions safely (non-symlink regular files inside data_dir)
+    resolved_day = ctx.provider.latest_session()
+    has_liq = False if is_demo else (_sanitize_liquidity_payload(_read_optional_local_json(ctx, "liquidity.json"), resolved_day) is not None)
+    raw_cal = None if is_demo else _read_optional_local_json(ctx, "macro_calendar.json")
+    cal_evs, cal_diff = _sanitize_calendar_payload(raw_cal, resolved_day) if raw_cal is not None else ([], None)
+    has_cal = bool(cal_evs) or (cal_diff is not None)
+    has_live = False if is_demo else bool(_sanitize_live_sessions(_read_optional_local_json(ctx, "live_sessions.json"), resolved_day))
+
+    sec_ua_ok = _has_env("SLOPBERG_SEC_USER_AGENT")
+    tg_ok = _has_env("SLOPBERG_TELEGRAM_BOT_TOKEN") and _has_env("SLOPBERG_TELEGRAM_CHAT_ID")
+    wh_ok = _has_env("SLOPBERG_WEBHOOK_URL")
+
+    # Strict ledger existence confidentiality: only PERSONAL mode inspects or discloses local trades.csv status
+    if mode is not PrivacyMode.PERSONAL:
+        pf_step_st = "redacted"
+        pf_cnt = None
+        pf_as_of = None
+        pf_detail_zh = (
+            f"当前处于 {mode.value} 隐私模式，已隐藏个人账本存在性与明细检测；仅在本机使用 --privacy-mode personal 时检查 ./local/data/trades.csv。"
+        )
+        pf_detail_en = (
+            f"Ledger existence check is hidden under privacy_mode={mode.value}; start locally with --privacy-mode personal to inspect ./local/data/trades.csv."
+        )
+    elif is_demo:
+        pf_step_st = "demo"
+        pf_cnt = portfolio_cnt
+        pf_as_of = portfolio_dt
+        pf_detail_zh = f"当前使用内置演示持仓（{portfolio_cnt or 0} 条记录）；按下方模板放入 ./local/data/trades.csv 即可切换真实仓位。"
+        pf_detail_en = f"Running on built-in demo holdings ({portfolio_cnt or 0} records); place ./local/data/trades.csv to load your ledger."
+    elif portfolio_st == "ready":
+        pf_step_st = "ready"
+        pf_cnt = portfolio_cnt
+        pf_as_of = portfolio_dt
+        pf_detail_zh = f"已从本地账本加载真实持仓（截止 {portfolio_dt or '—'}）。"
+        pf_detail_en = f"Local portfolio ledger active (as of {portfolio_dt or '—'})."
+    elif portfolio_st == "error" or (portfolio_rc and portfolio_rc not in ("EMPTY", "NO_SNAPSHOT_AS_OF", "MISSING_LEDGER")):
+        pf_step_st = "missing"
+        pf_cnt = portfolio_cnt
+        pf_as_of = portfolio_dt
+        pf_detail_zh = f"检测到账本异常（{portfolio_rc or 'INVALID_LEDGER'}）：{portfolio_err or '请检查 trades.csv 格式及持仓标的是否已同步行情'}。"
+        pf_detail_en = f"Ledger issue ({portfolio_rc or 'INVALID_LEDGER'}): {portfolio_err or 'check trades.csv schema and ensure held symbols have synced prices'}."
+    else:
+        pf_step_st = "missing"
+        pf_cnt = 0
+        pf_as_of = None
+        pf_detail_zh = "尚未检测到可用的 ./local/data/trades.csv，可按下方格式从任意券商导出成交 CSV 放入。"
+        pf_detail_en = "No usable ./local/data/trades.csv detected yet; export broker trades using the CSV schema below."
+
+    def _norm_st(st: str) -> str:
+        return "missing" if st == "error" else st
+
+    def _err_hint(st: str, rc: str, detail: str, default_zh: str, default_en: str) -> tuple[str, str]:
+        if st == "error" or (st == "missing" and rc and rc not in ("EMPTY", "NO_DATA", "NO_SNAPSHOT_AS_OF")):
+            zh = f"数据源异常（{rc}）：{detail or default_zh}"
+            en = f"Dataset issue ({rc}): {detail or default_en}"
+            return zh, en
+        return default_zh, default_en
+
+    prices_missing_zh, prices_missing_en = _err_hint(
+        prices_st, prices_rc, prices_err,
+        "尚未同步本地行情文件，请先运行 slopberg sync --symbols。",
+        "No local price files yet; run slopberg sync --symbols.",
+    )
+    fund_missing_zh, fund_missing_en = _err_hint(
+        fund_st, fund_rc, fund_err,
+        f"尚未抓取本地 SEC 财报；SLOPBERG_SEC_USER_AGENT 当前{'已配置' if sec_ua_ok else '未配置（同步前需设置）'}。",
+        f"No local SEC filings yet; SLOPBERG_SEC_USER_AGENT is {'configured' if sec_ua_ok else 'not set'}.",
+    )
+    calls_missing_zh, calls_missing_en = _err_hint(
+        calls_st, calls_rc, calls_err,
+        "尚未导入本地财报电话会 JSON，可按下方格式放置即可生效。",
+        "No local earnings call JSON files yet; follow the template below.",
+    )
+    macro_missing_zh, macro_missing_en = _err_hint(
+        macro_st, macro_rc, macro_err,
+        f"尚未同步本地 FRED 序列；可选扩展：liquidity.json {'✓' if has_liq else '未配置'} · macro_calendar.json {'✓' if has_cal else '未配置'} · live_sessions.json {'✓' if has_live else '未配置'}。",
+        f"No local FRED series yet; optional overlays: liquidity.json {'OK' if has_liq else 'none'} · macro_calendar.json {'OK' if has_cal else 'none'} · live_sessions.json {'OK' if has_live else 'none'}.",
+    )
+
+    steps: list[dict[str, Any]] = [
+        {
+            "id": "prices",
+            "category": "data",
+            "status": _norm_st(prices_st),
+            "key_requirement": "free_no_key",
+            "record_count": prices_cnt,
+            "as_of": prices_dt,
+            "title_zh": "1. 行情与 K 线数据（Yahoo Finance）",
+            "title_en": "1. Market Prices & Daily K-Lines (Yahoo Finance)",
+            "summary_zh": "免费免 API Key 拉取美股/ETF 未复权日线 OHLCV，自动对齐均线（SMA20/50/200）与 Wilder RSI(14)。",
+            "summary_en": "Zero-key daily OHLCV bars from Yahoo Finance powering K-lines, moving averages, and Wilder RSI(14).",
+            "status_detail_zh": (
+                f"当前为演示行情（{prices_cnt or 0} 条 K 线）；运行下方同步命令即可抓取真实行情。"
+                if prices_st == "demo"
+                else (f"已就绪：{prices_cnt or 0} 条本地日线（截止 {prices_dt or '—'}）。" if prices_st == "ready" else prices_missing_zh)
+            ),
+            "status_detail_en": (
+                f"Showing built-in demo bars ({prices_cnt or 0} bars); run sync below to fetch real prices."
+                if prices_st == "demo"
+                else (f"Ready: {prices_cnt or 0} local bars (as of {prices_dt or '—'})." if prices_st == "ready" else prices_missing_en)
+            ),
+            "modules": [
+                {"route": "company", "label_zh": "公司研究", "label_en": "Company"},
+                {"route": "watch", "label_zh": "观察名单", "label_en": "Watchlist"},
+                {"route": "market-risk", "label_zh": "市场风险", "label_en": "Market Risk"},
+            ],
+            "target_path": "./local/data/prices/<SYMBOL>.json",
+            "target_path_en": "./local/data/prices/<SYMBOL>.json",
+            "commands": [
+                {
+                    "label_zh": "同步自选与基准指数行情（含 SPY 基准）",
+                    "label_en": "Sync equities & SPY benchmark bars",
+                    "code": "slopberg sync --data-dir ./local/data --symbols AAPL,MSFT,NVDA,SPY,TLT,GLD",
+                },
+                {
+                    "label_zh": "以本地真实数据启动终端（先用 research 公开模式验证）",
+                    "label_en": "Launch terminal on local data (safe research mode first)",
+                    "code": "slopberg serve --provider local --data-dir ./local/data --privacy-mode research --port 8780",
+                },
+            ],
+            "template": None,
+        },
+        {
+            "id": "portfolio",
+            "category": "portfolio",
+            "status": pf_step_st,
+            "key_requirement": "free_no_key",
+            "record_count": pf_cnt,
+            "as_of": pf_as_of,
+            "title_zh": "2. 导入个人持仓与交易台账（券商 CSV）",
+            "title_en": "2. Import Your Portfolio & Trade Ledger (CSV)",
+            "summary_zh": "将任意券商导出的成交记录整理为标准 CSV 放入 ./local/data/trades.csv，自动按严格 FIFO 与现金流口径重建净值、Beta、最大回撤与盘后持仓风险。",
+            "summary_en": "Drop broker executions into ./local/data/trades.csv to reconstruct strict FIFO lots, cash-flow NAV, Beta, max drawdown, and post-close risk reviews.",
+            "status_detail_zh": pf_detail_zh,
+            "status_detail_en": pf_detail_en,
+            "modules": [
+                {"route": "portfolio", "label_zh": "我的持仓", "label_en": "Portfolio"},
+                {"route": "portfolio/risk", "label_zh": "风险与盘后复核", "label_en": "Risk Review"},
+                {"route": "trades", "label_zh": "交易台账", "label_en": "Trade Ledger"},
+            ],
+            "target_path": "./local/data/trades.csv（+ 可选 watchlist.json / decisions.json）",
+            "target_path_en": "./local/data/trades.csv (+ optional watchlist.json / decisions.json)",
+            "commands": [
+                {
+                    "label_zh": "个人完整模式（本机 127.0.0.1，显示金额与成交明细）",
+                    "label_en": "Personal mode (localhost only, full values & trades)",
+                    "code": "slopberg serve --provider local --data-dir ./local/data --privacy-mode personal",
+                },
+                {
+                    "label_zh": "脱敏分析模式（仅显示权重、比例与净值曲线，隐藏金额与单笔成交）",
+                    "label_en": "Analytics mode (weights & NAV only, amounts redacted)",
+                    "code": "slopberg serve --provider local --data-dir ./local/data --privacy-mode analytics",
+                },
+            ],
+            "template": {
+                "label_zh": "trades.csv 标准模板（必填前 5 列）",
+                "label_en": "trades.csv template (first 5 columns required)",
+                "content": (
+                    "trade_date,symbol,action,quantity,price,fees,currency,note\n"
+                    "2026-01-05,AAPL,buy,20,224.50,0,USD,Core entry\n"
+                    "2026-02-10,MSFT,buy,10,412.00,0,USD,Cloud position\n"
+                    "2026-03-18,AAPL,sell,5,242.00,0,USD,Partial trim"
+                ),
+            },
+        },
+        {
+            "id": "fundamentals",
+            "category": "data",
+            "status": _norm_st(fund_st),
+            "key_requirement": "free_contact",
+            "record_count": fund_cnt,
+            "as_of": fund_dt,
+            "title_zh": "3. 公司基本面、SEC 财报与估值区间",
+            "title_en": "3. Company Fundamentals (SEC EDGAR) & Valuations",
+            "summary_zh": "直接抓取 SEC EDGAR 官方 XBRL CompanyFacts（免费，仅需按 SEC 规范在环境变量声明你的邮箱联系头），严格按申报披露日过滤防止未来函数；估值区间可放入 valuations/<SYM>.json。",
+            "summary_en": "Fetch official SEC EDGAR XBRL CompanyFacts (free; only requires a contact User-Agent header) with strict filing-date PIT filtering, plus optional valuations/<SYM>.json bands.",
+            "status_detail_zh": (
+                f"当前为演示财报（{fund_cnt or 0} 条）；SLOPBERG_SEC_USER_AGENT {'已配置' if sec_ua_ok else '未配置'}。"
+                if fund_st == "demo"
+                else (
+                    f"已就绪：{fund_cnt or 0} 条财报记录（截止 {fund_dt or '—'}）；SLOPBERG_SEC_USER_AGENT {'已配置' if sec_ua_ok else '未配置'}。"
+                    if fund_st == "ready"
+                    else fund_missing_zh
+                )
+            ),
+            "status_detail_en": (
+                f"Demo filings loaded ({fund_cnt or 0} records); SLOPBERG_SEC_USER_AGENT is {'configured' if sec_ua_ok else 'not set'}."
+                if fund_st == "demo"
+                else (
+                    f"Ready: {fund_cnt or 0} filings (as of {fund_dt or '—'}); SLOPBERG_SEC_USER_AGENT is {'configured' if sec_ua_ok else 'not set'}."
+                    if fund_st == "ready"
+                    else fund_missing_en
+                )
+            ),
+            "modules": [
+                {"route": "company", "label_zh": "公司研究", "label_en": "Company"},
+                {"route": "watch", "label_zh": "观察名单", "label_en": "Watchlist"},
+            ],
+            "target_path": "./local/data/fundamentals/<SYMBOL>.json & valuations/<SYMBOL>.json",
+            "target_path_en": "./local/data/fundamentals/<SYMBOL>.json & valuations/<SYMBOL>.json",
+            "commands": [
+                {
+                    "label_zh": "设置 SEC 合规联系头并拉取财报（按 SYMBOL=CIK 传入）",
+                    "label_en": "Set SEC User-Agent and sync EDGAR CompanyFacts (SYMBOL=CIK)",
+                    "code": (
+                        'export SLOPBERG_SEC_USER_AGENT="SlopbergResearch/0.1 (you@example.com)"\n'
+                        "slopberg sync --data-dir ./local/data --sec-cik AAPL=0000320193 --sec-cik MSFT=0000789019 --sec-cik NVDA=0001045810"
+                    ),
+                },
+            ],
+            "template": {
+                "label_zh": "valuations/AAPL.json 可选估值区间模板",
+                "label_en": "Optional valuations/AAPL.json band template",
+                "content": json.dumps(
+                    {
+                        "valuations": [
+                            {
+                                "as_of": "2026-01-15",
+                                "pe_ttm": 28.5,
+                                "pe_percentile_3y": 42.0,
+                                "fair_value_low": 190.0,
+                                "fair_value_base": 225.0,
+                                "fair_value_high": 260.0,
+                                "method": "composite",
+                            }
+                        ]
+                    },
+                    indent=2,
+                ),
+            },
+        },
+        {
+            "id": "earnings_calls",
+            "category": "data",
+            "status": _norm_st(calls_st),
+            "key_requirement": "free_no_key",
+            "record_count": calls_cnt,
+            "as_of": calls_dt,
+            "title_zh": "4. 财报电话会与会议证据库",
+            "title_en": "4. Earnings Call Transcripts & Evidence Library",
+            "summary_zh": "由于开源版不内置收费转录源，可将你从 IR 官网、券商或 AI 整理出的逐字稿按标准 JSON 放入 earnings_calls/<SYM>.json，即可解锁页面关键词检索与 MCP get_earnings_call_evidence 工具。",
+            "summary_en": "Store earnings call transcripts from IR pages or your own notes in earnings_calls/<SYM>.json to unlock live keyword search and the MCP get_earnings_call_evidence tool.",
+            "status_detail_zh": (
+                f"当前展示演示电话会（{calls_cnt or 0} 段发言）；切换到 local 后可按下方 JSON 导入真实季度记录。"
+                if calls_st == "demo"
+                else (f"已就绪：{calls_cnt or 0} 段本地会议记录（截止 {calls_dt or '—'}）。" if calls_st == "ready" else calls_missing_zh)
+            ),
+            "status_detail_en": (
+                f"Demo transcripts loaded ({calls_cnt or 0} turns); import real transcripts with the JSON template below."
+                if calls_st == "demo"
+                else (f"Ready: {calls_cnt or 0} local transcript turns (as of {calls_dt or '—'})." if calls_st == "ready" else calls_missing_en)
+            ),
+            "modules": [
+                {"route": "company", "label_zh": "公司研究 · 财报会议", "label_en": "Company · Calls"},
+            ],
+            "target_path": "./local/data/earnings_calls/<SYMBOL>.json",
+            "target_path_en": "./local/data/earnings_calls/<SYMBOL>.json",
+            "commands": [
+                {
+                    "label_zh": "通过 MCP 测试财报电话会检索",
+                    "label_en": "Verify transcript search via MCP",
+                    "code": """slopberg mcp --provider local --data-dir ./local/data --call get_earnings_call_evidence --args '{"mode":"search","symbol":"AAPL","query":"margin"}'""",
+                },
+            ],
+            "template": {
+                "label_zh": "earnings_calls/AAPL.json 标准结构模板",
+                "label_en": "earnings_calls/AAPL.json schema template",
+                "content": json.dumps(
+                    {
+                        "turns": [
+                            {
+                                "period": "2026Q1",
+                                "event_time": "2026-01-30T22:00:00Z",
+                                "section": "prepared_remarks",
+                                "turn_index": 1,
+                                "speaker": "Tim Cook",
+                                "role": "executive",
+                                "text": "Services revenue reached an all-time high and gross margin expanded sequentially.",
+                            }
+                        ]
+                    },
+                    indent=2,
+                ),
+            },
+        },
+        {
+            "id": "macro_liquidity",
+            "category": "data",
+            "status": _norm_st(macro_st),
+            "key_requirement": "free_no_key",
+            "record_count": macro_cnt,
+            "as_of": macro_dt,
+            "title_zh": "5. 宏观指标、VIX 风险、流动性与联储直播",
+            "title_en": "5. Macro Series (FRED), Market Risk, Liquidity & Fed Live",
+            "summary_zh": "通过 FRED 公开 CSV 免 Key 同步美债利率、CPI 指数（CPIAUCSL）、失业率（UNRATE，满 14 期自动算萨姆法则）与 VIXCLS；如需 CPI 同比曲线可在 macro/CPI_YOY.json 写入同比序列，流动性/宏观日历/联储直播可放入对应的可选 JSON。",
+            "summary_en": "Sync Treasury yields, CPI index (CPIAUCSL), unemployment (UNRATE, auto-computes Sahm Rule with >=14 obs), and VIXCLS via zero-key FRED CSV. Optionally add CPI_YOY.json, liquidity.json, macro_calendar.json, or live_sessions.json.",
+            "status_detail_zh": (
+                f"当前展示演示宏观与流动性数据（{macro_cnt or 0} 条观测）；运行下方 FRED 命令即可同步真实序列。"
+                if macro_st == "demo"
+                else (
+                    f"FRED 序列已就绪（{macro_cnt or 0} 条）；可选扩展：liquidity.json {'✓' if has_liq else '未配置'} · macro_calendar.json {'✓' if has_cal else '未配置'} · live_sessions.json {'✓' if has_live else '未配置'}。"
+                    if macro_st == "ready"
+                    else macro_missing_zh
+                )
+            ),
+            "status_detail_en": (
+                f"Demo macro & liquidity active ({macro_cnt or 0} observations); run FRED sync below for live data."
+                if macro_st == "demo"
+                else (
+                    f"FRED ready ({macro_cnt or 0} obs); optional overlays: liquidity.json {'OK' if has_liq else 'none'} · macro_calendar.json {'OK' if has_cal else 'none'} · live_sessions.json {'OK' if has_live else 'none'}."
+                    if macro_st == "ready"
+                    else macro_missing_en
+                )
+            ),
+            "modules": [
+                {"route": "macro", "label_zh": "宏观监控", "label_en": "Macro"},
+                {"route": "market-risk", "label_zh": "市场风险", "label_en": "Market Risk"},
+                {"route": "liquidity", "label_zh": "流动性监控", "label_en": "Liquidity"},
+                {"route": "live", "label_zh": "联储直播", "label_en": "Fed Live"},
+            ],
+            "target_path": "./local/data/macro/<SERIES_ID>.json（+ 可选 liquidity.json / macro_calendar.json / live_sessions.json）",
+            "target_path_en": "./local/data/macro/<SERIES_ID>.json (+ optional liquidity.json / macro_calendar.json / live_sessions.json)",
+            "commands": [
+                {
+                    "label_zh": "一键免 Key 同步 FRED 原生宏观与 VIX 序列",
+                    "label_en": "Sync native FRED macro & VIX series (zero-key)",
+                    "code": "slopberg sync --data-dir ./local/data --macro DGS10,DGS2,DGS3MO,T10Y2Y,CPIAUCSL,UNRATE,VIXCLS",
+                },
+            ],
+            "template": {
+                "label_zh": "liquidity.json 可选扩展最小结构（须带合法 as_of 防未来函数）",
+                "label_en": "Optional liquidity.json minimal schema (requires PIT as_of)",
+                "content": json.dumps(
+                    {
+                        "as_of": "2026-01-15",
+                        "summary": {
+                            "regime": "watch",
+                            "regime_label_zh": "观察",
+                            "regime_label_en": "Watch",
+                            "headline_zh": "财政缴税周叠加国债发行，关注准备金变化。",
+                            "headline_en": "Tax receipts and Treasury issuance coincide; monitor reserve drainage.",
+                            "tga_b": 740.0,
+                            "on_rrp_b": 48.0,
+                            "reserves_b": 3210.0,
+                            "sofr_effr_bp": 3.0,
+                        },
+                        "forward_weeks": [],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+            },
+        },
+        {
+            "id": "signals_notify",
+            "category": "ecosystem",
+            "status": "ready" if len(engines) > 0 else "missing",
+            "key_requirement": "optional_key",
+            "record_count": len(engines),
+            "as_of": None,
+            "title_zh": "6. 自定义买卖信号引擎 & 收盘推送（可选）",
+            "title_en": "6. Custom Signal Engine Plugins & Post-Close Alerts (Optional)",
+            "summary_zh": "无需改动主程序即可通过 --plugin-dir 或 pip entry point 挂载自己的买卖/风控策略；可选配置 Telegram Bot 或 Discord/Slack Webhook 每日收盘自动播报可执行信号。",
+            "summary_en": "Plug in your own buy/trim strategy via --plugin-dir or pip entry points without editing core code; optionally push daily actionable digests via Telegram or Webhook.",
+            "status_detail_zh": f"已发现 {len(engines)} 个信号引擎；推送通道：Telegram {'已配置' if tg_ok else '未配置'} · Webhook {'已配置' if wh_ok else '未配置'}。",
+            "status_detail_en": f"{len(engines)} signal engines loaded; Alerts: Telegram {'configured' if tg_ok else 'not set'} · Webhook {'configured' if wh_ok else 'not set'}.",
+            "modules": [
+                {"route": "portfolio/risk", "label_zh": "风险与盘后复核", "label_en": "Risk Review"},
+                {"route": "watch", "label_zh": "观察名单", "label_en": "Watchlist"},
+                {"route": "health", "label_zh": "数据与引擎状态", "label_en": "Data & Engines"},
+            ],
+            "target_path": "./my_plugins/my_engine.py 或独立 pip 包",
+            "target_path_en": "./my_plugins/my_engine.py or standalone pip package",
+            "commands": [
+                {
+                    "label_zh": "校验自定义引擎协议与无未来函数（PIT 前缀不变性）",
+                    "label_en": "Verify plugin conformance & PIT causality",
+                    "code": "slopberg verify --engine value-momentum-v1",
+                },
+                {
+                    "label_zh": "预览每日收盘信号播报（Dry Run，不发送）",
+                    "label_en": "Dry-run daily close signal digest",
+                    "code": "slopberg notify --dry-run --locale zh-CN",
+                    "code_en": "slopberg notify --dry-run --locale en",
+                },
+            ],
+            "template": None,
+        },
+        {
+            "id": "mcp",
+            "category": "ecosystem",
+            "status": "ready",
+            "key_requirement": "free_no_key",
+            "record_count": 8,
+            "as_of": None,
+            "title_zh": "7. 接入 AI 助手（原生只读 MCP 服务端）",
+            "title_en": "7. Connect AI Assistants (Native Read-Only MCP Server)",
+            "summary_zh": "内置零依赖 MCP 2025-06-18 stdio 协议，提供 8 个严格只读、带隐私脱敏的投研工具，可直接挂入 Antigravity、Claude Desktop 或 Cursor 对财报、持仓和宏观数据提问。",
+            "summary_en": "Zero-dependency MCP 2025-06-18 stdio server exposing 8 strict read-only, privacy-enforced tools for Antigravity, Claude Desktop, or Cursor.",
+            "status_detail_zh": f"已内置就绪（8 个只读工具，当前隐私档位：{mode.value}）。",
+            "status_detail_en": f"Built-in and ready (8 read-only tools, active privacy tier: {mode.value}).",
+            "modules": [
+                {"route": "company", "label_zh": "公司研究", "label_en": "Company"},
+                {"route": "health", "label_zh": "数据与引擎状态", "label_en": "Data & Engines"},
+            ],
+            "target_path": "MCP 客户端配置（stdio）",
+            "target_path_en": "MCP client config (stdio)",
+            "commands": [
+                {
+                    "label_zh": "终端自检全部 8 个 MCP 工具",
+                    "label_en": "List all 8 MCP tool schemas via CLI",
+                    "code": "slopberg mcp --list-tools",
+                },
+            ],
+            "template": {
+                "label_zh": "MCP 客户端配置片段（请将 data-dir 替换为绝对路径；默认推荐 analytics 脱敏档位）",
+                "label_en": "MCP client JSON snippet (use an absolute path for --data-dir; analytics mode recommended)",
+                "content": json.dumps(
+                    {
+                        "mcpServers": {
+                            "slopberg": {
+                                "command": "slopberg",
+                                "args": [
+                                    "mcp",
+                                    "--provider",
+                                    "local",
+                                    "--data-dir",
+                                    "/absolute/path/to/slopberg/local/data",
+                                    "--privacy-mode",
+                                    "analytics",
+                                ],
+                            }
+                        }
+                    },
+                    indent=2,
+                ),
+            },
+        },
+    ]
+
+    env_vars = [
+        {
+            "name": "SLOPBERG_SEC_USER_AGENT",
+            "requirement": "free_contact",
+            "configured": sec_ua_ok,
+            "purpose_zh": "SEC EDGAR 官方财报同步必填联系头（免费，写项目名+邮箱即可）",
+            "purpose_en": "Required by SEC EDGAR for XBRL filings (free; app name + email)",
+            "example": 'export SLOPBERG_SEC_USER_AGENT="SlopbergResearch/0.1 (you@example.com)"',
+        },
+        {
+            "name": "SLOPBERG_DATA_DIR",
+            "requirement": "local_config",
+            "configured": _has_env("SLOPBERG_DATA_DIR") or (ctx.config.data.data_dir is not None),
+            "purpose_zh": "指定本地真实数据目录（或用 --data-dir / slopberg.toml 配置）",
+            "purpose_en": "Path to your local data directory (or pass --data-dir / slopberg.toml)",
+            "example": 'export SLOPBERG_DATA_DIR="./local/data"',
+        },
+        {
+            "name": "SLOPBERG_PRIVACY_MODE",
+            "requirement": "local_config",
+            "configured": _has_env("SLOPBERG_PRIVACY_MODE"),
+            "purpose_zh": "隐私档位：research（公开） / analytics（仅权重净值） / personal（本机完整账本）",
+            "purpose_en": "Privacy tier: research (public) / analytics (weights & NAV) / personal (full local ledger)",
+            "example": 'export SLOPBERG_PRIVACY_MODE="personal"',
+        },
+        {
+            "name": "SLOPBERG_TELEGRAM_BOT_TOKEN",
+            "requirement": "optional_key",
+            "configured": _has_env("SLOPBERG_TELEGRAM_BOT_TOKEN"),
+            "purpose_zh": "可选：Telegram Bot Token，用于 slopberg notify --channel telegram 推送",
+            "purpose_en": "Optional: Telegram Bot Token for daily signal digests",
+            "example": 'export SLOPBERG_TELEGRAM_BOT_TOKEN="<your-bot-token>"',
+        },
+        {
+            "name": "SLOPBERG_TELEGRAM_CHAT_ID",
+            "requirement": "optional_key",
+            "configured": _has_env("SLOPBERG_TELEGRAM_CHAT_ID"),
+            "purpose_zh": "可选：Telegram 接收会话 Chat ID",
+            "purpose_en": "Optional: Telegram target chat ID",
+            "example": 'export SLOPBERG_TELEGRAM_CHAT_ID="<your-chat-id>"',
+        },
+        {
+            "name": "SLOPBERG_WEBHOOK_URL",
+            "requirement": "optional_key",
+            "configured": wh_ok,
+            "purpose_zh": "可选：Discord / Slack / 自定义 HTTPS Webhook 推送地址",
+            "purpose_en": "Optional: HTTPS webhook URL (Discord / Slack / custom)",
+            "example": 'export SLOPBERG_WEBHOOK_URL="https://hooks.example.com/..."',
+        },
+    ]
+
+    ready_count = sum(1 for s in steps if s["status"] == "ready")
+    demo_count = sum(1 for s in steps if s["status"] == "demo")
+    missing_count = sum(1 for s in steps if s["status"] == "missing")
+    redacted_count = sum(1 for s in steps if s["status"] == "redacted")
+
+    data_layout_zh = "\n".join(
+        [
+            "./local/data/                      # gitignore 保护的本地真实数据根目录",
+            "├── trades.csv                     # 你的券商成交记录（自动建 FIFO 持仓与净值）",
+            "├── watchlist.json                 # 可选自选观察名单 {\"symbols\": [\"AAPL\", ...]}",
+            "├── instruments.json               # 可选自定义标的名称/板块/周期映射",
+            "├── decisions.json                 # 可选交易前决策复盘记录",
+            "├── prices/<SYMBOL>.json           # slopberg sync --symbols 自动生成",
+            "├── fundamentals/<SYMBOL>.json     # slopberg sync --sec-cik 自动生成",
+            "├── valuations/<SYMBOL>.json       # 可选历史 PE 与合理估值区间",
+            "├── earnings_calls/<SYMBOL>.json   # 可选季度财报电话会逐字稿",
+            "├── macro/<SERIES_ID>.json         # slopberg sync --macro 自动生成（FRED）",
+            "├── liquidity.json                 # 可选八周财政流动性前瞻与 H.4.1 快照",
+            "├── macro_calendar.json            # 可选宏观事件日历与 FOMC 声明对比",
+            "└── live_sessions.json             # 可选 FOMC 发布会鹰鸽信号与双语归档",
+        ]
+    )
+    data_layout_en = "\n".join(
+        [
+            "./local/data/                      # gitignored local data root",
+            "├── trades.csv                     # Broker executions (builds FIFO holdings & NAV)",
+            "├── watchlist.json                 # Optional watchlist {\"symbols\": [\"AAPL\", ...]}",
+            "├── instruments.json               # Optional custom sector/cycle metadata",
+            "├── decisions.json                 # Optional pre-trade decision journal",
+            "├── prices/<SYMBOL>.json           # Generated by: slopberg sync --symbols",
+            "├── fundamentals/<SYMBOL>.json     # Generated by: slopberg sync --sec-cik",
+            "├── valuations/<SYMBOL>.json       # Optional historical P/E & fair-value bands",
+            "├── earnings_calls/<SYMBOL>.json   # Optional quarterly earnings call transcripts",
+            "├── macro/<SERIES_ID>.json         # Generated by: slopberg sync --macro (FRED)",
+            "├── liquidity.json                 # Optional 8-week Treasury/TGA & H.4.1 snapshot",
+            "├── macro_calendar.json            # Optional macro calendar & FOMC statement diff",
+            "└── live_sessions.json             # Optional FOMC live hawk-dove archive",
+        ]
+    )
+
+    toml_starter = "\n".join(
+        [
+            "[general]",
+            'locale = "zh-CN"',
+            'privacy_mode = "personal"',
+            "",
+            "[data]",
+            'provider = "local"',
+            'data_dir = "./local/data"',
+            "",
+            "[signals]",
+            'primary = "value-momentum-v1"',
+            'compare = ["ma-trend-v1"]',
+            "plugin_dirs = []",
+        ]
+    )
+
+    return 200, {
+        "status": "ok",
+        "reason_code": "OK",
+        "provider_id": ctx.provider.provider_id,
+        "privacy_mode": mode.value,
+        "summary": {
+            "is_demo": is_demo,
+            "total_steps": len(steps),
+            "ready_count": ready_count,
+            "demo_count": demo_count,
+            "missing_count": missing_count,
+            "redacted_count": redacted_count,
+            "banner_needed": is_demo or missing_count > 0,
+        },
+        "steps": steps,
+        "env_vars": env_vars,
+        "data_layout": data_layout_zh,
+        "data_layout_en": data_layout_en,
+        "toml_starter": toml_starter,
     }

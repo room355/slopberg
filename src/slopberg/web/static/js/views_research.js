@@ -387,7 +387,12 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
                   ),
                 ),
               )
-            : el("p", { class: "caption" }, pick("该标的暂无财务报表记录（非个股 ETF 属正常情况）。", "No fundamental filings loaded for this instrument.")),
+            : el(
+                "div",
+                { class: "onb-empty-cta" },
+                el("p", { class: "caption" }, pick("该标的暂无财务报表记录（非个股 ETF 属正常情况）。", "No fundamental filings loaded for this instrument.")),
+                el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/fundamentals") }, pick("查看 SEC 财报抓取指引 →", "How to sync SEC filings →")),
+              ),
         ),
       );
     }
@@ -464,7 +469,12 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
                 ),
               )
             : !searchErr
-              ? el("p", { class: "caption" }, pick("暂无匹配的电话会记录。", "No matching earnings call excerpts."))
+              ? el(
+                  "div",
+                  { class: "onb-empty-cta" },
+                  el("p", { class: "caption" }, pick("暂无匹配的电话会记录。", "No matching earnings call excerpts.")),
+                  el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/earnings_calls") }, pick("查看电话会 JSON 导入指引 →", "How to import call transcripts →")),
+                )
               : null,
         ),
       );
