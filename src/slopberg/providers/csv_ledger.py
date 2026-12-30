@@ -386,7 +386,7 @@ def build_portfolio_history(
                 bench_ret = (
                     round((bench_bar.close / bench_base - 1.0) * 100.0, 4)
                     if (bench_bar is not None and bench_base and bench_base > 0)
-                    else 0.0
+                    else None
                 )
                 prev_val = None
                 pending_cash_flow = 0.0
@@ -449,7 +449,7 @@ def build_portfolio_history(
         bench_ret = (
             round((bench_bar.close / bench_base - 1.0) * 100.0, 4)
             if (bench_bar is not None and bench_base and bench_base > 0)
-            else 0.0
+            else None
         )
         prev_val = total_val
         if start is not None and day < start:

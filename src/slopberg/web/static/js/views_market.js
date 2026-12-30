@@ -32,6 +32,7 @@ export async function renderMarketRiskView(root, gen) {
 
   const ov = doc.overview || {};
   const vix = doc.vix || {};
+  const ratioDisplay = vix.ratio_display ?? fmtNum(vix.ratio, 3);
   const moves = doc.expected_moves || {};
   const breadth = doc.breadth || {};
   const cross = doc.cross_market || {};
@@ -83,7 +84,7 @@ export async function renderMarketRiskView(root, gen) {
       el(
         "div",
         { class: "mr-metrics" },
-        el("div", { class: "mr-primary" }, el("span", {}, "VIX / VIX3M (R)"), el("strong", {}, fmtNum(vix.ratio, 3)), el("b", {}, ` · ${pick(vix.regime, vix.regime_en || vix.regime) || ""}`)),
+        el("div", { class: "mr-primary" }, el("span", {}, "VIX / VIX3M (R)"), el("strong", {}, ratioDisplay), el("b", {}, ` · ${pick(vix.regime, vix.regime_en || vix.regime) || ""}`)),
         el("div", {}, el("span", {}, "VIX"), el("strong", {}, fmtNum(vix.vix, 2))),
         el("div", {}, el("span", {}, "VIX3M"), el("strong", {}, fmtNum(vix.vix3m, 2))),
       ),
@@ -263,8 +264,8 @@ export async function renderMarketRiskView(root, gen) {
         titleEn: "Read the 4-pillar market risk posture first",
         lookZh: "顶部四格综合波动率期限结构、SPY 均线趋势、成分股宽度与跨市场因子，先决定今天该进攻、中性还是防守。",
         lookEn: "Top tiles synthesize VIX term structure, index trend, market breadth, and cross-market drivers into one overall posture.",
-        readZh: `当前姿态：${ov.posture_zh || "—"}（VIX/VIX3M=${fmtNum(vix.ratio, 2)}，大盘 ${trend.regime_label || "—"}）。`,
-        readEn: `Posture: ${ov.posture_en || "—"} (VIX/VIX3M=${fmtNum(vix.ratio, 2)}, trend ${trend.regime_label_en || "—"}).`,
+        readZh: `当前姿态为${ov.posture_zh || "—"}（VIX/VIX3M ${ratioDisplay}，大盘 ${trend.regime_label || "—"}）。`,
+        readEn: `${ov.posture_en || "—"} (VIX/VIX3M ${ratioDisplay}, trend ${trend.regime_label_en || "—"}).`,
         whyZh: "先看天气再出门——逆大盘系统性波动加杠杆，个股逻辑再好也容易被无差别杀估值。",
         whyEn: "Checking macro weather first prevents adding leverage into broad systemic drawdowns.",
       },
@@ -276,8 +277,8 @@ export async function renderMarketRiskView(root, gen) {
         titleEn: "Watch whether VIX / VIX3M inverts above 1.00",
         lookZh: "平静期远端 VIX3M 高于近端 VIX（R < 0.90 升水）；当 R ≥ 1.00 倒挂说明近端恐慌正在定价，可展开五档规则核对操作纪律。",
         lookEn: "Calm markets trade in contango (R < 0.90); inversion (R ≥ 1.00) signals acute front-end stress. Expand the 5 regimes below.",
-        readZh: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}，比值 R=${fmtNum(vix.ratio, 3)}（${vix.regime || "—"}）。`,
-        readEn: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}, R=${fmtNum(vix.ratio, 3)} (${vix.regime_en || "—"}).`,
+        readZh: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}，比值 R ${ratioDisplay}（${vix.regime || "—"}）。`,
+        readEn: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}, R ${ratioDisplay} (${vix.regime_en || "—"}).`,
         whyZh: "期限倒挂比单一 VIX 绝对值更能区分“常规回调”和“流动性冲击”。",
         whyEn: "Term-structure inversion separates routine pullbacks from true front-end stress shocks.",
       },
@@ -336,9 +337,19 @@ export async function renderLiquidityView(root, gen) {
   const { ok, data: doc } = await fetchJson("/api/terminal/liquidity");
   if (gen !== state.renderGeneration) return;
 
-  const nodes = [pageBar(tr("nav_liquidity"))];
-  if (!ok || !doc || !doc.summary) {
-    nodes.push(
+  const sum = doc?.summary;
+  const hasSummary = sum && Object.keys(sum).length > 0;
+  const weeks = doc?.forward_weeks || [];
+  const balance = doc?.balance_sheet || [];
+  const rules = doc?.rules || [];
+  const lqTabs = [
+    ["forward", weeks.length === 8 ? tr("tab_lq_forward") : pick("资金前瞻", `${weeks.length}W Forward`), weeks],
+    ["balance", tr("tab_lq_balance"), balance],
+    ["rules", tr("tab_lq_rules"), rules],
+  ].filter(([, , rows]) => rows.length > 0);
+  if (!ok || !doc || (!hasSummary && !lqTabs.length)) {
+    root.replaceChildren(
+      pageBar(tr("nav_liquidity")),
       el("header", { class: "heading" }, el("h1", { class: "page-title" }, tr("nav_liquidity"))),
       el(
         "section",
@@ -347,15 +358,20 @@ export async function renderLiquidityView(root, gen) {
         el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity") }, pick("查看 liquidity.json 格式与接入指引 →", "View liquidity.json setup guide →")),
       ),
     );
-    root.replaceChildren(...nodes);
     return;
   }
 
-  const sum = doc.summary;
-  const weeks = doc.forward_weeks || [];
   const anchors = doc.anchors || {};
-  const balance = doc.balance_sheet || [];
-  const rules = doc.rules || [];
+  const targets = anchors.targets || [];
+  const hasCalculator = weeks.length > 0 && targets.length > 0 && Number.isFinite(anchors.tga_start_b);
+  if (!lqTabs.some(([key]) => key === state.liquidityTab)) {
+    state.liquidityTab = lqTabs[0]?.[0] ?? null;
+  }
+
+  const activateTab = (key) => {
+    state.liquidityTab = key;
+    drawPanel();
+  };
 
   const drawPanel = () => {
     const panel = el("div", { class: "macro-stack liquidity-panel" });
@@ -370,7 +386,7 @@ export async function renderLiquidityView(root, gen) {
             "h1",
             { class: "page-title" },
             tr("nav_liquidity"),
-            el("span", { class: "lq-regime", "data-tone": sum.regime || "watch" }, pick(sum.regime_label_zh, sum.regime_label_en)),
+            hasSummary ? el("span", { class: "lq-regime", "data-tone": sum.regime || "watch" }, pick(sum.regime_label_zh, sum.regime_label_en)) : null,
           ),
           el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("数据源", "Source")}: ${doc.source}`),
         ),
@@ -378,62 +394,59 @@ export async function renderLiquidityView(root, gen) {
       ),
     );
 
-    // Top assessment card + 4 liquidity metrics (dynamic ON RRP & SOFR thresholds)
-    const rrpLow = sum.on_rrp_b != null && Number(sum.on_rrp_b) < 50;
-    const sofrPos = sum.sofr_effr_bp != null && Number(sum.sofr_effr_bp) > 0;
-    panel.appendChild(
-      el(
-        "section",
-        { class: "lq-assessment", "data-guide-target": "lq-overview" },
-        el("h2", {}, pick("近期流动性综述", "Liquidity Assessment")),
-        el("p", {}, pick(sum.headline_zh, sum.headline_en)),
+    if (hasSummary) {
+      // Top assessment card + 4 liquidity metrics (dynamic ON RRP & SOFR thresholds)
+      const rrpLow = sum.on_rrp_b != null && Number(sum.on_rrp_b) < 50;
+      const sofrPos = sum.sofr_effr_bp != null && Number(sum.sofr_effr_bp) > 0;
+      panel.appendChild(
         el(
-          "div",
-          { class: "lq-overview" },
+          "section",
+          { class: "lq-assessment", "data-guide-target": "lq-overview" },
+          el("h2", {}, pick("近期流动性综述", "Liquidity Assessment")),
+          el("p", {}, pick(sum.headline_zh, sum.headline_en)),
           el(
             "div",
-            { class: "lq-tile", "data-tone": sum.on_rrp_b == null ? "muted" : (rrpLow ? "watch" : "calm") },
-            el("strong", {}, "ON RRP"),
-            el("b", {}, sum.on_rrp_b != null ? `$${fmtNum(sum.on_rrp_b, 1)}B` : "—"),
-            el("small", {}, sum.on_rrp_b == null ? "—" : (rrpLow ? pick("缓冲低于 $50B", "Below $50B buffer") : pick("缓冲充裕（≥$50B）", "Ample cushion (≥$50B)"))),
+            { class: "lq-overview" },
+            el(
+              "div",
+              { class: "lq-tile", "data-tone": sum.on_rrp_b == null ? "muted" : (rrpLow ? "watch" : "calm") },
+              el("strong", {}, "ON RRP"),
+              el("b", {}, sum.on_rrp_b != null ? `$${fmtNum(sum.on_rrp_b, 1)}B` : "—"),
+              el("small", {}, sum.on_rrp_b == null ? "—" : (rrpLow ? pick("缓冲低于 $50B", "Below $50B buffer") : pick("缓冲充裕（≥$50B）", "Ample cushion (≥$50B)"))),
+            ),
+            el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, "TGA"), el("b", {}, sum.tga_b != null ? `$${fmtNum(sum.tga_b, 1)}B` : "—"), el("small", {}, pick("财政部一般账户", "Treasury General Account"))),
+            el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, pick("银行准备金", "Bank Reserves")), el("b", {}, sum.reserves_b != null ? `$${fmtNum(sum.reserves_b, 1)}B` : "—"), el("small", {}, "H.4.1")),
+            el("div", { class: "lq-tile", "data-tone": sum.sofr_effr_bp == null ? "muted" : (sofrPos ? "watch" : "calm") }, el("strong", {}, "SOFR − EFFR"), el("b", {}, sum.sofr_effr_bp != null ? `${fmtSigned(sum.sofr_effr_bp, 1)} bp` : "—"), el("small", {}, pick("非季末回购利差", "Repo Funding Spread"))),
           ),
-          el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, "TGA"), el("b", {}, sum.tga_b != null ? `$${fmtNum(sum.tga_b, 1)}B` : "—"), el("small", {}, pick("财政部一般账户", "Treasury General Account"))),
-          el("div", { class: "lq-tile", "data-tone": "calm" }, el("strong", {}, pick("银行准备金", "Bank Reserves")), el("b", {}, sum.reserves_b != null ? `$${fmtNum(sum.reserves_b, 1)}B` : "—"), el("small", {}, "H.4.1")),
-          el("div", { class: "lq-tile", "data-tone": sum.sofr_effr_bp == null ? "muted" : (sofrPos ? "watch" : "calm") }, el("strong", {}, "SOFR − EFFR"), el("b", {}, sum.sofr_effr_bp != null ? `${fmtSigned(sum.sofr_effr_bp, 1)} bp` : "—"), el("small", {}, pick("非季末回购利差", "Repo Funding Spread"))),
         ),
-      ),
-    );
+      );
+    }
 
-    // Sticky liquidity tabs
-    const lqTabs = [
-      ["forward", tr("tab_lq_forward")],
-      ["balance", tr("tab_lq_balance")],
-      ["rules", tr("tab_lq_rules")],
-    ];
-    panel.appendChild(
-      el(
-        "div",
-        { class: "lq-tabs", "data-guide-target": "lq-tabs" },
-        ...lqTabs.map(([k, lbl]) =>
-          el(
-            "button",
-            {
-              type: "button",
-              "aria-pressed": state.liquidityTab === k ? "true" : "false",
-              onclick: () => {
-                state.liquidityTab = k;
-                drawPanel();
+    if (lqTabs.length) {
+      // Sticky liquidity tabs
+      panel.appendChild(
+        el(
+          "div",
+          { class: "lq-tabs", "data-guide-target": "lq-tabs" },
+          ...lqTabs.map(([k, lbl]) =>
+            el(
+              "button",
+              {
+                type: "button",
+                "aria-pressed": state.liquidityTab === k ? "true" : "false",
+                onclick: () => activateTab(k),
               },
-            },
-            lbl,
+              lbl,
+            ),
           ),
         ),
-      ),
-    );
+      );
+    }
 
-    if (state.liquidityTab === "forward" && weeks.length > 0) {
-      const selIdx = Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx));
+    const selIdx = Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx));
+    if (state.liquidityTab === "forward") {
       const w = weeks[selIdx];
+      const dates = [w.start_date, w.end_date].filter(Boolean).join(" – ");
       const scKey = state.liquidityScenario;
       const scName = scKey === "tight" ? pick("偏紧", "Tight") : scKey === "loose" ? pick("偏松", "Loose") : pick("基准", "Base");
       const scVal = scKey === "tight" ? w.tight_b : scKey === "loose" ? w.loose_b : w.base_b;
@@ -457,7 +470,7 @@ export async function renderLiquidityView(root, gen) {
         el(
           "section",
           { class: "lq-panel lw-panel", "data-guide-target": "lq-forward" },
-          el("h2", {}, pick("未来八周 · 财政对准备金的影响", "8-Week Treasury Impact on Bank Reserves")),
+          el("h2", {}, pick(`未来 ${weeks.length} 周 · 财政对准备金的影响`, `${weeks.length}-Week Treasury Impact on Bank Reserves`)),
           el(
             "div",
             { class: "lq-buttons" },
@@ -504,7 +517,7 @@ export async function renderLiquidityView(root, gen) {
           el(
             "div",
             { class: "lw-read" },
-            el("strong", {}, `${w.week}（${w.start_date} – ${w.end_date}）· ${scName}`),
+            el("strong", {}, `${w.week}${dates ? `（${dates}）` : ""} · ${scName}`),
             el(
               "p",
               {},
@@ -520,8 +533,7 @@ export async function renderLiquidityView(root, gen) {
       );
 
       // Interactive client-side Reserve Scenario Calculator (persisted in state across redraws/locale switches)
-      const targets = anchors.targets || [];
-      if (targets.length > 0 && Number.isFinite(anchors.tga_start_b)) {
+      if (hasCalculator) {
         const goalSel = el(
           "select",
           {},
@@ -572,7 +584,7 @@ export async function renderLiquidityView(root, gen) {
       panel.appendChild(
         el(
           "section",
-          { class: "lq-panel" },
+          { class: "lq-panel", "data-guide-target": "lq-balance" },
           el("h2", {}, pick("美联储 H.4.1 资产负债表与准备金拆解", "Fed H.4.1 Balance Sheet & Reserves")),
           el(
             "table",
@@ -594,7 +606,7 @@ export async function renderLiquidityView(root, gen) {
       panel.appendChild(
         el(
           "section",
-          { class: "lq-panel" },
+          { class: "lq-panel", "data-guide-target": "lq-rules" },
           el("h2", {}, pick("流动性预警规则", "Liquidity Monitoring Rules")),
           el(
             "div",
@@ -617,8 +629,10 @@ export async function renderLiquidityView(root, gen) {
       cardId: "guide-liquidity",
       labelZh: "流动性引导",
       labelEn: "Liquidity Guide",
+      activeTab: state.liquidityTab,
+      activateTab,
       steps: [
-        {
+        hasSummary && {
           nameZh: "核心缓冲",
           nameEn: "Buffers",
           target: "lq-overview",
@@ -631,50 +645,61 @@ export async function renderLiquidityView(root, gen) {
           whyZh: "银行准备金是风险资产估值的底层美元水龙头，缓冲垫变薄时日历上的缴税周更容易引发短线抽水。",
           whyEn: "Bank reserves underpin market liquidity; thin RRP cushions make tax and auction weeks bite harder.",
         },
-        {
-          nameZh: "八周前瞻",
-          nameEn: "8W Chart",
+        weeks.length > 0 && {
+          nameZh: "资金前瞻",
+          nameEn: `${weeks.length}W Chart`,
+          tab: "forward",
           target: "lq-forward",
-          titleZh: "点选 W1–W8 柱子与情景，定位最强抽水与释放周",
-          titleEn: "Click W1–W8 bars & scenarios to spot drain vs release weeks",
+          titleZh: "点选各周柱子与情景，定位最强回笼与释放周",
+          titleEn: "Select a week and scenario to compare drains and releases",
           lookZh: "绿色柱为财政净释放（准备金增加），红色柱为回笼（抽水），竖须为偏紧至偏松区间，琥珀折线为累计净影响；点击任意一周查看税支与债务拆解。",
           lookEn: "Green bars = reserve release, red = drain, whiskers = tight-to-loose range, amber line = cumulative impact. Click any week for details.",
-          readZh: weeks.length
-            ? `已载入未来 ${weeks.length} 周路径，当前选中 ${weeks[Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx))]?.week || "W1"}。`
-            : "暂无前瞻周序列。",
-          readEn: weeks.length
-            ? `${weeks.length}-week forward path loaded; selected ${weeks[Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx))]?.week || "W1"}.`
-            : "No forward weekly schedule loaded.",
+          readZh: `已载入未来 ${weeks.length} 周路径，当前选中 ${weeks[selIdx].week}。`,
+          readEn: `${weeks.length}-week forward path loaded. Selected ${weeks[selIdx].week}.`,
           whyZh: "提前 2–6 周看到税期回笼或月初大额支出释放，有助于安排加减仓节奏。",
           whyEn: "Seeing tax drains and start-of-month disbursements weeks ahead helps pace entries and risk trims.",
         },
-        {
+        hasCalculator && {
           nameZh: "试算器",
           nameEn: "Calculator",
-          target: state.liquidityTab === "forward" ? "lq-calc" : "lq-tabs",
+          tab: "forward",
+          target: "lq-calc",
           titleZh: "用准备金试算器测算 TGA 目标变化冲击",
           titleEn: "Stress-test reserve shifts with the TGA calculator",
           lookZh: "基于联储资产负债表恒等式 Δ准备金 = Δ联储总资产 − ΔTGA − Δ其他负债，自由调整 TGA 目标与缩表幅度即时测算净变化。",
           lookEn: "Uses ΔReserves = ΔFedAssets − ΔTGA − ΔOtherLiabilities to test custom TGA targets and runoff assumptions live.",
-          readZh: anchors.tga_start_b != null ? `当前试算起点 TGA 为 $${fmtNum(anchors.tga_start_b, 1)}B。` : "可在「资金前瞻」标签使用试算器。",
-          readEn: anchors.tga_start_b != null ? `Calculator baseline TGA is $${fmtNum(anchors.tga_start_b, 1)}B.` : "Open the 8W Forward tab to use the calculator.",
+          readZh: `当前试算起点 TGA 为 $${fmtNum(anchors.tga_start_b, 1)}B。`,
+          readEn: `Calculator baseline TGA is $${fmtNum(anchors.tga_start_b, 1)}B.`,
           whyZh: "把宏观叙事落到可复算的恒等式上，避免凭感觉猜流动性松紧。",
           whyEn: "Grounding liquidity narratives in the accounting identity replaces guesswork with verifiable math.",
         },
-        {
-          nameZh: "账表规则",
-          nameEn: "H.4.1 & Rules",
-          target: "lq-tabs",
-          titleZh: "切换「资金面与准备金」和「规则提醒」核对底层科目",
-          titleEn: "Switch tabs for Fed H.4.1 balance sheet & rule alerts",
-          lookZh: "上方三个标签分别对应八周前瞻、美联储 H.4.1 周度科目变动表以及流动性阈值预警规则。",
-          lookEn: "Use the sticky tabs to switch between the 8-week chart, Fed H.4.1 weekly balance sheet deltas, and threshold alerts.",
-          readZh: `H.4.1 科目 ${balance.length} 项，预警规则 ${rules.length} 条。`,
-          readEn: `${balance.length} H.4.1 items and ${rules.length} monitoring rules loaded.`,
+        balance.length > 0 && {
+          nameZh: "资产负债表",
+          nameEn: "Balance",
+          tab: "balance",
+          target: "lq-balance",
+          titleZh: "核对美联储 H.4.1 各科目的周度变化",
+          titleEn: "Review weekly changes in the Fed balance sheet",
+          lookZh: "比较各科目的余额与周变动，找出影响准备金的主要因素。",
+          lookEn: "Compare levels and weekly changes to identify the main drivers of reserve balances.",
+          readZh: `已载入 ${balance.length} 项 H.4.1 科目。`,
+          readEn: `${balance.length} H.4.1 items loaded.`,
           whyZh: "周度 H.4.1 能验证前瞻模型是否兑现，并及时发现准备金超预期下滑。",
           whyEn: "Weekly H.4.1 releases verify whether projected drains materialized into bank reserves.",
         },
-      ],
+        rules.length > 0 && {
+          nameZh: "规则提醒",
+          nameEn: "Rules",
+          tab: "rules",
+          target: "lq-rules",
+          titleZh: "核对流动性预警规则",
+          titleEn: "Review liquidity alerts",
+          lookZh: "逐条核对规则的状态、当前读数与说明，确认哪些指标需要跟踪。",
+          lookEn: "Check each rule’s status, reading and explanation to see which indicators need attention.",
+          readZh: `已载入 ${rules.length} 条规则。`,
+          readEn: `${rules.length} monitoring rules loaded.`,
+        },
+      ].filter(Boolean),
     });
 
     root.replaceChildren(pageBar(tr("nav_liquidity")), guidedLq);
@@ -949,7 +974,7 @@ export async function renderLiveView(root, gen) {
   const STANCE = {
     hawkish: { zh: "偏鹰", en: "Hawkish", cls: "is-hawk" },
     dovish: { zh: "偏鸽", en: "Dovish", cls: "is-dove" },
-    two_sided: { zh: "双向对冲", en: "Two-Sided", cls: "is-two" },
+    two_sided: { zh: "双向", en: "Two-Sided", cls: "is-two" },
     neutral: { zh: "中性", en: "Neutral", cls: "is-neutral" },
   };
   const TOPICS = {
@@ -961,10 +986,42 @@ export async function renderLiveView(root, gen) {
   };
   const fmtOffset = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
+  function filterGroup(key, label, options) {
+    return el(
+      "div",
+      { class: "macro-filters", role: "group", "aria-label": label },
+      ...Object.entries(options).map(([value, labels]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            "aria-pressed": String(state[key] === value),
+            onclick: () => {
+              state[key] = value;
+              drawLive();
+            },
+          },
+          pick(labels.zh, labels.en),
+        ),
+      ),
+    );
+  }
+
+  function sessionCard(title, note) {
+    if (!note) return null;
+    const zh = note.zh || note.text_zh || note.summary_zh;
+    const en = note.en || note.text_en || note.summary_en;
+    const text = typeof note === "string" ? note : pick(zh || en, en || zh);
+    return text ? el("section", { class: "card card-pad live-note" }, el("h2", {}, title), el("p", {}, text)) : null;
+  }
+
   const drawLive = () => {
     const sess = sessions[state.liveSessionIdx] || sessions[0];
     const stats = sess.stats || {};
-    const signals = (sess.signals || []).filter((s) => state.liveTopic === "all" || s.topic === state.liveTopic);
+    const signals = (sess.signals || []).filter((s) =>
+      (state.liveTopic === "all" || s.topic === state.liveTopic) &&
+      (state.liveStance === "all" || s.stance === state.liveStance),
+    );
     const segments = sess.segments || [];
 
     const enChk = el("input", {
@@ -1032,6 +1089,9 @@ export async function renderLiveView(root, gen) {
       ),
     );
 
+    const baseline = sessionCard(pick("14:00 书面声明基线", "14:00 Written Statement Baseline"), sess.statement_baseline);
+    if (baseline) page.appendChild(baseline);
+
     // Policy signals panel
     page.appendChild(
       el(
@@ -1041,25 +1101,17 @@ export async function renderLiveView(root, gen) {
           "div",
           { class: "oss-toolbar" },
           el("h2", {}, pick("关键政策信号流", "Policy Signal Feed")),
-          el(
-            "div",
-            { class: "macro-filters" },
-            ...Object.entries(TOPICS).map(([k, labels]) =>
-              el(
-                "button",
-                {
-                  type: "button",
-                  "aria-pressed": state.liveTopic === k ? "true" : "false",
-                  onclick: () => {
-                    state.liveTopic = k;
-                    drawLive();
-                  },
-                },
-                pick(labels.zh, labels.en),
-              ),
-            ),
-          ),
+          filterGroup("liveTopic", pick("主题", "Topic"), TOPICS),
+          filterGroup("liveStance", pick("立场", "Stance"), {
+            all: { zh: "全部立场", en: "All Stances" },
+            hawkish: STANCE.hawkish,
+            dovish: STANCE.dovish,
+            two_sided: STANCE.two_sided,
+          }),
         ),
+        signals.length === 0
+          ? el("p", { class: "caption", role: "status" }, pick("当前主题和立场下暂无匹配的信号。", "No signals match this topic and stance."))
+          : null,
         ...signals.map((sig) => {
           const st = STANCE[sig.stance] || STANCE.neutral;
           const tp = TOPICS[sig.topic] || { zh: sig.topic, en: sig.topic };
@@ -1080,6 +1132,9 @@ export async function renderLiveView(root, gen) {
         }),
       ),
     );
+
+    const recap = sessionCard(pick("会后总评", "Post-Meeting Recap"), sess.recap);
+    if (recap) page.appendChild(recap);
 
     // Bilingual transcript stream
     page.appendChild(
@@ -1131,10 +1186,10 @@ export async function renderLiveView(root, gen) {
           target: "lv-signals",
           titleZh: "按利率、通胀、就业与缩表主题拆看增量表态",
           titleEn: "Filter policy signals by rates, inflation, labor & balance sheet",
-          lookZh: "每条卡片标出立场分值、相对书面声明的 Δ 变化以及英文原话引用，点击主题标签可只看你最关心的一条线。",
-          lookEn: "Each card highlights stance score, Δ versus the written statement, and exact English quote; filter by topic above.",
-          readZh: `当前主题下共 ${signals.length} 条政策信号卡片。`,
-          readEn: `${signals.length} policy signal cards shown under active topic filter.`,
+          lookZh: "按主题和立场筛选信号，对照书面声明和英文原话，查看发布会上的措辞变化。",
+          lookEn: "Filter by topic and stance. Compare each quote with the written statement to see what changed.",
+          readZh: `当前筛选条件下共 ${signals.length} 条政策信号。`,
+          readEn: `${signals.length} policy signals match the current filters.`,
           whyZh: "市场真正在意的是问答环节相对 14:00 书面声明的“增量变化（Δ）”。",
           whyEn: "Markets reprice on incremental deltas between Q&A remarks and the 2:00 PM written statement.",
         },

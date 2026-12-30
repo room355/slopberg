@@ -325,6 +325,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
   );
 
   // Holdings table with inline SVG valuation band
+  const personal = doc.privacy_mode === "personal";
   page.appendChild(
     el(
       "section",
@@ -351,8 +352,13 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
               el("th", {}, pick("资产类别", "Asset Class")),
               el("th", {}, pick("权重", "Weight")),
               el("th", {}, pick("现价", "Price")),
-              el("th", {}, pick("市值", "Market Value")),
-              el("th", {}, pick("未实现盈亏", "Unrealized P&L")),
+              personal && [
+                el("th", {}, pick("数量", "Qty")),
+                el("th", {}, pick("持仓均价", "Avg Cost")),
+                el("th", {}, pick("持仓成本", "Cost Basis")),
+                el("th", {}, pick("市值", "Market Value")),
+                el("th", {}, pick("未实现盈亏", "Unrealized P&L")),
+              ],
               el("th", {}, pick("估值区间", "Valuation Band")),
             ),
           ),
@@ -385,8 +391,13 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
                 el("td", {}, labelAsset(p.asset_class)),
                 el("td", {}, fmtPct(p.weight, false, 1)),
                 el("td", {}, fmtNum(barClose, 2)),
-                el("td", {}, fmtMoney(p.market_value, ov.currency)),
-                el("td", { class: pnlCls }, fmtMoney(p.unrealized_pnl, ov.currency)),
+                personal && [
+                  el("td", {}, fmtNum(p.quantity, 4)),
+                  el("td", {}, fmtMoney(p.average_cost, ov.currency)),
+                  el("td", {}, fmtMoney(p.cost_basis, ov.currency)),
+                  el("td", {}, fmtMoney(p.market_value, ov.currency)),
+                  el("td", { class: pnlCls }, fmtMoney(p.unrealized_pnl, ov.currency)),
+                ],
                 el(
                   "td",
                   {},

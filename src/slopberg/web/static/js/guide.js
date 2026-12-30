@@ -83,7 +83,7 @@ export function createGuideTrigger(cardId) {
 /**
  * Wraps a section workspace with Slopberg's sticky right-hand spotlight walkthrough tour
  * (powered by `guide.css` `.lg-layout`, `.lg-workspace`, `.lg-highlight`, `[data-guide-card]`).
- * Pure DOM — zero `innerHTML`, zero inline `style=` (100% CSP strict safe).
+ * For tabbed workspaces, activateTab redraws the view using the same storage key.
  */
 export function wrapWithGuide(
   workspaceNode,
@@ -93,6 +93,8 @@ export function wrapWithGuide(
     labelZh = "页面引导",
     labelEn = "Section Guide",
     steps = [],
+    activeTab = null,
+    activateTab = null,
   },
 ) {
   if (!steps.length) return workspaceNode;
@@ -134,6 +136,10 @@ export function wrapWithGuide(
     }
   }
 
+  function scrollToTarget(node) {
+    node?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }
+
   function applyHighlight(step, shouldScroll = true) {
     clearHighlight();
     if (!open || folded || !step?.target) return;
@@ -141,9 +147,7 @@ export function wrapWithGuide(
     if (node) {
       node.classList.add("lg-highlight");
       highlightedEl = node;
-      if (shouldScroll && typeof node.scrollIntoView === "function") {
-        node.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
+      if (shouldScroll) scrollToTarget(node);
     }
   }
 
@@ -185,7 +189,8 @@ export function wrapWithGuide(
           type: "button",
           "aria-expanded": String(!folded),
           onclick: () => {
-            folded = !folded;
+            if (folded) return goTo(idx);
+            folded = true;
             writeProgress(storageKey, { step: idx, open, folded, hasSaved: true });
             renderCard(false);
           },
@@ -291,24 +296,27 @@ export function wrapWithGuide(
   function goTo(nextIdx) {
     if (nextIdx < 0 || nextIdx >= steps.length) return;
     idx = nextIdx;
+    open = true;
     folded = false;
     hasSaved = true;
-    writeProgress(storageKey, { step: idx, open, folded, hasSaved: true });
+    writeProgress(storageKey, { step: idx, open, folded, hasSaved });
+    // Only user navigation switches tabs. A redraw restores the card without switching again.
+    const tab = steps[idx].tab;
+    if (activateTab && tab && tab !== activeTab) {
+      const mount = layout.parentElement;
+      activateTab(tab);
+      scrollToTarget(mount?.querySelector(".lg-highlight"));
+      return;
+    }
     renderCard(true);
   }
 
   trigger.addEventListener(
     "click",
     () => {
-      if (open && !folded) {
-        open = false;
-        writeProgress(storageKey, { step: idx, open: false, folded: false, hasSaved: true });
-      } else {
-        open = true;
-        folded = false;
-        hasSaved = true;
-        writeProgress(storageKey, { step: idx, open: true, folded: false, hasSaved: true });
-      }
+      if (!open || folded) return goTo(idx);
+      open = false;
+      writeProgress(storageKey, { step: idx, open: false, folded: false, hasSaved: true });
       renderCard(true);
     },
     { signal },

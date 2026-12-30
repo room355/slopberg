@@ -40,13 +40,13 @@ from .contracts import (
 )
 from .registry import EngineRegistry
 
-_TIER_ORDER = {
+_TIER_ORDER: dict[str, int] = {
     ActionTier.ACTIONABLE: 0,
     ActionTier.WATCH: 1,
     ActionTier.QUIET: 2,
 }
 
-_COVERAGE_ORDER = {
+_COVERAGE_ORDER: dict[str, int] = {
     Coverage.COMPLETE: 0,
     Coverage.PARTIAL: 1,
     Coverage.UNAVAILABLE: 2,
@@ -54,20 +54,44 @@ _COVERAGE_ORDER = {
 }
 
 
+def evaluation_sort_key(
+    *,
+    action_tier: str,
+    has_blocking_veto: bool,
+    coverage: str,
+    severity_rank: int,
+    tie_break: float,
+    symbol: str,
+    side: str,
+    driver_id: str,
+) -> tuple[int, bool, int, int, float, str, str, str]:
+    """Shared ordering for engine evaluations and merged, serialized scan batches."""
+    return (
+        _TIER_ORDER.get(action_tier, len(_TIER_ORDER)),
+        action_tier == ActionTier.ACTIONABLE and has_blocking_veto,
+        _COVERAGE_ORDER.get(coverage, len(_COVERAGE_ORDER)),
+        -severity_rank,
+        -tie_break,
+        symbol,
+        side,
+        driver_id,
+    )
+
+
 def rank_evaluations(evaluations: Iterable[SignalEvaluation]) -> tuple[SignalEvaluation, ...]:
     """Strategy-agnostic ranking: unvetoed actionable > veto-blocked actionable > watch > quiet."""
     return tuple(
         sorted(
             evaluations,
-            key=lambda ev: (
-                _TIER_ORDER[ev.action_tier],
-                1 if (ev.action_tier is ActionTier.ACTIONABLE and ev.has_blocking_veto) else 0,
-                _COVERAGE_ORDER[ev.coverage],
-                -ev.severity_rank,
-                -ev.tie_break,
-                ev.symbol,
-                ev.side.value,
-                ev.driver_id,
+            key=lambda ev: evaluation_sort_key(
+                action_tier=ev.action_tier,
+                has_blocking_veto=ev.has_blocking_veto,
+                coverage=ev.coverage,
+                severity_rank=ev.severity_rank,
+                tie_break=ev.tie_break,
+                symbol=ev.symbol,
+                side=ev.side.value,
+                driver_id=ev.driver_id,
             ),
         )
     )

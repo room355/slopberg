@@ -232,6 +232,11 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
   const evals = sigs.evaluations || [];
   const comparisons = sigs.comparisons || {};
 
+  const activateTab = (key) => {
+    state.companyTab = key;
+    drawCompany();
+  };
+
   // Instrument switcher bar
   const drawCompany = () => {
     const symSel = el(
@@ -315,8 +320,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
             "aria-current": state.companyTab === key ? "page" : null,
             onclick: (e) => {
               e.preventDefault();
-              state.companyTab = key;
-              drawCompany();
+              activateTab(key);
             },
           },
           label,
@@ -541,10 +545,13 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       cardId: "guide-company",
       labelZh: "公司研究引导",
       labelEn: "Company Guide",
+      activeTab: state.companyTab,
+      activateTab,
       steps: [
         {
           nameZh: "标的概览",
           nameEn: "Header",
+          tab: "overview",
           target: "co-header",
           titleZh: "核对标的分类、最新收盘与当前持仓",
           titleEn: "Check asset classification, close price & position",
@@ -558,6 +565,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
         {
           nameZh: "K 线结构",
           nameEn: "K-Line",
+          tab: "kline",
           target: "co-kline",
           titleZh: "观察日线 K 线与 SMA20/50/200 均线排列",
           titleEn: "Inspect OHLCV candlesticks and SMA20/50/200",
@@ -571,6 +579,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
         {
           nameZh: "动态信号",
           nameEn: "Signals",
+          tab: "overview",
           target: "co-signals",
           titleZh: "交叉核对主引擎与影子引擎的买卖评估",
           titleEn: "Review primary and shadow buy/trim signal evaluations",
@@ -582,17 +591,28 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
           whyEn: "Reading deterministic signals alongside price structure and fundamentals prevents emotional chasing.",
         },
         {
-          nameZh: "财报会议",
+          nameZh: "财报",
           nameEn: "Filings",
-          target: state.companyTab === "calls" ? "co-calls" : "co-fundamentals",
-          titleZh: "用申报日 PIT 财务与电话会关键词检索验证论点",
-          titleEn: "Verify thesis via PIT filings and transcript keyword search",
-          lookZh: "财务表按 SEC 实际申报日过滤；电话会检索支持对过去 4 季逐字稿直接搜关键词（如 margin / guidance / capex）。",
-          lookEn: "Fundamentals are strictly filing-date causal; search earnings call transcripts across 4 quarters for keywords like margin or guidance.",
-          readZh: `已加载 ${fundamentals.length} 期财务快照，覆盖 ${(calls.quarters || []).length} 季财报会议。`,
-          readEn: `${fundamentals.length} filing periods loaded across ${(calls.quarters || []).length} call quarters.`,
-          whyZh: "营收与自由现金流增速决定护城河是否完好，管理层原话能帮你识别指引变化与隐性风险。",
-          whyEn: "Revenue and FCF growth test moat durability, while verbatim management quotes catch guidance shifts early.",
+          tab: "fundamentals",
+          target: "co-fundamentals",
+          titleZh: "核对当时已披露的财务数据",
+          titleEn: "Review filings available as of the selected date",
+          lookZh: "财务表按实际申报日过滤。对比不同报告期的营收与自由现金流增速。",
+          lookEn: "The table uses actual filing dates. Compare revenue and free cash flow growth across reporting periods.",
+          readZh: `已载入 ${fundamentals.length} 期财务数据。`,
+          readEn: `${fundamentals.length} reporting periods loaded.`,
+        },
+        {
+          nameZh: "电话会",
+          nameEn: "Calls",
+          tab: "calls",
+          target: "co-calls",
+          titleZh: "检索财报电话会原文",
+          titleEn: "Search earnings call transcripts",
+          lookZh: "输入 margin、guidance 或 capex 等关键词，对比管理层在各季度的表述。",
+          lookEn: "Search for margin, guidance or capex and compare management’s comments across quarters.",
+          readZh: `覆盖 ${(calls.quarters || []).length} 季财报电话会。`,
+          readEn: `${(calls.quarters || []).length} quarters of earnings calls loaded.`,
         },
       ],
     });

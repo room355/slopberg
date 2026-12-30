@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from datetime import date, datetime, time, timezone
 from functools import lru_cache
 from math import isfinite
@@ -331,7 +331,9 @@ class PortfolioHistoryPoint:
     daily_return_pct: float
     cumulative_return_pct: float
     benchmark_symbol: str
-    benchmark_cumulative_return_pct: float
+    # Keep drawdown required without silently swapping two positional percentages.
+    _: KW_ONLY
+    benchmark_cumulative_return_pct: float | None = None
     drawdown_pct: float
     total_value: float | None = None
 
@@ -339,13 +341,9 @@ class PortfolioHistoryPoint:
         object.__setattr__(self, "as_of", parse_iso_date(self.as_of))
         object.__setattr__(self, "known_at", parse_instant(self.known_at))
         _require_finite("nav_index", self.nav_index, required=True, positive=True)
-        for field_name in (
-            "daily_return_pct",
-            "cumulative_return_pct",
-            "benchmark_cumulative_return_pct",
-            "drawdown_pct",
-        ):
+        for field_name in ("daily_return_pct", "cumulative_return_pct", "drawdown_pct"):
             _require_finite(field_name, getattr(self, field_name), required=True)
+        _require_finite("benchmark_cumulative_return_pct", self.benchmark_cumulative_return_pct, required=False)
         _require_finite("total_value", self.total_value, positive=True)
 
     def redact(self, mode: PrivacyMode | str) -> PortfolioHistoryPoint | None:

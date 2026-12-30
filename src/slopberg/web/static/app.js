@@ -1,9 +1,10 @@
 import {
   MCP_CLI_EXAMPLES,
+  MCP_PROMPTS,
   closeSheet,
+  copyText,
   el,
   fetchJson,
-  notice,
   onboardingBanner,
   openSheet,
   pick,
@@ -112,23 +113,35 @@ function highlightNav(pageKey) {
   }
 }
 
+function copyControl(text, label) {
+  // Keep feedback inside the modal so it remains visible while the page is inert.
+  const status = el("span", { class: "caption", role: "status" });
+  const onclick = () => copyText(text, message => { status.textContent = message; });
+  return el(
+    "div",
+    { class: "mcp-copy" },
+    el("button", { type: "button", class: "btn btn-small", onclick }, label),
+    status,
+  );
+}
+
+function mcpPrompts(name, heading) {
+  const prompts = MCP_PROMPTS[name];
+  if (!prompts?.length) return null;
+  return el(
+    "section",
+    { class: "mcp-block" },
+    el("h3", {}, heading),
+    ...prompts.map(({ zh, en }) => {
+      const text = pick(zh, en);
+      return el("div", { class: "mcp-prompt" }, el("code", {}, text), copyControl(text, pick("复制", "Copy")));
+    }),
+  );
+}
+
 function openMcpToolSheet(spec) {
   const sampleArgs = MCP_CLI_EXAMPLES[spec.name] || {};
   const cliCmd = `slopberg mcp --call ${spec.name} --args '${JSON.stringify(sampleArgs)}'`;
-  const copyBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "btn",
-      onclick: async () => {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(cliCmd);
-          notice(tr("copied"));
-        }
-      },
-    },
-    tr("copy_cmd"),
-  );
   openSheet(
     spec.name,
     el(
@@ -136,7 +149,8 @@ function openMcpToolSheet(spec) {
       { class: "mcp-sheet" },
       el("div", { class: "mcp-meta" }, el("span", { class: "oss-pill mcp-ro" }, "READ-ONLY"), el("span", { class: "oss-pill" }, `privacy: ${state.meta?.privacy_mode || "research"}`)),
       el("p", { class: "mcp-summary" }, spec.description || ""),
-      el("div", {}, el("h3", {}, pick("CLI 单次调用示例", "CLI Invocation Example")), el("pre", { class: "oss-code" }, cliCmd), copyBtn),
+      mcpPrompts(spec.name, pick("提问示例", "Example prompts")),
+      el("div", {}, el("h3", {}, pick("CLI 单次调用示例", "CLI Invocation Example")), el("pre", { class: "oss-code" }, cliCmd), copyControl(cliCmd, tr("copy_cmd"))),
       el("div", {}, el("h3", {}, "Input Schema"), el("pre", { class: "oss-code" }, JSON.stringify(spec.inputSchema || {}, null, 2))),
       el("div", {}, el("h3", {}, "Output Schema"), el("pre", { class: "oss-code" }, JSON.stringify(spec.outputSchema || {}, null, 2))),
     ),
@@ -164,6 +178,8 @@ function openMcpGuideSheet() {
       el("p", {}, pick("Slopberg 内置零依赖 MCP 2025-06-18 只读服务端，可直接接入 Claude Desktop、Cursor、Antigravity 等客户端：", "Add Slopberg's zero-dependency MCP 2025-06-18 stdio server to any compatible client:")),
       el("pre", { class: "oss-code" }, snippet),
       el("p", { class: "caption" }, pick("也可在终端运行 slopberg mcp --list-tools 查看完整 8 工具 Schema。", "Or run `slopberg mcp --list-tools` to inspect all 8 tool schemas.")),
+      el("h2", {}, pick("提问示例", "Example prompts")),
+      ...state.tools.map(spec => mcpPrompts(spec.name, spec.name)),
     ),
   );
 }

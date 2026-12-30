@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 from io import BytesIO
 import json
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
 import tempfile
 import threading
 import tomllib
@@ -15,7 +18,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from slopberg.core.config import SlopbergConfig
-from slopberg.core.pit import Bar, close_cutoff
+from slopberg.core.pit import Bar, MarketRiskSnapshot, close_cutoff
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import TOOL_SPECS, McpContext
 from slopberg.providers.demo import DemoProvider
@@ -184,6 +187,37 @@ class TestWebTerminal(unittest.TestCase):
         self.assertEqual(st_ptx, 200)
         self.assertGreater(len(json.loads(b_ptx)["data"]["transactions"]), 0)
 
+    def test_terminal_holdings_fields_follow_privacy_mode(self) -> None:
+        for mode in (PrivacyMode.PERSONAL, PrivacyMode.ANALYTICS):
+            status, _, body = self._make_app(mode).dispatch("GET", "/api/terminal/portfolio")
+            self.assertEqual(status, 200)
+            positions = json.loads(body)["overview"]["positions"]
+            self.assertTrue(positions)
+            for position in positions:
+                for field in ("quantity", "average_cost", "cost_basis"):
+                    with self.subTest(mode=mode, symbol=position["symbol"], field=field):
+                        if mode is PrivacyMode.PERSONAL:
+                            self.assertGreater(position[field], 0)
+                        else:
+                            self.assertIsNone(position.get(field))
+
+    def test_terminal_browser_interactions(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js unavailable for DOM interaction tests")
+        # Older Node versions need explicit ES module mode for the browser's .js files.
+        version = subprocess.check_output([node, "--version"], text=True, timeout=5)
+        major, minor = map(int, version.lstrip("v").split(".")[:2])
+        if (major, minor) < (20, 10):
+            self.skipTest("DOM interaction tests require Node.js 20.10 or newer")
+        flags = ["--experimental-default-type=module"] if (major, minor) < (22, 7) else []
+        script = Path(__file__).with_suffix(".mjs")
+        result = subprocess.run(
+            [node, *flags, str(script)], input=json.dumps([spec["name"] for spec in TOOL_SPECS]),
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_terminal_eight_panel_routes_and_privacy_isolation(self) -> None:
         # Portfolio & Trades enforce 3-tier privacy cleanly
         app_r = self._make_app(PrivacyMode.RESEARCH)
@@ -269,6 +303,9 @@ class TestWebTerminal(unittest.TestCase):
         lv = json.loads(b_lv)
         self.assertEqual(len(lv["sessions"]), 1)
         self.assertGreater(len(lv["sessions"][0]["signals"]), 0)
+        for key in ("statement_baseline", "recap"):
+            for language in ("zh", "en"):
+                self.assertTrue(lv["sessions"][0][key][language])
 
         # Malformed as_of rejected consistently with HTTP 400 across all terminal routes
         for route in (
@@ -279,6 +316,34 @@ class TestWebTerminal(unittest.TestCase):
         ):
             st_bad, _, _ = app_r.dispatch("GET", route)
             self.assertEqual(st_bad, 400, f"Expected 400 for {route}")
+
+    def test_live_cards_are_allowlisted_and_obey_their_release_time(self) -> None:
+        baseline = {"zh": "利率不变", "en": "Rates unchanged"}
+        recap = {"zh": "强调耐心", "en": "Patience emphasized", "known_at": "2026-01-07T22:00:00Z"}
+        sessions = [
+            {
+                "started_at": "2026-01-07T19:30:00Z",
+                "statement_baseline": {**baseline, "extra": "hidden"},
+                "recap": recap,
+            },
+            {"started_at": "2026-01-06", "statement_baseline": "  Hold  ", "recap": {"en": ["invalid"]}},
+            {"started_at": "2026-01-09", "recap": "Future session"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "live_sessions.json").write_text(json.dumps({"sessions": sessions}), encoding="utf-8")
+            app = WebApp(McpContext.build(
+                config=SlopbergConfig(), provider=LocalCompositeProvider(data_dir=root),
+                registry=EngineRegistry.discover(include_entry_points=False),
+            ))
+            for day in ("2026-01-07", "2026-01-08"):
+                status, _, raw = app.dispatch("GET", f"/api/terminal/live?as_of={day}")
+                self.assertEqual(status, 200)
+                current, previous = json.loads(raw)["sessions"]
+                self.assertEqual(current["statement_baseline"], baseline)
+                self.assertEqual(current.get("recap"), recap if day == "2026-01-08" else None)
+                self.assertEqual(previous["statement_baseline"], "Hold")
+                self.assertIsNone(previous.get("recap"))
 
     def test_local_provider_never_fabricates_demo_numbers_and_rejects_nan_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -480,6 +545,15 @@ class TestWebTerminal(unittest.TestCase):
                         Bar(date=date(2026, 1, 6), open=100.0, high=102.0, low=99.0, close=101.0, volume=1000, close_at=close_cutoff(date(2026, 1, 6))),
                     ],
                 )
+            # Only the second batch has a bearish crossover on the final day.
+            end = date(2026, 1, 6)
+            days = [end - timedelta(days=i) for i in reversed(range(300))]
+            bars = []
+            for day in days:
+                if day.weekday() < 5:
+                    price = 90.0 if day == end else 100.0
+                    bars.append(Bar(day, price, price, price, price, 1000, close_cutoff(day)))
+            save_bars_json(prices_dir / "S25.json", bars)
             for j in range(180):
                 rows.append(f"2026-01-06,S00,buy,1,101.0,1.0,USD,extra-{j}")
             (data_dir / "trades.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -492,11 +566,15 @@ class TestWebTerminal(unittest.TestCase):
             app_big = WebApp(ctx_big)
 
             # 26 holdings must NOT fail MCP's 25-symbol scan limit
-            st_pf_big, _, b_pf_big = app_big.dispatch("GET", "/api/terminal/portfolio")
+            st_pf_big, _, b_pf_big = app_big.dispatch("GET", "/api/terminal/portfolio?engine_id=ma-trend-v1")
             self.assertEqual(st_pf_big, 200)
             pf_big = json.loads(b_pf_big)
             self.assertEqual(len(pf_big["overview"]["positions"]), 26)
             self.assertEqual(len(pf_big["risk_review"]["evaluations"]), 26)
+            self.assertEqual(pf_big["overview"]["positions"][-1]["symbol"], "S25")
+            ranked = pf_big["risk_review"]["evaluations"]
+            self.assertEqual(ranked[0]["action_tier"], "actionable")
+            self.assertEqual([ev["symbol"] for ev in ranked], ["S25", *[f"S{i:02d}" for i in range(25)]])
 
             # 206 trades must ALL be aggregated (not truncated at 200)
             st_tr_big, _, b_tr_big = app_big.dispatch("GET", "/api/terminal/trades")
@@ -505,6 +583,125 @@ class TestWebTerminal(unittest.TestCase):
             self.assertEqual(tr_big["summary"]["transaction_count"], 206)
             self.assertAlmostEqual(tr_big["summary"]["total_fees"], 206.0, places=2)
             self.assertEqual(len(tr_big["transactions"]), 206)
+
+    def test_macro_derives_cpi_from_visible_exact_month_pairs_until_direct_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            macro = Path(tmp) / "macro"
+            macro.mkdir()
+            # CPI must still be loaded when earlier alphabetical series fill the chart budget.
+            for i in range(16):
+                (macro / f"A{i}.json").write_text('[{"observation_date":"2024-01-01","value":1}]')
+            index = [
+                {"observation_date": f"{year}-{month:02d}-01", "value": 100}
+                for year in (2021, 2022, 2023)
+                for month in range(1, 13)
+            ]
+            index.extend([
+                {"observation_date": "2024-01-01", "value": 200},
+                # February is missing and March has a zero base.
+                {"observation_date": "2024-03-01", "value": 0},
+                {"observation_date": "2024-04-01", "value": 300, "known_at": "2025-05-20T13:00:00Z"},
+                {"observation_date": "2024-05-01", "value": 100},
+                {"observation_date": "2025-01-01", "value": 205},
+                {"observation_date": "2025-02-01", "value": 206},
+                {"observation_date": "2025-03-01", "value": 207},
+                {"observation_date": "2025-04-01", "value": 310},
+                {"observation_date": "2025-05-01", "value": 104, "known_at": "2025-06-05T13:00:00Z"},
+            ])
+            (macro / "CPIAUCSL.json").write_text(json.dumps(index))
+            (macro / "CPI_YOY.json").write_text(json.dumps([
+                {"observation_date": "2025-04-01", "value": 2.8, "known_at": "2025-06-01T13:00:00Z"},
+            ]))
+            app = WebApp(McpContext.build(
+                config=SlopbergConfig(), provider=LocalCompositeProvider(data_dir=Path(tmp)),
+                registry=EngineRegistry.discover(),
+            ))
+            status, _, body = app.dispatch("GET", "/api/terminal/macro?as_of=2025-05-30")
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            cpi = next(g for g in doc["groups"] if g["id"] == "inflation")["items"][0]
+            self.assertEqual((cpi["value"], cpi["date"], cpi["derived_from"]), (3.33, "2025-04-01", "CPIAUCSL"))
+            self.assertEqual(cpi["known_at"], "2025-05-20T13:00:00+00:00")
+            self.assertEqual(doc["series_history"]["CPI_YOY"][-1]["known_at"], cpi["known_at"])
+            self.assertEqual(len(doc["series_history"]["CPIAUCSL"]), 36)
+            self.assertEqual(
+                [(p["date"], p["value"]) for p in doc["series_history"]["CPI_YOY"] if p["date"] >= "2025"],
+                [("2025-01-01", 2.5), ("2025-04-01", 3.33)],
+            )
+            # A visible direct series takes precedence even when the index is newer.
+            _, _, body = app.dispatch("GET", "/api/terminal/macro?as_of=2025-06-06")
+            direct = json.loads(body)
+            cpi = next(g for g in direct["groups"] if g["id"] == "inflation")["items"][0]
+            self.assertEqual(cpi["value"], 2.8)
+            self.assertNotIn("derived_from", cpi)
+            self.assertEqual([p["value"] for p in direct["series_history"]["CPI_YOY"]], [2.8])
+
+    def test_market_risk_vix_regimes_use_only_five_prior_sessions(self) -> None:
+        class TermStructureProvider(DemoProvider):
+            def get_market_risk(self, *, as_of: date, cutoff_instant: datetime) -> MarketRiskSnapshot | None:
+                snap = super().get_market_risk(as_of=as_of, cutoff_instant=cutoff_instant)
+                if snap is None:
+                    return None
+                # Friday's term ratio is below one before presentation rounding.
+                vix = {4: 16.0, 5: 25.0, 6: 20.0, 7: 19.995}.get(snap.as_of.day, 14.0)
+                return replace(snap, vix=vix, vix3m=20.0, vix_term_ratio=vix / 20.0)
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(),
+            provider=TermStructureProvider(start=date(2025, 3, 3), end=date(2025, 3, 14)),
+            registry=EngineRegistry.discover(),
+        ))
+        for day, regime, tone in (
+            ("03", "Calm Contango", "calm"),
+            ("04", "Watch Boundary", "watch"),
+            ("05", "Front-End Spike", "alert"),
+            ("06", "Inverted", "alert"),
+            ("07", "Post-Spike Unwind", "watch"),
+            ("09", "Post-Spike Unwind", "watch"),  # Sunday still resolves to Friday.
+            ("13", "Post-Spike Unwind", "watch"),  # Fifth session after the inversion.
+            ("14", "Calm Contango", "calm"),
+        ):
+            with self.subTest(day=day):
+                status, _, body = app.dispatch("GET", f"/api/terminal/market-risk?as_of=2025-03-{day}")
+                self.assertEqual(status, 200)
+                doc = json.loads(body)
+                vix = doc["vix"]
+                self.assertEqual((vix["regime_en"], vix["tone"]), (regime, tone))
+                if regime == "Post-Spike Unwind":
+                    self.assertLess(vix["ratio"], 1.0)
+                    self.assertEqual(vix["regime"], "回落修复观察")
+                    self.assertNotIn("R 1.00", doc["overview"]["tiles"][0]["value_en"])
+
+    def test_vix_lookback_crosses_weekends_with_exact_date_snapshots(self) -> None:
+        friday = date(2025, 3, 7)
+        monday = date(2025, 3, 10)
+
+        class ExactDateProvider(DemoProvider):
+            history = "available"
+
+            def get_market_risk(self, *, as_of: date, cutoff_instant: datetime) -> MarketRiskSnapshot | None:
+                if as_of < monday and self.history == "unavailable":
+                    raise NotImplementedError
+                snap = super().get_market_risk(as_of=as_of, cutoff_instant=cutoff_instant)
+                if snap is None or snap.as_of != as_of:
+                    return None
+                if as_of == friday:
+                    known = close_cutoff(monday + timedelta(days=1)) if self.history == "future" else snap.known_at
+                    return replace(snap, known_at=known, vix=22.0, vix3m=20.0, vix_term_ratio=1.1)
+                return replace(snap, vix=14.0, vix3m=20.0, vix_term_ratio=0.7)
+
+        provider = ExactDateProvider(start=friday, end=monday)
+        app = WebApp(McpContext.build(config=SlopbergConfig(), provider=provider, registry=EngineRegistry.discover()))
+        for history, expected in (
+            ("available", "Post-Spike Unwind"),
+            ("future", "Calm Contango"),
+            ("unavailable", "Calm Contango"),
+        ):
+            with self.subTest(history=history):
+                provider.history = history
+                status, _, body = app.dispatch("GET", f"/api/terminal/market-risk?as_of={monday}")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["vix"]["regime_en"], expected)
 
     def test_onboarding_readiness_privacy_secret_isolation_and_valid_templates(self) -> None:
         # Demo mode: research hides portfolio readiness; personal shows demo status
@@ -622,6 +819,30 @@ class TestWebTerminal(unittest.TestCase):
             _, payload_bad = build_onboarding_view(ctx_bad, app_bad._call_mcp, env=fake_env)
             pf_bad = next(s for s in payload_bad["steps"] if s["id"] == "portfolio")
             self.assertIn("异常", pf_bad["status_detail_zh"])
+
+    def test_partial_liquidity_without_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            app = WebApp(McpContext.build(
+                config=SlopbergConfig(privacy_mode=PrivacyMode.RESEARCH),
+                provider=LocalCompositeProvider(data_dir=data_dir),
+                registry=EngineRegistry.discover(),
+            ))
+            for key, row, extra in (
+                ("forward_weeks", {"week": "W1", "base_b": 8.0}, {}),
+                ("balance_sheet", {"item_en": "Reserves", "level_b": 3000.0}, {}),
+                ("rules", {"label_en": "Reserve buffer"}, {"summary": {}}),
+            ):
+                with self.subTest(section=key):
+                    payload = {"as_of": "2026-01-02", key: [row], **extra}
+                    (data_dir / "liquidity.json").write_text(json.dumps(payload), encoding="utf-8")
+                    status, _, body = app.dispatch("GET", "/api/terminal/liquidity?as_of=2026-01-02")
+                    self.assertEqual(status, 200)
+                    doc = json.loads(body)
+                    self.assertEqual(doc["status"], "ok")
+                    self.assertIsNone(doc["summary"])
+                    self.assertEqual(len(doc[key]), 1)
+                    self.assertLessEqual(row.items(), doc[key][0].items())
 
     def test_http_request_handler_wire_framing(self) -> None:
         app = self._make_app(PrivacyMode.RESEARCH)

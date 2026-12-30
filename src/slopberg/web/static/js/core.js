@@ -110,6 +110,50 @@ export const MCP_CLI_EXAMPLES = {
   get_events: { event_types: ["signals"] },
 };
 
+const earningsPrompts = [
+  { zh: "列出 AAPL 有记录的财报电话会季度。", en: "Which quarters have archived AAPL earnings calls?" },
+  { zh: "在 AAPL 最近四季电话会中搜索 margin，列出原话和发言人。", en: "Find mentions of margin in AAPL’s last four calls and quote each speaker." },
+];
+const enginePrompts = [
+  { zh: "列出已安装的信号引擎及版本。", en: "List installed signal engines and their versions." },
+  { zh: "当前主引擎和对比引擎分别是什么？", en: "Which engines are configured for primary and comparison signals?" },
+];
+
+export const MCP_PROMPTS = {
+  get_portfolio: [
+    { zh: "按权重列出组合前五大持仓。", en: "Show my five largest holdings by weight." },
+    { zh: "比较过去一个月组合与 SPY 的收益。", en: "Compare my portfolio return with SPY over the past month." },
+  ],
+  get_research: [
+    { zh: "汇总 AAPL 的最新估值和信号。", en: "Summarize AAPL’s latest valuation and signals." },
+    { zh: "扫描观察名单，列出可执行的减仓信号。", en: "Scan my watchlist for actionable trim signals." },
+  ],
+  get_time_series: [
+    { zh: "列出 SPY 最近十个交易日的收盘价和成交量。", en: "Show SPY closes and volumes for the last ten sessions." },
+    { zh: "按月列出过去一年的美国失业率。", en: "Show monthly US unemployment rates for the past year." },
+  ],
+  get_fundamentals: [
+    { zh: "列出 AAPL 最近四季的营收和自由现金流。", en: "Show AAPL revenue and free cash flow for the last four quarters." },
+    { zh: "比较 AAPL 与 MSFT 最近一季的净利润。", en: "Compare the latest quarterly net income of AAPL and MSFT." },
+  ],
+  get_earnings_calls: earningsPrompts,
+  list_instruments: [
+    { zh: "列出可查询的股票 ETF。", en: "List available equity ETFs." },
+    { zh: "哪些科技股有财务数据？", en: "Which technology stocks have financial statements available?" },
+  ],
+  list_signal_engines: enginePrompts,
+  // The current server exposes engine discovery through data status and archives as evidence.
+  get_data_status: [
+    { zh: "检查各数据集的最新日期，列出缺失的数据。", en: "Check each dataset’s latest date and flag missing data." },
+    ...enginePrompts,
+  ],
+  get_earnings_call_evidence: earningsPrompts,
+  get_events: [
+    { zh: "列出 AAPL 最近的买入信号及触发日期。", en: "List recent AAPL buy signals and their dates." },
+    { zh: "过去一周有哪些可执行的减仓信号？", en: "Which actionable trim signals appeared in the past week?" },
+  ],
+};
+
 export const CYCLE_LABELS = {
   growth_tech: { "zh-CN": "成长科技", en: "Growth Tech" },
   cyclical: { "zh-CN": "顺周期", en: "Cyclical" },
@@ -153,6 +197,7 @@ export const state = {
   macroCalStatus: "upcoming",
   liveSessionIdx: 0,
   liveTopic: "all",
+  liveStance: "all",
   liveShowEn: true,
   onboardingFilter: "all",
   onboardingBannerDismissed: false,
@@ -281,17 +326,17 @@ export function notice(msg) {
   }, 2400);
 }
 
-export async function copyText(text) {
+export async function copyText(text, feedback = notice) {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
-      notice(tr("copied"));
+      feedback(tr("copied"));
       return;
     }
   } catch {
     // Fallback below if clipboard permission is restricted
   }
-  notice(pick("请手动选中复制上方命令", "Select and copy the snippet above"));
+  feedback(pick("请手动选中文字并复制。", "Select and copy the text manually."));
 }
 
 export function onboardingBanner() {

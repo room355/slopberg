@@ -269,6 +269,15 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "view": {"type": "string"},
+                "points": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "benchmark_cumulative_return_pct": {"type": ["number", "null"]},
+                        },
+                    },
+                },
             },
             "required": ["view"],
         },

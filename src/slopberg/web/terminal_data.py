@@ -11,9 +11,10 @@ from statistics import fmean, stdev
 from typing import Any, Callable, Mapping, Sequence
 
 from slopberg.core.instruments import normalize_symbol
-from slopberg.core.pit import parse_iso_date
+from slopberg.core.pit import close_cutoff, is_visible, parse_instant, parse_iso_date
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import McpContext
+from slopberg.signals.runner import evaluation_sort_key
 
 CallMcpFn = Callable[[str, dict[str, Any]], dict[str, Any]]
 CallMcpTrailingFn = Callable[..., dict[str, Any]]
@@ -27,6 +28,7 @@ _CORE_MACRO_SERIES: tuple[str, ...] = (
     "DGS3MO",
     "T10Y2Y",
     "CPI_YOY",
+    "CPIAUCSL",
     "UNRATE",
     "VIXCLS",
 )
@@ -347,7 +349,34 @@ def _extract_cross_metric(cross: Mapping[str, Any], *keys: str) -> dict[str, flo
     return {"value": None, "change_5d_pct": None, "change_20d_pct": None, "change_5d_bp": None}
 
 
-def _classify_vix_regime(vix_val: float | None, ratio: float | None) -> tuple[str, str, str]:
+def _recent_vix_inversion(ctx: McpContext, session: date) -> bool:
+    """Check five prior sessions, limiting exact-date lookups to two calendar weeks."""
+    lookup = getattr(ctx.provider, "get_market_risk", None)
+    if not callable(lookup):
+        return False
+    earliest = _safe_shift_date(session, -14)
+    observed = 0
+    while session > earliest and observed < 5:
+        session -= timedelta(days=1)
+        cutoff = close_cutoff(session)
+        try:
+            snap = lookup(as_of=session, cutoff_instant=cutoff)
+        except (NotImplementedError, OSError, ValueError):
+            return False
+        if snap is None or not is_visible(snap.as_of, snap.known_at, as_of=session, cutoff_instant=cutoff):
+            continue
+        if snap.as_of < earliest:
+            break
+        if snap.vix_term_ratio >= 1.0:
+            return True
+        observed += 1
+        session = snap.as_of
+    return False
+
+
+def _classify_vix_regime(
+    vix_val: float | None, ratio: float | None, *, prior_inverted: bool = False
+) -> tuple[str, str, str]:
     """Single source of truth for VIX term-structure regime classification and UI rules."""
     if vix_val is None or ratio is None:
         return "暂缺", "Unavailable", "muted"
@@ -355,6 +384,8 @@ def _classify_vix_regime(vix_val: float | None, ratio: float | None) -> tuple[st
         return "近端冲击（倒挂）", "Front-End Spike", "alert"
     if ratio >= 1.0:
         return "期限倒挂", "Inverted", "alert"
+    if prior_inverted:
+        return "回落修复观察", "Post-Spike Unwind", "watch"
     if vix_val >= 16.0 or ratio >= 0.90:
         return "警戒边缘", "Watch Boundary", "watch"
     return "平静升水", "Calm Contango", "calm"
@@ -392,11 +423,42 @@ _VIX_RULES: list[dict[str, str]] = [
     {
         "name_zh": "回落修复观察",
         "name_en": "Post-Spike Unwind",
-        "criteria": "R 自 ≥1.00 回落至 <1.00",
+        "criteria": "R < 1.00 & max(R[t−5…t−1]) ≥ 1.00",
         "note_zh": "期限结构脱离倒挂后，待大盘均线结构企稳再分批复核配置机会。",
         "note_en": "Once term structure exits inversion, wait for index stabilization before adding risk.",
     },
 ]
+
+
+def _derive_cpi_yoy(points: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Match PIT-visible monthly index observations by calendar month, even across gaps."""
+    levels: dict[tuple[int, int], tuple[float, str | None]] = {}
+    history: list[dict[str, Any]] = []
+    for point in points:
+        day = _parse_optional_date(point.get("date"))
+        current = _as_float(point.get("value"))
+        if day is None or current is None:
+            continue
+        known_at = point.get("known_at")
+        levels[day.year, day.month] = current, known_at
+        prior, prior_known = levels.get((day.year - 1, day.month), (None, None))
+        if prior is None or prior <= 0:
+            continue
+        change = (current / prior - 1.0) * 100.0
+        if not isfinite(change):
+            continue
+        observation = {
+            "series_id": "CPI_YOY",
+            "date": day.isoformat(),
+            "value": round(change, 2),
+            "unit": "%",
+            "derived_from": "CPIAUCSL",
+        }
+        if prior_known and known_at:
+            # A revision of the base month can postdate the current month's release.
+            observation["known_at"] = max(parse_instant(prior_known), parse_instant(known_at)).isoformat()
+        history.append(observation)
+    return history
 
 
 def _compute_sahm_rule(unrate_points: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -431,7 +493,7 @@ def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] 
 
     raw_sum = raw.get("summary")
     summary: dict[str, Any] | None = None
-    if isinstance(raw_sum, Mapping):
+    if isinstance(raw_sum, Mapping) and raw_sum:
         summary = {
             "regime": _as_str(raw_sum.get("regime"), 32) or "watch",
             "regime_label_zh": _as_str(raw_sum.get("regime_label_zh"), 120) or "观察",
@@ -626,6 +688,34 @@ def _derive_live_stats(signals: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {"net_score": net, **counts}
 
 
+def _live_time_visible(raw: Any, resolved_day: date) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        if len(raw) == 10:
+            return parse_iso_date(raw) <= resolved_day
+        return parse_instant(raw) <= close_cutoff(resolved_day)
+    except (ValueError, OverflowError):
+        return False
+
+
+def _sanitize_live_card(raw: Any, resolved_day: date) -> str | dict[str, str] | None:
+    """A plain note inherits the session clock. A bilingual note may have a later release."""
+    if not isinstance(raw, Mapping):
+        return _as_str(raw)
+    card = {
+        key: text for key in ("zh", "en", "text_zh", "text_en", "summary_zh", "summary_en")
+        if (text := _as_str(raw.get(key)))
+    }
+    if not card:
+        return None
+    if "known_at" in raw:
+        if not _live_time_visible(raw["known_at"], resolved_day):
+            return None
+        card["known_at"] = raw["known_at"]
+    return card
+
+
 def _sanitize_live_sessions(raw: Any, resolved_day: date) -> list[dict[str, Any]]:
     """Allowlist & PIT-filter local live_sessions.json."""
     if not isinstance(raw, Mapping) or not isinstance(raw.get("sessions"), list):
@@ -635,8 +725,10 @@ def _sanitize_live_sessions(raw: Any, resolved_day: date) -> list[dict[str, Any]
         if not isinstance(sess, Mapping):
             continue
         started_raw = _as_str(sess.get("started_at"), 64)
-        known_date = _parse_optional_date(sess.get("known_at")) or _parse_optional_date(started_raw)
-        if known_date is None or known_date > resolved_day:
+        known_at = sess.get("known_at", started_raw)
+        if not _live_time_visible(known_at, resolved_day):
+            continue
+        if started_raw and not _live_time_visible(started_raw, resolved_day):
             continue
         title_zh = _as_str(sess.get("title_zh"), 200) or _as_str(sess.get("title_en"), 200) or f"Session {idx + 1}"
         signals: list[dict[str, Any]] = []
@@ -687,7 +779,9 @@ def _sanitize_live_sessions(raw: Any, resolved_day: date) -> list[dict[str, Any]
                 "title_zh": title_zh,
                 "title_en": _as_str(sess.get("title_en"), 200) or title_zh,
                 "status": "live" if sess.get("status") == "live" else "stopped",
-                "started_at": started_raw or known_date.isoformat(),
+                "started_at": started_raw or known_at,
+                "statement_baseline": _sanitize_live_card(sess.get("statement_baseline"), resolved_day),
+                "recap": _sanitize_live_card(sess.get("recap"), resolved_day),
                 "stats": _derive_live_stats(signals),
                 "signals": signals,
                 "segments": segments,
@@ -817,6 +911,18 @@ def build_portfolio_view(
         if scan_env.get("status") in ("ok", "partial", "empty"):
             risk_evals.extend((scan_env.get("data") or {}).get("primary") or [])
 
+    risk_evals.sort(
+        key=lambda ev: evaluation_sort_key(
+            action_tier=ev["action_tier"],
+            has_blocking_veto=any(v["blocks_action"] for v in ev["vetoes"]),
+            coverage=ev["coverage"],
+            severity_rank=ev["severity_rank"],
+            tie_break=ev["tie_break"],
+            symbol=ev["symbol"],
+            side=ev["side"],
+            driver_id=ev["driver_id"],
+        )
+    )
     attention_count = sum(1 for ev in risk_evals if ev.get("action_tier") in ("actionable", "watch"))
 
     return 200, {
@@ -1082,8 +1188,16 @@ def build_market_risk_view(
     vix3m_val = _as_float(vix_data.get("vix3m"))
     if vix_val is None and "VIXCLS" in all_macro:
         vix_val = _as_float(all_macro["VIXCLS"].get("value"))
-    ratio = round(vix_val / vix3m_val, 3) if (vix_val is not None and vix3m_val is not None and vix3m_val > 0) else None
-    vix_regime_zh, vix_regime_en, vix_tone = _classify_vix_regime(vix_val, ratio)
+    ratio = _as_float(vix_data.get("vix_term_ratio"))
+    if ratio is None and vix_val is not None and vix3m_val is not None and vix3m_val > 0:
+        ratio = _as_float(vix_val / vix3m_val)
+    vix_day = min(resolved_day, _parse_optional_date(vix_data.get("as_of")) or resolved_day)
+    prior_inverted = ratio is not None and ratio < 1.0 and _recent_vix_inversion(ctx, vix_day)
+    vix_regime_zh, vix_regime_en, vix_tone = _classify_vix_regime(vix_val, ratio, prior_inverted=prior_inverted)
+    ratio_display = f"{ratio:.3f}" if ratio is not None else "—"
+    # Presentation rounding must not imply a crossing of the inversion threshold.
+    if ratio is not None and ratio < 1.0 and ratio_display == "1.000":
+        ratio_display = "<1.000"
 
     # Pull SPY bars causally to compute index trend & SPY×10 SPX proxy
     spy_args: dict[str, Any] = {"dataset": "prices", "symbols": ["SPY"], "interval": "1d"}
@@ -1231,8 +1345,8 @@ def build_market_risk_view(
                     "id": "vix",
                     "label_zh": "波动率与期限结构",
                     "label_en": "VIX Term Structure",
-                    "value": f"R {ratio:.2f} · {vix_regime_zh}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
-                    "value_en": f"R {ratio:.2f} · {vix_regime_en}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+                    "value": f"R {ratio_display} · {vix_regime_zh}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+                    "value_en": f"R {ratio_display} · {vix_regime_en}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
                     "detail": f"VIX {vix_val:.2f} / VIX3M {vix3m_val:.2f}" if (vix_val is not None and vix3m_val is not None) else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
                     "tone": vix_tone,
                 },
@@ -1270,6 +1384,7 @@ def build_market_risk_view(
             "vix": vix_val,
             "vix3m": vix3m_val,
             "ratio": ratio,
+            "ratio_display": ratio_display,
             "regime": vix_regime_zh,
             "regime_en": vix_regime_en,
             "tone": vix_tone,
@@ -1478,7 +1593,7 @@ def build_macro_view(
         ts_args: dict[str, Any] = {"dataset": "macro", "symbols": [sid], "interval": "1m"}
         if as_of:
             ts_args["as_of"] = as_of
-        ts_env = call_trailing("get_time_series", ts_args, list_key="points", tail_limit=60)
+        ts_env = call_trailing("get_time_series", ts_args, list_key="points", tail_limit=36 if sid == "CPIAUCSL" else 60)
         pts = (ts_env.get("data") or {}).get("points") or []
         if pts:
             series_history[sid] = pts
@@ -1509,6 +1624,11 @@ def build_macro_view(
     t10y2y = _obs("T10Y2Y", "pp")
     unrate = _obs("UNRATE", "%")
     cpi = _obs("CPI_YOY", "%")
+    if cpi["value"] is None:
+        derived = _derive_cpi_yoy(series_history.get("CPIAUCSL", []))
+        if derived:
+            series_history["CPI_YOY"] = derived
+            cpi = derived[-1]
     spread = (
         round(float(dgs10["value"]) - float(dgs2["value"]), 2)
         if (dgs10["value"] is not None and dgs2["value"] is not None)
@@ -1587,7 +1707,7 @@ def build_macro_view(
             "title_zh": "通胀观测",
             "title_en": "Inflation",
             "items": [
-                {"series_id": "CPI_YOY", "label_zh": "CPI 同比", "label_en": "CPI YoY", "value": cpi["value"], "unit": "%", "date": cpi["date"]},
+                {**cpi, "label_zh": "CPI 同比", "label_en": "CPI YoY", "unit": "%"},
             ],
         },
         {
@@ -1760,6 +1880,14 @@ def build_live_view(
         "title_en": f"FOMC Press Conference (Demo Archive) · {resolved_day.isoformat()}",
         "status": "stopped",
         "started_at": f"{resolved_day.isoformat()}T19:30:00Z",
+        "statement_baseline": {
+            "zh": "委员会维持政策利率不变。就业增长放缓，通胀仍高于 2% 的目标。下一次调整将取决于后续数据和风险变化。",
+            "en": "The committee held rates steady. Hiring has slowed and inflation remains above the 2% target. Incoming data and the balance of risks will guide the next decision.",
+        },
+        "recap": {
+            "zh": "发布会在利率路径上略偏鹰。主席强调降息仍需耐心，同时指出，如果回购市场趋紧，委员会可能放慢缩表。",
+            "en": "The press conference sounded slightly more hawkish on rates. The chair urged patience on cuts and left room to slow balance sheet runoff if repo markets tighten.",
+        },
         "stats": _derive_live_stats(demo_signals),
         "signals": demo_signals,
         "segments": [
@@ -2152,8 +2280,8 @@ def build_onboarding_view(
             "as_of": macro_dt,
             "title_zh": "5. 宏观指标、VIX 风险、流动性与联储直播",
             "title_en": "5. Macro Series (FRED), Market Risk, Liquidity & Fed Live",
-            "summary_zh": "通过 FRED 公开 CSV 免 Key 同步美债利率、CPI 指数（CPIAUCSL）、失业率（UNRATE，满 14 期自动算萨姆法则）与 VIXCLS；如需 CPI 同比曲线可在 macro/CPI_YOY.json 写入同比序列，流动性/宏观日历/联储直播可放入对应的可选 JSON。",
-            "summary_en": "Sync Treasury yields, CPI index (CPIAUCSL), unemployment (UNRATE, auto-computes Sahm Rule with >=14 obs), and VIXCLS via zero-key FRED CSV. Optionally add CPI_YOY.json, liquidity.json, macro_calendar.json, or live_sessions.json.",
+            "summary_zh": "通过 FRED 公开 CSV 免密钥同步美债利率、CPIAUCSL、UNRATE 和 VIXCLS。宏观页优先使用已有的 CPI_YOY，否则按 CPIAUCSL 与上年同月的指数计算同比。UNRATE 满 14 期后可计算萨姆指标。可另行导入流动性、宏观日历和联储直播 JSON。",
+            "summary_en": "Sync Treasury yields, CPIAUCSL, UNRATE and VIXCLS from FRED without a key. Macro uses CPI_YOY when available or compares CPIAUCSL with the same month a year earlier. The Sahm Rule needs 14 UNRATE observations. Optional files include liquidity.json, macro_calendar.json and live_sessions.json.",
             "status_detail_zh": (
                 f"当前展示演示宏观与流动性数据（{macro_cnt or 0} 条观测）；运行下方 FRED 命令即可同步真实序列。"
                 if macro_st == "demo"

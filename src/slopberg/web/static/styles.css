@@ -300,6 +300,20 @@ button,select {
   font-family:var(--num);
   font-size:12px;
   color:var(--amber-bright);
+  user-select:all;
+}
+.mcp-copy {
+  display:grid;
+  justify-items:start;
+  gap:4px;
+}
+.mcp-prompt .mcp-copy {
+  max-width:40%;
+  justify-items:end;
+  text-align:right;
+}
+.mcp-copy .caption:empty {
+  display:none;
 }
 .mcp-params {
   width:100%;
@@ -2934,6 +2948,15 @@ dialog>header h2 {
 .live-board {
   display:grid;
   gap:16px;
+}
+.live-board .macro-filters {
+  flex-wrap:wrap;
+}
+.live-note p {
+  margin:8px 0 0;
+  line-height:1.6;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
 }
 .allocation-swatch {
   display:inline-flex;
