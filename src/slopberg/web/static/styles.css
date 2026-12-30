@@ -3032,6 +3032,50 @@ dialog>header h2 {
 .mr-page,.macro-page,.liquidity-panel {
   container:monitor / inline-size;
 }
+.liquidity-panel .lq-kpis {
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,142px),1fr));
+  overflow-wrap:anywhere;
+}
+.liquidity-panel .lq-row h3 { margin:0; font-size:14px; }
+.liquidity-panel .mr-periods { flex-wrap:wrap; }
+.lq-spread { margin-top:12px; }
+.lq-spread svg { min-width:460px; }
+.liquidity-panel .lq-table.lq-settlements :is(td,th):last-child {
+  min-width:150px;
+  max-width:380px;
+  padding-inline-start:16px;
+  text-align:left;
+  font-family:var(--sans);
+  white-space:normal;
+  overflow-wrap:anywhere;
+}
+#guide-liquidity .lg-progress { flex-wrap:wrap; }
+#guide-liquidity .lg-progress button { flex:1 1 auto; padding-inline:4px; overflow-wrap:anywhere; }
+#sheet:has(.macro-sheet) { width:min(780px,calc(100vw - 24px)); }
+#sheet:has(.macro-sheet)>header {
+  position:sticky;
+  top:0;
+  z-index:1;
+  background:var(--card);
+  overflow-wrap:anywhere;
+}
+#sheet:has(.macro-sheet) .icon-button { flex:none; }
+#sheet-body .macro-sheet { padding:0; }
+.macro-sheet .macro-sheet-bar { margin-top:0; }
+.macro-sheet .macro-key-value { color:var(--amber-bright); }
+.macro-sheet .oss-svg-box svg { min-width:450px; }
+.macro-sheet .macro-filters button { min-height:32px; }
+.macro-event { width:100%;text-align:left;overflow-wrap:anywhere; }
+.macro-event:is(:hover,:focus-visible) { background:var(--wash);border-color:var(--action); }
+.macro-hero .macro-event { display:flex;flex-direction:column;align-items:stretch; }
+.macro-event-heading { font:600 22px var(--sans);margin-bottom:14px;color:var(--action); }
+.macro-event-heading::after,.macro-row strong::after { content:" ↗";color:var(--amber-bright); }
+.macro-event .macro-facts { font:540 17px var(--num); }
+.macro-event .macro-facts small,.macro-time { display:block;color:var(--muted);font:13px/1.6 var(--sans); }
+.macro-time { grid-column:1;margin:5px 0; }
+.macro-event-badges { display:flex;align-items:center;gap:8px; }
+.macro-event-sheet .macro-stats dd { font-family:var(--sans); }
+.macro-event-sheet .macro-facts>div { min-width:0; }
 .mr-vix-legend {
   display:flex;
   flex-wrap:wrap;

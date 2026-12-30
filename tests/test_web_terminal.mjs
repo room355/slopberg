@@ -1,7 +1,7 @@
 // Exercise real terminal views and event handlers without a browser dependency.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { svgAnnualReturnsChart, svgCandlestickKline, svgDualLineChart } from "../src/slopberg/web/static/js/charts.js";
+import { svgAnnualReturnsChart, svgAreaLineChart, svgCandlestickKline, svgDualLineChart } from "../src/slopberg/web/static/js/charts.js";
 import { MCP_PROMPTS, state } from "../src/slopberg/web/static/js/core.js";
 import { renderLiquidityView, renderLiveView, renderMacroView } from "../src/slopberg/web/static/js/views_market.js";
 import { renderCompanyView } from "../src/slopberg/web/static/js/views_research.js";
@@ -75,6 +75,16 @@ const nav = svgDualLineChart(
   { keyA: "portfolio", keyB: "spy", dateKey: "date" },
 );
 assert.deepEqual(nav.querySelectorAll("polyline").map(line => line.getAttribute("points").split(" ").length), [6, 2, 2]);
+
+// A missing comparison leaves a gap. Isolated observations remain visible as dots.
+const spreadChart = svgAreaLineChart(
+  [null, 2, 3, null, 0, null, -1, 2, null].map((value, i) => ({ value, date: `day-${i}` })),
+  { zeroLine: true },
+);
+assert.match(spreadChart.textContent, /day-1.*day-7/);
+assert.equal(spreadChart.querySelectorAll('[fill="none"]').length, 2);
+assert.equal(spreadChart.querySelectorAll("circle").length, 1);
+assert.equal(spreadChart.querySelector("circle").getAttribute("cy"), spreadChart.querySelector("[stroke-dasharray]").getAttribute("y1"));
 
 const position = { symbol: "AAA", quantity: 1.2345, average_cost: 20, cost_basis: 24.69 };
 for (const mode of ["personal", "analytics"]) {
@@ -205,6 +215,103 @@ click(root, "Guide");
 checkSpotlight("lq-forward");
 click(root, "Next →");
 checkSpotlight("lq-balance");
+click(root, "Next →");
+click(root, "Done");
+
+const funding = {
+  sofr_pct: 4.36, effr_pct: 4.32, iorb_pct: 4.4, sofr_effr_bp: 4, srf_usage_b: 0,
+  series: Array.from({ length: 120 }, (_, i) => ({
+    date: new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10),
+    sofr_effr_bp: 1 + (i % 4),
+  })),
+};
+payload = { as_of: "2026-04-30", source: "local", funding };
+await renderLiquidityView(root, state.renderGeneration);
+const liquidityTabs = () => root.querySelector(".lq-tabs");
+assert.equal(liquidityTabs().textContent, "Funding Stress");
+assert.equal(liquidityTabs().querySelector('[aria-pressed="true"]').textContent, "Funding Stress");
+const fundingPanel = root.querySelector('[data-guide-target="lq-funding"]');
+assert.match(fundingPanel.textContent, /SOFR4\.36%.*EFFR4\.32%.*IORB4\.40%.*SOFR − EFFR\+4\.0 bp.*SRF Usage\$0\.0B/);
+assert.equal(fundingPanel.querySelector('[aria-pressed="true"]').textContent, "60D");
+assert.match(fundingPanel.textContent, /60 sessions/);
+for (const [period, start] of [["20D", "2026-04-11"], ["120D", "2026-01-01"], ["60D", "2026-03-02"]]) {
+  click(fundingPanel, period);
+  assert.equal(fundingPanel.querySelector('[aria-pressed="true"]').textContent, period);
+  const plot = fundingPanel.querySelector("svg");
+  assert.ok(plot.textContent.includes(start) && plot.textContent.includes("2026-04-30"));
+  assert.match(plot.textContent, /0\.00/);
+  assert.ok(plot.querySelector('[stroke-dasharray]'));
+}
+assert.equal(root.querySelectorAll("[style]").length, 0);
+
+const settlements = [
+  ["2026-04-29", 99, 1, 98],
+  ["2026-05-14", 10, 8, 2],
+  ["2026-05-30", 18, 10, 8],
+  ["2026-06-29", 20, 35, -15],
+  ["2026-07-29", 15, 10, 5],
+  ["2026-07-30", 88, 11, 77],
+].map(([date, gross_issuance_b, maturities_b, net_settlement_b]) => ({
+  date, gross_issuance_b, maturities_b, net_settlement_b, security_type: "Bill", note_en: "Bill rollover",
+}));
+payload = { as_of: "2026-04-30", source: "local", settlements };
+await renderLiquidityView(root, state.renderGeneration);
+assert.equal(liquidityTabs().textContent, "Settlements");
+assert.equal(liquidityTabs().querySelector('[aria-pressed="true"]').textContent, "Settlements");
+const settlementPanel = root.querySelector('[data-guide-target="lq-settlements"]');
+assert.equal(settlementPanel.querySelector('[aria-pressed="true"]').textContent, "30D");
+assert.match(settlementPanel.querySelector("tbody").textContent, /2026-05-14Bill10\.08\.0\+2\.0Bill rollover/);
+const settlementTotals = () => settlementPanel.querySelectorAll("b").map(b => b.textContent);
+assert.deepEqual(settlementTotals(), ["28.0", "18.0", "+10.0", "-10.0"]);
+for (const [period, count, cashImpact] of [["14D", 1, "-2.0"], ["60D", 3, "+5.0"], ["90D", 4, "0.0"], ["30D", 2, "-10.0"]]) {
+  click(settlementPanel, period);
+  assert.equal(settlementPanel.querySelector('[aria-pressed="true"]').textContent, period);
+  const rows = settlementPanel.querySelector("tbody").children;
+  assert.equal(rows.length, count);
+  assert.equal(rows.at(-1).children[0].textContent, settlements[count].date);
+  assert.equal(settlementTotals().at(-1), cashImpact);
+}
+assert.equal(root.querySelectorAll("[style]").length, 0);
+payload.settlements = [{ date: "2026-05-31", security_type: "Coupon", gross_issuance_b: 80 }];
+await renderLiquidityView(root, state.renderGeneration);
+assert.match(root.textContent, /No settlements/);
+click(root, "60D");
+assert.match(root.querySelector("tbody").textContent, /Coupon80\.0——/);
+assert.deepEqual(root.querySelector(".lq-kpis").querySelectorAll("b").map(b => b.textContent), ["80.0", "—", "—", "—"]);
+
+payload = {
+  ...payload, funding, settlements,
+  summary: { tga_b: 750, on_rrp_b: 65, reserves_b: 3500, sofr_effr_bp: 4 },
+  forward_weeks: Array.from({ length: 8 }, (_, i) => ({ week: `W${i + 1}`, base_b: 5, cum_base_b: 5 * (i + 1) })),
+  anchors: { tga_start_b: 750, targets: [{ label: "Target", value_b: 700 }] },
+  balance_sheet: [{ item_en: "Reserves", level_b: 3500 }],
+  rules: [{ status: "watch" }],
+};
+await renderLiquidityView(root, state.renderGeneration);
+const tabLabels = ["8W Forward", "Funding Stress", "Funding & Reserves", "Settlements", "Rule Alerts"];
+assert.deepEqual(liquidityTabs().children.map(b => b.textContent), tabLabels);
+click(liquidityTabs(), "Funding Stress");
+assert.ok(root.querySelector('[data-guide-target="lq-funding"]'));
+click(liquidityTabs(), "Settlements");
+assert.ok(root.querySelector('[data-guide-target="lq-settlements"]'));
+click(root, "Guide");
+checkSpotlight("lq-overview");
+assert.equal(root.querySelector(".lg-progress").children.length, 7);
+for (const [target, tab] of [["forward", 0], ["calc", 0], ["funding", 1], ["balance", 2], ["settlements", 3], ["rules", 4]]) {
+  click(root, "Next →");
+  checkSpotlight(`lq-${target}`);
+  assert.equal(liquidityTabs().querySelector('[aria-pressed="true"]').textContent, tabLabels[tab]);
+}
+click(root, "Done");
+state.locale = "zh-CN";
+payload = { ...payload, funding: { sofr_effr_bp: 0 } };
+await renderLiquidityView(root, state.renderGeneration);
+click(liquidityTabs(), "融资压力");
+assert.match(root.textContent, /SOFR − EFFR0\.0 bp.*SRF 用量—/);
+assert.match(root.textContent, /暂无足够观测点/);
+click(liquidityTabs(), "结算前瞻");
+assert.match(root.textContent, /净现金影响.*净结算/);
+state.locale = "en";
 
 payload = { symbol: "AAA", earnings_calls: {
   quarters: [{ period: "2026Q2" }, { period: "2026Q3" }],
@@ -470,6 +577,124 @@ payload = {
 await renderMacroView(root, state.renderGeneration);
 root.querySelector(".macro-pin-card").click();
 assert.match(body.querySelector("svg").textContent, /2025-01-01.*2025-04-01/);
+
+// Ranges are calendar windows anchored to the newest observation, even across gaps.
+const priceHistory = Array.from({ length: 84 }, (_, i) => ({
+  date: new Date(Date.UTC(2019, i, 1)).toISOString().slice(0, 10), value: 100 + i,
+})).filter(p => p.date !== "2025-02-01");
+payload = {
+  groups: [{ items: [{ series_id: "CPIAUCSL", label_en: "Price index", ...priceHistory.at(-1) }] }],
+  series_history: { CPIAUCSL: priceHistory },
+};
+await renderMacroView(root, state.renderGeneration);
+root.querySelector(".macro-pin-card").click();
+const historyStats = () => body.querySelectorAll("dd").map(dd => dd.textContent);
+for (const [range, start, min] of [
+  ["1Y", "2025-01-01", "172.00"], ["3Y", "2023-01-01", "148.00"],
+  ["5Y", "2021-01-01", "124.00"], ["All", "2019-01-01", "100.00"],
+]) {
+  click(body, range);
+  assert.deepEqual(historyStats(), ["183.00", min, "183.00"]);
+  assert.ok(body.querySelector("svg").textContent.includes(start));
+  assert.match(body.querySelector("svg").textContent, /2025-12-01/);
+  assert.ok(body.querySelectorAll('[aria-pressed="true"]').some(b => b.textContent === range));
+}
+// A short window must still use comparison months outside the visible chart.
+click(body, "1Y");
+click(body, "YoY%");
+assert.deepEqual(historyStats(), ["7.02%", "7.02%", "7.50%"]);
+assert.match(body.querySelector("svg").textContent, /2025-01-01.*2025-12-01/);
+click(body, "MoM%");
+assert.deepEqual(historyStats(), ["0.55%", "0.55%", "1.16%"]);
+click(body, "Raw");
+assert.deepEqual(historyStats(), ["183.00", "172.00", "183.00"]);
+
+// Exact month matching ignores day-of-month. Missing, zero and negative bases have no ratio.
+async function openSeries(series_id, unit, values) {
+  const dates = ["2023-01-31", "2023-02-28", "2023-04-30", "2024-01-01", "2024-02-01", "2024-03-01", "2024-04-01"];
+  const points = values.map((value, i) => ({ value, date: dates[i] }));
+  payload = {
+    groups: [{ items: [{ series_id, unit, ...points.at(-1) }] }],
+    series_history: { [series_id]: points },
+  };
+  await renderMacroView(root, state.renderGeneration);
+  root.querySelector(".macro-pin-card").click();
+}
+await openSeries("CPIAUCSL", "", [100, 0, -5, 110, 110, 121, 121]);
+click(body, "YoY%");
+assert.deepEqual(historyStats(), ["—", "10.00%", "10.00%"]);
+click(body, "MoM%");
+assert.deepEqual(historyStats(), ["0.00%", "-100.00%", "10.00%"]);
+assert.doesNotMatch(body.textContent, /NaN|Infinity/);
+
+for (const [id, unit] of [["T10Y2Y", ""], ["DGS10", "%"], ["UNRATE", ""], ["CPI_YOY", ""], ["CUSTOM", "pp"]]) {
+  await openSeries(id, unit, [-0.5, 0, -0.3, 0.1, -0.2, -0.1, 0.2]);
+  click(body, "YoY%");
+  assert.deepEqual(historyStats(), ["0.50 pp", "-0.20 pp", "0.60 pp"]);
+  assert.match(body.querySelector("svg").textContent, /2024-01-01.*2024-04-01/);
+  click(body, "MoM%");
+  assert.deepEqual(historyStats(), ["0.30 pp", "-0.30 pp", "0.50 pp"]);
+  assert.doesNotMatch(body.textContent, /NaN|Infinity/);
+}
+
+const released = {
+  tier: 1, status: "released_complete", name_en: "Inflation release", name_zh: "通胀数据",
+  scheduled_date_et: "2025-03-12", time_et: "08:30 ET", reference_period: "2025-02",
+  prior: "3.0%", consensus: "2.9%", actual: "2.8%", surprise: "-0.1 pp", revision: "No revision",
+  summary_en: "Core inflation eased.", summary_zh: "核心通胀放缓。", series_id: "CPI_YOY",
+  rates_reaction_bp: { dgs2_bp: -4, dgs10_bp: 1.5 },
+};
+// Even if stale realized fields reach the view, an unreleased event may never display them.
+const upcoming = {
+  ...released, name_en: "Next inflation release", status: "awaiting_release",
+  scheduled_date_et: "2025-04-10", time_et: "08:30", reference_period: "2025-03",
+  summary_en: "March price update.", prior: 0,
+};
+payload = {
+  as_of: "2025-03-13", calendar: [released, upcoming], hero: { latest_tier1: released, next_tier1: upcoming },
+  series_history: { CPI_YOY: [{ date: "2025-01-01", value: 3 }, { date: "2025-02-01", value: 2.8 }] },
+};
+await renderMacroView(root, state.renderGeneration);
+const eventRow = () => root.querySelector(".macro-row");
+function verifyUpcoming() {
+  assert.match(byId("sheet-title").textContent, /Next inflation release/);
+  assert.match(body.textContent, /Tier-1.*Awaiting release.*2025-04-10 08:30 ET.*2025-03.*Prior0.*Consensus2\.9%/);
+  assert.match(body.textContent, /March price update/);
+  assert.doesNotMatch(body.textContent, /Actual|2\.8%|Surprise|Revision|reaction|\bbp\b/);
+  assert.match(body.querySelector("svg").textContent, /2025-01-01.*2025-02-01/);
+}
+function verifyReleased() {
+  assert.match(byId("sheet-title").textContent, /Inflation release/);
+  assert.match(body.textContent, /Tier-1.*Released.*2025-03-12 08:30 ET.*2025-02.*Prior3\.0%.*Consensus2\.9%/);
+  assert.match(body.textContent, /Actual2\.8%.*Surprise-0\.1 pp.*RevisionNo revision/);
+  assert.match(body.textContent, /2Y-4\.00 bp.*10Y\+1\.50 bp.*Core inflation eased.*CPI_YOY/);
+  assert.match(body.querySelector("svg").textContent, /2025-01-01.*2025-02-01/);
+  assert.doesNotMatch(body.textContent, /ET ET/);
+  assert.equal(body.querySelectorAll("[style]").length, 0);
+}
+assert.equal(eventRow().tag, "button");
+assert.doesNotMatch(eventRow().textContent, /2\.8%/);
+eventRow().click();
+verifyUpcoming();
+click(root, "Released");
+eventRow().click();
+verifyReleased();
+const heroes = root.querySelector(".macro-hero").querySelectorAll("button");
+assert.equal(heroes.length, 2);
+heroes[0].click();
+verifyUpcoming();
+heroes[1].click();
+verifyReleased();
+
+state.locale = "zh-CN";
+payload = { ...payload, hero: { latest_tier1: released }, series_history: {} };
+await renderMacroView(root, state.renderGeneration);
+assert.equal(root.querySelector(".macro-hero").querySelectorAll("button").length, 1);
+eventRow().click();
+assert.match(byId("sheet-title").textContent, /事件详情.*通胀数据/);
+assert.match(body.textContent, /已公布.*市场预期.*核心通胀放缓/);
+assert.ok(!body.querySelector("svg"));
+state.locale = "en";
 
 // Open both MCP dialogs through the same controls as the application.
 const names = JSON.parse(readFileSync(0, "utf8"));

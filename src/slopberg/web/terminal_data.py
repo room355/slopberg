@@ -7,12 +7,12 @@ from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 from itertools import groupby
 import json
-from math import isfinite, prod, sqrt
+from math import isfinite, prod, sin, sqrt
 import os
 from pathlib import Path
 import re
 from statistics import fmean, stdev
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from slopberg.core.instruments import AssetClass, Instrument, normalize_symbol
 from slopberg.core.pit import (
@@ -47,7 +47,12 @@ def _reject_non_finite(token: str) -> Any:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and isfinite(float(val))
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def _as_float(val: Any) -> float | None:
@@ -660,6 +665,68 @@ def _compute_sahm_rule(unrate_points: Sequence[Mapping[str, Any]]) -> dict[str, 
     }
 
 
+def _dated_liquidity_rows(raw: Any, resolved_day: date) -> Iterator[tuple[date, Mapping[str, Any]]]:
+    """Only observations and announced schedules known by the requested day are visible."""
+    if not isinstance(raw, list):
+        return
+    for row in raw:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            day = parse_iso_date(row.get("date"))
+        except ValueError:
+            continue
+        if row.get("known_at") is not None:
+            known = _parse_optional_date(row["known_at"])
+            if known is None or known > resolved_day:
+                continue
+        yield day, row
+
+
+def _sanitize_funding(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    levels = {key: _as_float(raw.get(key)) for key in (
+        "sofr_pct", "effr_pct", "iorb_pct", "sofr_effr_bp", "srf_usage_b",
+    )}
+    by_day: dict[date, dict[str, Any]] = {}
+    for day, point in _dated_liquidity_rows(raw.get("series"), resolved_day):
+        spread = _as_float(point.get("sofr_effr_bp"))
+        if day > resolved_day or spread is None:
+            continue
+        by_day[day] = {
+            "date": day.isoformat(),
+            "sofr_effr_bp": spread,
+            "on_rrp_b": _as_float(point.get("on_rrp_b")),
+        }
+    if not by_day and all(value is None for value in levels.values()):
+        return None
+    return {**levels, "series": [by_day[day] for day in sorted(by_day)[-120:]]}
+
+
+def _sanitize_settlements(raw: Any, resolved_day: date, snapshot_day: date) -> list[dict[str, Any]]:
+    # The settlement date can be in the future. Multiple issues can settle on the same date.
+    rows: list[dict[str, Any]] = []
+    for day, row in _dated_liquidity_rows(raw, resolved_day):
+        amounts = {key: _as_float(row.get(key)) for key in (
+            "gross_issuance_b", "maturities_b", "net_settlement_b",
+        )}
+        if all(value is None for value in amounts.values()):
+            continue
+        rows.append({
+            "date": day.isoformat(),
+            **amounts,
+            "security_type": _as_str(row.get("security_type"), 64) or "",
+            "note_zh": _as_str(row.get("note_zh"), 400) or "",
+            "note_en": _as_str(row.get("note_en"), 400) or "",
+        })
+    rows.sort(key=lambda row: row["date"])
+    # Keep the nearest announced issues first when applying the cap. Retain older rows if space permits.
+    upcoming = bisect_left(rows, snapshot_day.isoformat(), key=lambda row: row["date"])
+    end = min(len(rows), upcoming + 60)
+    return rows[max(0, end - 60):end]
+
+
 def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] | None:
     """Allowlist & PIT-validate local liquidity.json so private keys or future data can never leak."""
     if not isinstance(raw, Mapping):
@@ -773,7 +840,9 @@ def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] 
                 }
             )
 
-    if summary is None and not weeks and not balance_sheet and not rules:
+    funding = _sanitize_funding(raw.get("funding"), resolved_day)
+    settlements = _sanitize_settlements(raw.get("settlements"), resolved_day, doc_as_of)
+    if summary is None and not weeks and not funding and not balance_sheet and not settlements and not rules:
         return None
     return {
         "status": "ok",
@@ -781,14 +850,20 @@ def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] 
         "as_of": doc_as_of.isoformat(),
         "summary": summary,
         "forward_weeks": weeks,
+        "funding": funding,
+        "settlements": settlements,
         "anchors": anchors,
         "balance_sheet": balance_sheet,
         "rules": rules,
     }
 
 
+def _calendar_value(raw: Any) -> str | float | None:
+    return _as_str(raw, 120) if isinstance(raw, str) else _as_float(raw)
+
+
 def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Allowlist & PIT-filter local macro_calendar.json (suppressing future actuals & future FOMC diffs)."""
+    """Allowlist calendar metadata separately from realized results and dated FOMC diffs."""
     if not isinstance(raw, Mapping):
         return [], None
     events: list[dict[str, Any]] = []
@@ -801,16 +876,24 @@ def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[
             if sched_date is None:
                 continue
             known_date = _parse_optional_date(ev.get("known_at"))
-            tier = int(ev["tier"]) if isinstance(ev.get("tier"), int) and ev["tier"] in (1, 2, 3) else 2
+            tier = ev["tier"] if type(ev.get("tier")) is int and ev["tier"] in (1, 2, 3) else 2
             name_zh = _as_str(ev.get("name_zh"), 160) or _as_str(ev.get("name_en"), 160)
             if not name_zh:
                 continue
             status = _as_str(ev.get("status"), 32) or "awaiting_release"
-            actual = ev.get("actual")
-            # PIT guard: never leak realized actuals for events scheduled or known after resolved_day
-            if sched_date > resolved_day or (known_date is not None and known_date > resolved_day):
+            if sched_date > resolved_day or (ev.get("known_at") is not None and (known_date is None or known_date > resolved_day)):
                 status = "awaiting_release"
-                actual = None
+            released = status == "released_complete"
+            reaction = None
+            raw_reaction = ev.get("rates_reaction_bp")
+            if released and isinstance(raw_reaction, Mapping):
+                values = {key: _as_float(raw_reaction.get(key)) for key in ("dgs2_bp", "dgs10_bp")}
+                if any(value is not None for value in values.values()):
+                    reaction = values
+            try:
+                series_id = normalize_symbol(ev.get("series_id"))
+            except ValueError:
+                series_id = None
             events.append(
                 {
                     "event_id": _as_str(ev.get("event_id"), 64) or f"evt-{idx}",
@@ -822,8 +905,15 @@ def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[
                     "scheduled_date_et": sched_date.isoformat(),
                     "time_et": _as_str(ev.get("time_et"), 32) or "",
                     "reference_period": _as_str(ev.get("reference_period"), 32) or "",
-                    "prior": ev.get("prior") if isinstance(ev.get("prior"), (str, int, float)) and not isinstance(ev.get("prior"), bool) else None,
-                    "actual": actual if isinstance(actual, (str, int, float)) and not isinstance(actual, bool) else None,
+                    "prior": _calendar_value(ev.get("prior")),
+                    "consensus": _as_str(ev.get("consensus"), 120) or _as_str(ev.get("forecast"), 120),
+                    "actual": _calendar_value(ev.get("actual")) if released else None,
+                    "surprise": _as_str(ev.get("surprise"), 120) if released else None,
+                    "revision": _as_str(ev.get("revision"), 240) if released else None,
+                    "rates_reaction_bp": reaction,
+                    "series_id": series_id,
+                    "summary_zh": _as_str(ev.get("summary_zh"), 600),
+                    "summary_en": _as_str(ev.get("summary_en"), 600),
                 }
             )
 
@@ -1973,6 +2063,70 @@ def build_market_risk_view(
     }
 
 
+def _demo_funding(resolved_day: date) -> dict[str, Any]:
+    # Use the same weekday session convention as the demo provider.
+    series: list[dict[str, Any]] = []
+    day = resolved_day
+    while len(series) < 60:
+        if day.weekday() < 5:
+            lag = len(series)
+            series.append({
+                "date": day.isoformat(),
+                "sofr_effr_bp": round(4 - 0.09 * lag + 2.5 * sin(lag / 4) + 1.3 * sin(lag * 1.7), 1),
+                "on_rrp_b": round(42.8 + 1.2 * lag + 7 * sin(lag / 3), 1),
+            })
+        if day == date.min:
+            break
+        day -= timedelta(days=1)
+    return {
+        "sofr_pct": 4.17,
+        "effr_pct": 4.13,
+        "iorb_pct": 4.15,
+        "sofr_effr_bp": series[0]["sofr_effr_bp"],
+        "srf_usage_b": 0.2,
+        "series": series[::-1],
+    }
+
+
+def _demo_settlements(resolved_day: date, weeks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    # Net issuance drains reserves. Match the forward model for the first eight weeks.
+    weekly_net = [-week["debt_net_b"] for week in weeks] + [14.5, 8.0, 24.0, -4.5, 12.5]
+    rows: list[dict[str, Any]] = []
+    end = _safe_shift_date(resolved_day, 90)
+    for index, net in enumerate(weekly_net):
+        offset = 7 * index + 1
+        if offset > (end - resolved_day).days:
+            break
+        start = resolved_day + timedelta(days=offset)
+        week_end = min(_safe_shift_date(start, 6), end)
+        # Tuesday bill rollovers, plus a mid-month or month-end coupon settlement.
+        # Include the prior weekend in case a coupon rolls into this week on Monday.
+        for delta in range(-2, 7):
+            day = _safe_shift_date(start, delta)
+            if day.day != 15 and _safe_shift_date(day, 1).month == day.month:
+                continue
+            coupon = _safe_shift_date(day, 7 - day.weekday()) if day.weekday() >= 5 else day
+            if not start <= coupon <= week_end:
+                continue
+            rows.append({
+                "date": coupon.isoformat(), "security_type": "Coupon",
+                "gross_issuance_b": 125.0, "maturities_b": 98.0, "net_settlement_b": 27.0,
+                "note_zh": "中长期国债交割", "note_en": "Treasury note and bond settlement",
+            })
+            net -= 27.0
+            break
+        bill = _safe_shift_date(start, (1 - start.weekday()) % 7)
+        if bill > week_end or bill.weekday() != 1:
+            break
+        gross = 180.0 + 5 * (index % 4)
+        rows.append({
+            "date": bill.isoformat(), "security_type": "Bill",
+            "gross_issuance_b": gross, "maturities_b": round(gross - net, 1), "net_settlement_b": round(net, 1),
+            "note_zh": "短期国债滚动发行", "note_en": "Treasury bill rollover",
+        })
+    return sorted(rows, key=lambda row: row["date"])
+
+
 def build_liquidity_view(
     ctx: McpContext,
     *,
@@ -2009,8 +2163,8 @@ def build_liquidity_view(
     weeks: list[dict[str, Any]] = []
     cum_b, cum_t, cum_l = 0.0, 0.0, 0.0
     for idx, (wk, tag_zh, tag_en, base, tight, loose, tax_spend, debt_net, note_zh, note_en) in enumerate(raw_weeks):
-        w_start = _safe_shift_date(resolved_day, idx * 7)
-        w_end = _safe_shift_date(w_start, 4)
+        w_start = _safe_shift_date(resolved_day, idx * 7 + 1)
+        w_end = _safe_shift_date(w_start, 6)
         cum_b = round(cum_b + base, 2)
         cum_t = round(cum_t + tight, 2)
         cum_l = round(cum_l + loose, 2)
@@ -2034,6 +2188,7 @@ def build_liquidity_view(
             }
         )
 
+    funding = _demo_funding(resolved_day)
     return 200, {
         "status": "ok",
         "reason_code": "OK",
@@ -2047,11 +2202,13 @@ def build_liquidity_view(
             "headline_zh": "ON RRP 已降至 500 亿美元以下，后续税期与国债交割冲击将更直接传导至银行准备金与回购利差。",
             "headline_en": "ON RRP sits below $50B; upcoming tax receipts and Treasury settlements pass through more directly into bank reserves and repo spreads.",
             "tga_b": 742.5,
-            "on_rrp_b": 42.8,
+            "on_rrp_b": funding["series"][-1]["on_rrp_b"],
             "reserves_b": 3218.4,
-            "sofr_effr_bp": 4.0,
+            "sofr_effr_bp": funding["sofr_effr_bp"],
         },
         "forward_weeks": weeks,
+        "funding": funding,
+        "settlements": _demo_settlements(resolved_day, weeks),
         "anchors": {
             "as_of": resolved_day.isoformat(),
             "tga_start_b": 742.5,
@@ -2100,6 +2257,66 @@ def build_liquidity_view(
     }
 
 
+def _demo_calendar_events(
+    resolved_day: date, series_history: Mapping[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = [
+        {
+            "event_id": "evt-fomc-next", "family": "fomc", "tier": 1, "series_id": "DGS10",
+            "name_zh": "FOMC 利率决议", "name_en": "FOMC Rate Decision",
+            "scheduled_date_et": _safe_shift_date(resolved_day, 29).isoformat(), "time_et": "14:00 ET",
+            "reference_period": _safe_shift_date(resolved_day.replace(day=28), 5).strftime("%Y-%m"),
+            "prior": "4.00–4.25%", "consensus": "4.00–4.25%",
+            "summary_zh": "关注联邦基金利率目标区间与声明中的通胀措辞。",
+            "summary_en": "Watch the policy target range and the statement’s inflation language.",
+        },
+        {
+            "event_id": "evt-claims-1", "family": "claims", "tier": 2, "series_id": "UNRATE",
+            "name_zh": "初请失业金人数", "name_en": "Initial Jobless Claims",
+            "scheduled_date_et": _safe_shift_date(resolved_day, 2).isoformat(), "time_et": "08:30 ET",
+            "reference_period": resolved_day.isoformat(), "prior": "221K", "consensus": "224K",
+            "summary_zh": "周度初请失业金人数可与月度失业率对照。",
+            "summary_en": "Compare weekly initial claims with the monthly unemployment rate.",
+        },
+    ]
+    for family, sid, name_zh, name_en, days, summary_zh, summary_en in (
+        ("cpi", "CPI_YOY", "美国 CPI 通胀", "US CPI Inflation", 15,
+         "消费者价格指数较上年同月的变化。", "Annual change in the consumer price index."),
+        ("nfp", "UNRATE", "非农就业与失业率", "Nonfarm Payrolls & Unemployment", 10,
+         "就业报告中的失业率，单位为百分比。", "Unemployment rate from the monthly jobs report."),
+    ):
+        points = series_history.get(sid, [])
+        is_cpi = family == "cpi"
+        unit = "% YoY" if is_cpi else "%"
+        actual = f"{points[-1]['value']:.2f}{unit}" if points else None
+        common = {
+            "family": family, "tier": 1, "series_id": sid, "time_et": "08:30 ET",
+            "summary_zh": summary_zh, "summary_en": summary_en,
+        }
+        events.append({
+            **common, "event_id": f"evt-{family}-next", "name_zh": name_zh, "name_en": name_en,
+            "scheduled_date_et": _safe_shift_date(resolved_day, days).isoformat(),
+            "reference_period": resolved_day.strftime("%Y-%m"), "prior": actual,
+            "consensus": "2.6% YoY" if is_cpi else "4.1%",
+        })
+        if not points:
+            continue
+        # Link each prior result to the date when the corresponding observation became visible.
+        latest = points[-1]
+        surprise = -0.10 if is_cpi else 0.05
+        events.append({
+            **common, "event_id": f"evt-{family}-prev", "status": "released_complete",
+            "name_zh": f"{name_zh}（前次）", "name_en": f"{name_en} (Prior)",
+            "scheduled_date_et": latest["known_at"][:10], "known_at": latest["known_at"],
+            "reference_period": _safe_shift_date(parse_iso_date(latest["date"]), -1).strftime("%Y-%m"),
+            "prior": f"{points[-2]['value']:.2f}{unit}" if len(points) > 1 else None,
+            "consensus": f"{latest['value'] - surprise:.2f}{unit}", "actual": actual,
+            "surprise": f"{surprise:+.2f} pp", "revision": "0.00 pp" if is_cpi else "+0.02 pp",
+            "rates_reaction_bp": {"dgs2_bp": -6.0, "dgs10_bp": -4.0} if is_cpi else {"dgs2_bp": -3.5, "dgs10_bp": -2.0},
+        })
+    return _sanitize_calendar_payload({"events": events}, resolved_day)[0]
+
+
 def build_macro_view(
     ctx: McpContext,
     call_mcp: CallMcpFn,
@@ -2131,7 +2348,7 @@ def build_macro_view(
         ts_args: dict[str, Any] = {"dataset": "macro", "symbols": [sid], "interval": "1m"}
         if as_of:
             ts_args["as_of"] = as_of
-        ts_env = call_trailing("get_time_series", ts_args, list_key="points", tail_limit=36 if sid == "CPIAUCSL" else 60)
+        ts_env = call_trailing("get_time_series", ts_args, list_key="points", tail_limit=84)
         pts = (ts_env.get("data") or {}).get("points") or []
         if pts:
             series_history[sid] = pts
@@ -2152,7 +2369,7 @@ def build_macro_view(
             return {
                 "series_id": sid,
                 "value": float(pts[-1]["value"]),
-                "unit": unit,
+                "unit": pts[-1].get("unit") or unit,
                 "date": pts[-1].get("date"),
             }
         return {"series_id": sid, "value": None, "unit": unit, "date": None}
@@ -2192,20 +2409,9 @@ def build_macro_view(
     elif is_demo and bool(macro_latest):
         # Anchor demo calendar dates & reference periods causally to `resolved_day`
         prev_month_day = _safe_shift_date(resolved_day.replace(day=1), -1)
-        next_month_day = _safe_shift_date(resolved_day.replace(day=28), 5)
         curr_ym = resolved_day.strftime("%Y-%m")
         prev_ym = prev_month_day.strftime("%Y-%m")
-        next_ym = next_month_day.strftime("%Y-%m")
-        cpi_prior = f"{cpi['value']}% YoY" if cpi["value"] is not None else "—"
-        unrate_prior = f"{unrate['value']}%" if unrate["value"] is not None else "—"
-        calendar_events = [
-            {"event_id": "evt-fomc-next", "family": "fomc", "tier": 1, "name_zh": "FOMC 利率决议", "name_en": "FOMC Rate Decision", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 29).isoformat(), "time_et": "14:00 ET", "reference_period": next_ym, "prior": "4.00–4.25%", "actual": None},
-            {"event_id": "evt-cpi-next", "family": "cpi", "tier": 1, "name_zh": "美国 CPI 通胀", "name_en": "US CPI Inflation", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 15).isoformat(), "time_et": "08:30 ET", "reference_period": curr_ym, "prior": cpi_prior, "actual": None},
-            {"event_id": "evt-nfp-next", "family": "nfp", "tier": 1, "name_zh": "非农就业与失业率", "name_en": "Nonfarm Payrolls & Unemployment", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 10).isoformat(), "time_et": "08:30 ET", "reference_period": curr_ym, "prior": unrate_prior, "actual": None},
-            {"event_id": "evt-claims-1", "family": "claims", "tier": 2, "name_zh": "初请失业金人数", "name_en": "Initial Jobless Claims", "status": "awaiting_release", "scheduled_date_et": _safe_shift_date(resolved_day, 2).isoformat(), "time_et": "08:30 ET", "reference_period": resolved_day.isoformat(), "prior": "221K", "actual": None},
-            {"event_id": "evt-cpi-prev", "family": "cpi", "tier": 1, "name_zh": "美国 CPI 通胀（前次）", "name_en": "US CPI Inflation (Prior)", "status": "released_complete", "scheduled_date_et": _safe_shift_date(resolved_day, -16).isoformat(), "time_et": "08:30 ET", "reference_period": prev_ym, "prior": "2.7% YoY", "actual": cpi_prior},
-            {"event_id": "evt-nfp-prev", "family": "nfp", "tier": 1, "name_zh": "非农就业与失业率（前次）", "name_en": "Nonfarm Payrolls (Prior)", "status": "released_complete", "scheduled_date_et": _safe_shift_date(resolved_day, -23).isoformat(), "time_et": "08:30 ET", "reference_period": prev_ym, "prior": "4.2%", "actual": unrate_prior},
-        ]
+        calendar_events = _demo_calendar_events(resolved_day, series_history)
         fomc_diff = {
             "prev_meeting": prev_ym,
             "curr_meeting": curr_ym,
@@ -2259,6 +2465,7 @@ def build_macro_view(
     ]
 
     extra_items: list[dict[str, Any]] = []
+    rate_units = {"%": "%", "percent": "%", "pp": "pp", "percentage_points": "pp"}
     for sid, pts in series_history.items():
         if sid in known_core:
             continue
@@ -2270,7 +2477,7 @@ def build_macro_view(
                     "label_zh": sid,
                     "label_en": sid,
                     "value": obs["value"],
-                    "unit": obs["unit"] if obs["unit"] in ("%", "pp") else "",
+                    "unit": rate_units.get(obs["unit"].strip().lower(), ""),
                     "date": obs["date"],
                 }
             )
@@ -2915,8 +3122,8 @@ def build_onboarding_view(
                 },
             ],
             "template": {
-                "label_zh": "liquidity.json 可选扩展最小结构（须带合法 as_of 防未来函数）",
-                "label_en": "Optional liquidity.json minimal schema (requires PIT as_of)",
+                "label_zh": "可选 liquidity.json 示例（数据仅供演示，需填写 as_of 并替换为真实观测和已知结算计划）",
+                "label_en": "Optional liquidity.json example (demo values only). Set as_of and use actual observations and known schedules.",
                 "content": json.dumps(
                     {
                         "as_of": "2026-01-15",
@@ -2932,6 +3139,20 @@ def build_onboarding_view(
                             "sofr_effr_bp": 3.0,
                         },
                         "forward_weeks": [],
+                        "funding": {
+                            "sofr_pct": 4.16, "effr_pct": 4.13, "iorb_pct": 4.15, "sofr_effr_bp": 3.0, "srf_usage_b": 0,
+                            "series": [
+                                {"date": "2026-01-14", "sofr_effr_bp": 1.0, "on_rrp_b": 50.5},
+                                {"date": "2026-01-15", "sofr_effr_bp": 3.0, "on_rrp_b": 48.0},
+                            ],
+                        },
+                        "settlements": [
+                            {
+                                "date": "2026-01-20", "security_type": "Bill",
+                                "gross_issuance_b": 180.0, "maturities_b": 168.0, "net_settlement_b": 12.0,
+                                "note_zh": "短期国债滚动发行", "note_en": "Treasury bill rollover",
+                            }
+                        ],
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -3094,7 +3315,7 @@ def build_onboarding_view(
             "├── earnings_calls/<SYMBOL>.json   # 可选季度财报电话会逐字稿",
             "├── macro/<SERIES_ID>.json         # slopberg sync --macro 自动生成（FRED）",
             "├── market_risk.json               # 可选 VIX 期限结构、市场宽度、信用利差与板块强弱快照",
-            "├── liquidity.json                 # 可选八周财政流动性前瞻与 H.4.1 快照",
+            "├── liquidity.json                 # 可选八周前瞻、融资压力、国债结算与 H.4.1 快照",
             "├── macro_calendar.json            # 可选宏观事件日历与 FOMC 声明对比",
             "└── live_sessions.json             # 可选 FOMC 发布会鹰鸽信号与双语归档",
         ]
@@ -3112,7 +3333,7 @@ def build_onboarding_view(
             "├── earnings_calls/<SYMBOL>.json   # Optional quarterly earnings call transcripts",
             "├── macro/<SERIES_ID>.json         # Generated by: slopberg sync --macro (FRED)",
             "├── market_risk.json               # Optional VIX, breadth, credit and sector snapshots",
-            "├── liquidity.json                 # Optional 8-week Treasury/TGA & H.4.1 snapshot",
+            "├── liquidity.json                 # Optional 8-week outlook, funding, settlements and H.4.1 snapshot",
             "├── macro_calendar.json            # Optional macro calendar & FOMC statement diff",
             "└── live_sessions.json             # Optional FOMC live hawk-dove archive",
         ]

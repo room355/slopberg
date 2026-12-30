@@ -62,6 +62,7 @@ slopberg serve --provider local --data-dir ./local/data --privacy-mode analytics
 Expected local directory layout:
 - `prices/<SYMBOL>.json` — daily OHLCV bars (`slopberg sync --symbols`)
 - `macro/<SERIES_ID>.json` — FRED macro observations (`slopberg sync --macro`)
+- `liquidity.json`, `macro_calendar.json` — optional funding, Treasury settlement and economic release data
 - `market_risk.json` — optional dated snapshots for the Market Risk page
 - `fundamentals/<SYMBOL>.json` — SEC EDGAR filing-dated fundamentals (`slopberg sync --sec-cik`)
 - `valuations/<SYMBOL>.json`, `earnings_calls/<SYMBOL>.json`, `instruments.json`, `watchlist.json`, `decisions.json` (optional)
@@ -104,6 +105,17 @@ For optional local inputs, save a regular file at `./local/data/market_risk.json
 Each snapshot needs its observation date (`as_of`) and the time the data became available (`known_at`, with UTC offset or `Z`). Both must fall within the requested cutoffs. FRED CSV sync records retrieval time, so an earlier replay may exclude recently downloaded observations.
 
 Visible FRED high-yield (`BAMLH0A0HYM2`) and investment-grade (`BAMLC0A0CM`) spreads convert from percent to basis points. The page uses snapshot values for missing spreads, NFCI and MOVE. It uses `sector_strength` only when no sector ETF bars are visible. Enter returns in percent and excess returns in percentage points.
+
+### Liquidity and Macro (`#liquidity`, `#macro`)
+
+In `liquidity.json`, set `as_of` to the snapshot date (`YYYY-MM-DD`). Either section below can stand alone. Use finite numbers and report `_b` amounts in billions of US dollars.
+
+- **Funding Stress** reads `funding` with `sofr_pct`, `effr_pct`, `iorb_pct`, `sofr_effr_bp`, `srf_usage_b` and a `series` array of up to 120 points. Each point has `date`, `sofr_effr_bp` and optionally `on_rrp_b`. The 20/60/120-session chart uses only observations through the requested date.
+- **Settlements** reads up to 60 `settlements` rows with `date`, `security_type`, `gross_issuance_b`, `maturities_b`, `net_settlement_b`, `note_zh` and `note_en`. Include future dates only for schedules already known. The 14/30/60/90-day windows start on the snapshot date. Positive net issuance (gross issuance minus maturities) reduces market cash.
+
+In `macro_calendar.json`, each entry in `events` can include `consensus` (or `forecast`), `summary_zh`, `summary_en` and a `series_id` such as `UNRATE`. Open a calendar row or Tier-1 card to see the linked chart when loaded. The sheet shows `actual`, `surprise`, `revision` and `rates_reaction_bp` (`dgs2_bp`, `dgs10_bp`) only for `released_complete` events whose `scheduled_date_et` and any `known_at` are within the cutoff.
+
+Open an indicator card for 1Y, 3Y, 5Y or all available history (up to 84 observations). Switch between raw values, YoY (same month last year) and MoM (previous observation). Rates and spreads change in percentage points. Level series show percent changes only when the comparison value is positive.
 
 ### AI-Assisted Onboarding Skill (`skills/slopberg-onboard/SKILL.md`)
 

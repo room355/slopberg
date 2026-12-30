@@ -38,6 +38,12 @@ class TestWebTerminal(unittest.TestCase):
         ctx = McpContext.build(config=cfg, provider=DemoProvider(), registry=EngineRegistry.discover())
         return WebApp(ctx)
 
+    def _make_local_app(self, root: Path) -> WebApp:
+        return WebApp(McpContext.build(
+            config=SlopbergConfig(), provider=LocalCompositeProvider(data_dir=root),
+            registry=EngineRegistry.discover(include_entry_points=False),
+        ))
+
     def test_trades_annual_returns_compound_visible_history_and_require_benchmark_endpoints(self) -> None:
         class HistoryProvider(DemoProvider):
             def get_portfolio_history(self, **kwargs):
@@ -892,6 +898,84 @@ class TestWebTerminal(unittest.TestCase):
         self.assertEqual(notes["MULT"]["badge_zh"], "杠杆损耗")
         self.assertIn("12.5", notes["DEBT"]["detail_en"])
 
+    def test_demo_calendar_details_link_to_visible_series(self) -> None:
+        app = self._make_app()
+        _, _, body = app.dispatch("GET", "/api/terminal/macro?as_of=2025-05-09")
+        doc = json.loads(body)
+        self.assertEqual(len(doc["calendar"]), 6)
+        for event in doc["calendar"]:
+            self.assertIn(event["series_id"], doc["series_history"])
+            for key in ("summary_zh", "summary_en", "consensus"):
+                self.assertTrue(event[key])
+            released = event["status"] == "released_complete"
+            self.assertEqual(released, event["scheduled_date_et"] <= doc["as_of"])
+            for key in ("surprise", "revision", "rates_reaction_bp", "actual"):
+                self.assertEqual(event[key] is not None, released)
+            if released:
+                point = doc["series_history"][event["series_id"]][-1]
+                self.assertEqual(event["scheduled_date_et"], point["known_at"][:10])
+                self.assertEqual(float(event["actual"].split("%")[0]), point["value"])
+
+    def test_calendar_detail_exposes_results_only_when_known_and_released(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event = {
+                "tier": 1, "name_en": "Jobs", "status": "released_complete", "scheduled_date_et": "2025-04-03",
+                "known_at": "2025-04-04T12:30:00Z", "series_id": "UNRATE", "forecast": "4.0%",
+                "prior": 4.1, "actual": "3.9%", "surprise": "-0.1 pp", "revision": "4.2% to 4.1%",
+                "rates_reaction_bp": {"dgs2_bp": 0, "dgs10_bp": -2.5, "extra": "hidden"},
+                "summary_zh": "月度失业率", "summary_en": "Monthly unemployment rate", "extra": "hidden",
+            }
+            events = [
+                {**event, "event_id": "released", "consensus": "4.0% median"},
+                {**event, "event_id": "future", "scheduled_date_et": "2025-04-05"},
+                {**event, "event_id": "delayed", "known_at": "2025-04-05T14:00:00Z"},
+                {**event, "event_id": "pending", "status": "awaiting_release"},
+            ]
+            (root / "macro_calendar.json").write_text(json.dumps({"events": events}))
+            app = self._make_local_app(root)
+            status, _, body = app.dispatch("GET", "/api/terminal/macro?as_of=2025-04-04")
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            by_id = {row["event_id"]: row for row in doc["calendar"]}
+            released = by_id["released"]
+            self.assertEqual(doc["hero"]["latest_tier1"], released)
+            self.assertEqual(released["consensus"], "4.0% median")
+            self.assertEqual(released["rates_reaction_bp"], {"dgs2_bp": 0, "dgs10_bp": -2.5})
+            for key in ("actual", "surprise", "revision", "prior"):
+                self.assertEqual(released[key], event[key])
+            self.assertNotIn(b"hidden", body)
+            for key in ("future", "delayed", "pending"):
+                with self.subTest(event=key):
+                    row = by_id[key]
+                    self.assertEqual(row["status"], "awaiting_release")
+                    self.assertEqual(row["consensus"], event["forecast"])
+                    for field in ("series_id", "summary_zh", "summary_en"):
+                        self.assertEqual(row[field], event[field])
+                    for field in ("actual", "surprise", "revision", "rates_reaction_bp"):
+                        self.assertIsNone(row[field])
+
+    def test_macro_history_preserves_seven_years_and_rate_units(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            macro = root / "macro"
+            macro.mkdir()
+            for sid, unit in (("DGS3MO", "percent"), ("YIELDGAP", "percentage_points"), ("VIXCLS", "index")):
+                points = [
+                    {"observation_date": f"{year}-{month:02d}-01", "value": month, "unit": unit}
+                    for year in range(2018, 2027) for month in range(1, 13)
+                ]
+                (macro / f"{sid}.json").write_text(json.dumps(points))
+            app = self._make_local_app(root)
+            status, _, body = app.dispatch("GET", "/api/terminal/macro?as_of=2026-03-15")
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            items = next(g["items"] for g in doc["groups"] if g["id"] == "additional")
+            self.assertEqual({i["series_id"]: i["unit"] for i in items}, {"DGS3MO": "%", "YIELDGAP": "pp", "VIXCLS": ""})
+            for points in doc["series_history"].values():
+                self.assertEqual(len(points), 84)
+                self.assertEqual((points[0]["date"], points[-1]["date"]), ("2019-04-01", "2026-03-01"))
+
     def test_macro_derives_cpi_from_visible_exact_month_pairs_until_direct_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             macro = Path(tmp) / "macro"
@@ -901,7 +985,7 @@ class TestWebTerminal(unittest.TestCase):
                 (macro / f"A{i}.json").write_text('[{"observation_date":"2024-01-01","value":1}]')
             index = [
                 {"observation_date": f"{year}-{month:02d}-01", "value": 100}
-                for year in (2021, 2022, 2023)
+                for year in range(2017, 2024)
                 for month in range(1, 13)
             ]
             index.extend([
@@ -931,7 +1015,7 @@ class TestWebTerminal(unittest.TestCase):
             self.assertEqual((cpi["value"], cpi["date"], cpi["derived_from"]), (3.33, "2025-04-01", "CPIAUCSL"))
             self.assertEqual(cpi["known_at"], "2025-05-20T13:00:00+00:00")
             self.assertEqual(doc["series_history"]["CPI_YOY"][-1]["known_at"], cpi["known_at"])
-            self.assertEqual(len(doc["series_history"]["CPIAUCSL"]), 36)
+            self.assertEqual(len(doc["series_history"]["CPIAUCSL"]), 84)
             self.assertEqual(
                 [(p["date"], p["value"]) for p in doc["series_history"]["CPI_YOY"] if p["date"] >= "2025"],
                 [("2025-01-01", 2.5), ("2025-04-01", 3.33)],
@@ -1290,6 +1374,11 @@ class TestWebTerminal(unittest.TestCase):
             self.assertEqual(sample["credit"]["hy_oas_bp"], 325)
             self.assertEqual(sample["sectors"][0]["symbol"], "XLK")
             self.assertEqual(sample["vix"]["ratio"], 0.9)
+            (Path(tmp) / "liquidity.json").write_text(steps_by_id["macro_liquidity"]["template"]["content"])
+            _, _, body = self._make_local_app(Path(tmp)).dispatch("GET", "/api/terminal/liquidity?as_of=2026-01-15")
+            liquidity = json.loads(body)
+            self.assertEqual(liquidity["funding"]["series"][-1]["sofr_effr_bp"], liquidity["summary"]["sofr_effr_bp"])
+            self.assertEqual(liquidity["settlements"][0]["net_settlement_b"], 12)
         # All env export examples must be shell-parseable (properly quoted)
         for ev in doc_r["env_vars"]:
             tokens = shlex.split(ev["example"])
@@ -1371,6 +1460,127 @@ class TestWebTerminal(unittest.TestCase):
             _, payload_bad = build_onboarding_view(ctx_bad, app_bad._call_mcp, env=fake_env)
             pf_bad = next(s for s in payload_bad["steps"] if s["id"] == "portfolio")
             self.assertIn("异常", pf_bad["status_detail_zh"])
+
+    def test_demo_funding_sessions_and_announced_settlements_follow_as_of(self) -> None:
+        app = self._make_app()
+        cutoff = date(2025, 2, 14)
+        endpoint = f"/api/terminal/liquidity?as_of={cutoff}"
+        status, _, body = app.dispatch("GET", endpoint)
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        funding = doc["funding"]
+        self.assertEqual(funding, json.loads(app.dispatch("GET", endpoint)[2])["funding"])
+        dates = [date.fromisoformat(p["date"]) for p in funding["series"]]
+        self.assertEqual(len(dates), 60)
+        self.assertEqual(dates, sorted(set(dates)))
+        self.assertEqual(dates[-1], cutoff)
+        self.assertTrue(all(d.weekday() < 5 for d in dates))
+        spread = doc["summary"]["sofr_effr_bp"]
+        self.assertEqual(funding["series"][-1]["sofr_effr_bp"], spread)
+        self.assertEqual(funding["sofr_effr_bp"], spread)
+        self.assertAlmostEqual((funding["sofr_pct"] - funding["effr_pct"]) * 100, spread)
+        rows = doc["settlements"]
+        offsets = [(date.fromisoformat(row["date"]) - cutoff).days for row in rows]
+        self.assertTrue(all(0 < d <= 90 for d in offsets))
+        for start, end in ((0, 14), (14, 30), (30, 60), (60, 90)):
+            self.assertTrue(any(start < d <= end for d in offsets))
+        self.assertGreater(len({row["security_type"] for row in rows}), 1)
+        for row in rows:
+            self.assertAlmostEqual(row["net_settlement_b"], row["gross_issuance_b"] - row["maturities_b"])
+        # A weekend month-end can roll into the next forward week.
+        for as_of in ("2025-02-14", "2025-05-27", "2025-06-01"):
+            _, _, body = app.dispatch("GET", f"/api/terminal/liquidity?as_of={as_of}")
+            forecast = json.loads(body)
+            for week in forecast["forward_weeks"]:
+                issues = [r for r in forecast["settlements"] if week["start_date"] <= r["date"] <= week["end_date"]]
+                self.assertAlmostEqual(sum(r["net_settlement_b"] for r in issues), -week["debt_net_b"])
+
+    def test_local_funding_uses_only_visible_finite_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self._make_local_app(root)
+            path = root / "liquidity.json"
+            cutoff = date(2026, 1, 2)
+            funding = {
+                "sofr_pct": 4.11, "effr_pct": 4.12, "sofr_effr_bp": -1,
+                "iorb_pct": "4.15", "srf_usage_b": False, "extra": "hidden",
+                "series": [
+                    {"date": "2026-01-03", "sofr_effr_bp": 999},
+                    {"date": "2025-12-29", "known_at": "2026-01-03", "sofr_effr_bp": 999},
+                    {"date": "2026-01-01", "sofr_effr_bp": True},
+                    {"date": "2025-12-30", "sofr_effr_bp": "NaN"},
+                    {"date": "2025-12-31bad", "sofr_effr_bp": 2},
+                    {"date": "2026-01-02", "sofr_effr_bp": -1, "on_rrp_b": 0, "extra": "hidden"},
+                    {"date": "2025-12-31", "sofr_effr_bp": 0, "on_rrp_b": "NaN"},
+                ],
+            }
+            payload = {"as_of": cutoff.isoformat(), "funding": funding}
+            path.write_text(json.dumps(payload))
+            endpoint = "/api/terminal/liquidity?as_of=2026-01-02"
+            status, _, body = app.dispatch("GET", endpoint)
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            self.assertEqual(doc["status"], "ok")
+            self.assertIsNone(doc["summary"])
+            self.assertFalse(doc.get("settlements"))
+            self.assertEqual(doc["funding"], {
+                "sofr_pct": 4.11, "effr_pct": 4.12, "sofr_effr_bp": -1,
+                "iorb_pct": None, "srf_usage_b": None,
+                "series": [
+                    {"date": "2025-12-31", "sofr_effr_bp": 0, "on_rrp_b": None},
+                    {"date": "2026-01-02", "sofr_effr_bp": -1, "on_rrp_b": 0},
+                ],
+            })
+            funding["series"] = [
+                {"date": (cutoff - timedelta(days=i)).isoformat(), "sofr_effr_bp": i}
+                for i in range(122, -2, -1)
+            ]
+            path.write_text(json.dumps(payload))
+            series = json.loads(app.dispatch("GET", endpoint)[2])["funding"]["series"]
+            self.assertEqual(len(series), 120)
+            self.assertEqual((series[0]["sofr_effr_bp"], series[-1]["date"]), (119, "2026-01-02"))
+            for bad in ('{"sofr_pct":1e309}', '{"sofr_pct":NaN}', '{"series":[{"date":"2026-01-03","sofr_effr_bp":1}]}'):
+                path.write_text('{"as_of":"2026-01-02","funding":' + bad + '}')
+                self.assertEqual(json.loads(app.dispatch("GET", endpoint)[2])["status"], "empty")
+
+    def test_settlements_preserve_announced_dates_and_cap_ordered_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self._make_local_app(root)
+            day = date(2026, 1, 2)
+            rows = [
+                {"date": "2026-01-05T01:02", "net_settlement_b": 99},
+                {"date": "2026-02-30", "net_settlement_b": 99},
+                {"date": "2026-01-03", "net_settlement_b": False},
+                {"date": "2026-01-05", "gross_issuance_b": 55, "maturities_b": 70.2, "net_settlement_b": -15.2,
+                 "security_type": "Bill", "note_zh": "短债", "note_en": "Roll", "private": "hidden"},
+                {"date": "2026-01-05", "net_settlement_b": 0, "security_type": "Note", "gross_issuance_b": "Inf"},
+                {"date": "2026-01-04", "known_at": "2026-01-03", "net_settlement_b": 99},
+            ]
+            rows.extend({"date": (day + timedelta(days=i)).isoformat(), "net_settlement_b": i}
+                        for i in range(80, 3, -1))
+            # A file can also contain prior issues. They must not displace the upcoming schedule.
+            rows.extend({"date": (day - timedelta(days=i)).isoformat(), "net_settlement_b": -i}
+                        for i in range(1, 62))
+            payload = {"as_of": day.isoformat(), "settlements": rows}
+            path = root / "liquidity.json"
+            path.write_text(json.dumps(payload))
+            endpoint = "/api/terminal/liquidity?as_of=2026-01-02"
+            status, _, body = app.dispatch("GET", endpoint)
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            self.assertEqual(doc["status"], "ok")
+            self.assertIsNone(doc["summary"])
+            self.assertFalse(doc.get("funding"))
+            settlements = doc["settlements"]
+            self.assertEqual(len(settlements), 60)
+            self.assertEqual(settlements[0], {k: v for k, v in rows[3].items() if k != "private"})
+            self.assertEqual((settlements[1]["security_type"], settlements[1]["net_settlement_b"]), ("Note", 0))
+            self.assertIsNone(settlements[1]["gross_issuance_b"])
+            self.assertEqual(settlements[-1]["net_settlement_b"], 61)
+            for field in ("as_of", "known_at"):
+                path.write_text(json.dumps({**payload, field: "2026-01-03"}))
+                self.assertEqual(json.loads(app.dispatch("GET", endpoint)[2])["status"], "empty")
 
     def test_partial_liquidity_without_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -493,9 +493,9 @@ export function svgAnnualReturnsChart(rows) {
 }
 
 /**
- * Single series area + line SVG chart (Macro series & DXY sparklines).
+ * Single series area + line SVG chart. Spreads can include a zero reference.
  */
-export function svgAreaLineChart(points, { valueKey = "value", dateKey = "date", stroke = "#ffb000", height = 160 } = {}) {
+export function svgAreaLineChart(points, { valueKey = "value", dateKey = "date", stroke = "#ffb000", height = 160, zeroLine = false } = {}) {
   const W = 680;
   const H = height;
   const padL = 50;
@@ -503,18 +503,21 @@ export function svgAreaLineChart(points, { valueKey = "value", dateKey = "date",
   const padT = 12;
   const padB = 22;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
-  const valid = (points || []).filter((p) => typeof p[valueKey] === "number");
-  if (valid.length < 2) {
+  const finite = p => Number.isFinite(p?.[valueKey]);
+  const vals = (points || []).filter(finite).map(p => p[valueKey]);
+  if (!vals.length) {
     svg.appendChild(svgEl("text", { x: 18, y: H / 2, fill: "#a69e8e", "font-size": 12 }, pick("暂无足够观测点", "Insufficient observations")));
     return svg;
   }
-  const vals = valid.map((p) => p[valueKey]);
+  // Trim leading/trailing gaps but keep internal missing periods on the time axis.
+  const visible = points.slice(points.findIndex(finite), points.findLastIndex(finite) + 1);
+  if (zeroLine) vals.push(0);
   const minV = Math.min(...vals);
   const maxV = Math.max(...vals);
   const span = maxV - minV || 1;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
-  const xAt = (i) => padL + (i / (valid.length - 1)) * plotW;
+  const xAt = (i) => padL + (visible.length === 1 ? 0.5 : i / (visible.length - 1)) * plotW;
   const yAt = (v) => padT + (1 - (v - minV) / span) * plotH;
 
   for (const frac of [0, 0.5, 1]) {
@@ -525,15 +528,33 @@ export function svgAreaLineChart(points, { valueKey = "value", dateKey = "date",
     );
   }
 
-  const coords = valid.map((p, i) => [xAt(i), yAt(p[valueKey])]);
-  const linePath = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
-  svg.appendChild(svgEl("path", { d: areaPath, fill: stroke, opacity: "0.14" }));
-  svg.appendChild(svgEl("path", { d: linePath, fill: "none", stroke, "stroke-width": 2 }));
+  const baseline = (zeroLine ? yAt(0) : padT + plotH).toFixed(1);
+  if (zeroLine) {
+    svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: baseline, y2: baseline, stroke: "#91bff7", "stroke-dasharray": "5 3" }));
+  }
+  const segment = [];
+  visible.forEach((point, i) => {
+    if (!finite(point)) return;
+    const x = xAt(i).toFixed(1), y = yAt(point[valueKey]).toFixed(1);
+    segment.push([x, y]);
+    if (finite(visible[i + 1])) return;
+    if (segment.length === 1) {
+      svg.appendChild(svgEl("circle", { cx: x, cy: y, r: 2.5, fill: stroke }));
+    } else {
+      const linePath = `M${segment.join(" L")}`;
+      const areaPath = `${linePath} L${x},${baseline} L${segment[0][0]},${baseline} Z`;
+      svg.append(
+        svgEl("path", { d: areaPath, fill: stroke, opacity: "0.14" }),
+        svgEl("path", { d: linePath, fill: "none", stroke, "stroke-width": 2 }),
+      );
+    }
+    segment.length = 0;
+  });
 
-  for (const [idx, anchor] of [[0, "start"], [valid.length - 1, "end"]]) {
+  const labels = visible.length === 1 ? [[0, "middle"]] : [[0, "start"], [visible.length - 1, "end"]];
+  for (const [idx, anchor] of labels) {
     svg.appendChild(
-      svgEl("text", { x: xAt(idx), y: H - 5, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, valid[idx][dateKey] || ""),
+      svgEl("text", { x: xAt(idx), y: H - 5, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, visible[idx][dateKey] || ""),
     );
   }
   return svg;

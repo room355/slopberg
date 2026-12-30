@@ -141,10 +141,13 @@ Optional companion files in `./local/data/`:
    }
    ```
 
-3. **Optional Macro/Liquidity/Live Overlays** (regular non-symlink JSON files inside `./local/data/`, always including PIT `as_of` / `started_at` dates):
-   - `liquidity.json` (8-week reserve forward model & H.4.1 balance sheet)
-   - `macro_calendar.json` (upcoming/released macro events & FOMC statement diff)
-   - `live_sessions.json` (FOMC press conference hawk-dove signals & bilingual segments)
+3. **Optional Macro/Liquidity/Live Overlays**. Save regular, non-symlink JSON files in `./local/data/`. Use ISO dates and finite numbers. Omit missing sections.
+   - `liquidity.json` requires `as_of`. Record `known_at` when available. Each section works independently of the 8-week reserve model and H.4.1 balance sheet.
+     - In `funding`, supply `sofr_pct`, `effr_pct`, `iorb_pct`, `sofr_effr_bp`, `srf_usage_b` and a `series` array of up to 120 points with `date`, `sofr_effr_bp` and optional `on_rrp_b`. Check the 20/60/120-session chart against observations available through the cutoff.
+     - In `settlements`, supply up to 60 schedule rows with `date`, `security_type`, `gross_issuance_b`, `maturities_b`, `net_settlement_b`, `note_zh` and `note_en`. Use USD billions for `_b` amounts. Verify net issuance equals gross issuance minus maturities. Check the 14/30/60/90-day totals against the schedule known at the cutoff.
+   - In `macro_calendar.json`, give each `events` entry a `name_en` or `name_zh`, `scheduled_date_et`, `time_et` and `status` (`awaiting_release` or `released_complete`). Optional fields include `prior`, `consensus` (or `forecast`), `summary_zh`, `summary_en` and `series_id` for a linked chart. Keep summaries safe to show before release. Record the actual availability time in `known_at`. Only released events within both date cutoffs can show `actual`, `surprise`, `revision` and `rates_reaction_bp` (`dgs2_bp`, `dgs10_bp`). The file also supports an optional `fomc_diff`.
+   - Open a Macro indicator to compare 1Y/3Y/5Y/All history in Raw, YoY and MoM views. Verify changes in percentage points for rates and spreads, and percent changes against positive prior levels for indexes.
+   - `live_sessions.json` contains FOMC press conference hawk-dove signals and bilingual segments. Include `started_at` for each session.
 
 4. For **optional market risk history**, save `./local/data/market_risk.json` as a regular file up to 5 MiB. Supply one snapshot, an array or the envelope below. Use finite numbers and omit unavailable metrics. Replace all sample values with sourced observations.
 

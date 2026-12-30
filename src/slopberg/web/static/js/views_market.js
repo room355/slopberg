@@ -450,6 +450,91 @@ export async function renderMarketRiskView(root, gen) {
   root.replaceChildren(...nodes);
 }
 
+function liquidityMetrics(rows) {
+  return el("div", { class: "lq-overview lq-kpis" }, ...rows.map(([name, value, tone]) =>
+    el("div", { class: "lq-tile", "data-tone": tone }, el("strong", {}, name), el("b", {}, value))));
+}
+
+function fundingPanel(funding) {
+  const { sofr_pct, effr_pct, iorb_pct, sofr_effr_bp, srf_usage_b } = funding;
+  const series = funding.series || [];
+  const tone = sofr_effr_bp == null ? "muted" : sofr_effr_bp > 0 ? "watch" : "calm";
+  const count = el("small", { "aria-live": "polite" });
+  const plot = el("div", { class: "oss-svg-box lq-spread" });
+  function draw() {
+    const points = series.slice(-state.liquidityFundingWindow);
+    count.textContent = pick(`${points.length} 个交易日`, points.length === 1 ? "1 session" : `${points.length} sessions`);
+    plot.replaceChildren(svgAreaLineChart(points, { valueKey: "sofr_effr_bp", height: 190, zeroLine: true }));
+  }
+  draw();
+  return el("section", { class: "lq-panel", "data-guide-target": "lq-funding" },
+    el("h2", {}, pick("融资压力与回购利差", "Funding & Repo Stress")),
+    liquidityMetrics([
+      ["SOFR", fmtNum(sofr_pct, 2, "%")],
+      ["EFFR", fmtNum(effr_pct, 2, "%")],
+      ["IORB", fmtNum(iorb_pct, 2, "%")],
+      ["SOFR − EFFR", fmtSigned(sofr_effr_bp, 1, " bp"), tone],
+      [pick("SRF 用量", "SRF Usage"), srf_usage_b == null ? "—" : `$${fmtNum(srf_usage_b, 1)}B`],
+    ]),
+    el("div", { class: "lq-row" },
+      el("h3", {}, "SOFR − EFFR (bp) · ", count),
+      riskPeriods(pick("回购利差窗口", "Repo spread window"), [20, 60, 120], "liquidityFundingWindow", draw)),
+    plot,
+    el("p", { class: "lq-muted" },
+      series.length ? pick("蓝色虚线为 0 bp。", "The dashed blue line marks 0 bp. ") : null,
+      pick("利差 ≤ 0 bp 为平稳，> 0 bp 需观察。", "Calm at or below zero, watch above zero.")));
+}
+
+function settlementPanel(settlements, asOf) {
+  const start = Date.parse(asOf);
+  const body = el("div", { "aria-live": "polite" });
+  function draw() {
+    // Both endpoints are ISO calendar dates, so day boundaries are UTC throughout.
+    const end = start + state.liquiditySettlementHorizon * 86400000;
+    const rows = settlements.filter(row => {
+      const date = Date.parse(row.date);
+      return date >= start && date <= end;
+    });
+    if (!rows.length) {
+      body.replaceChildren(el("p", { class: "lq-muted" }, pick("所选期限内暂无结算记录。", "No settlements in this horizon.")));
+      return;
+    }
+    // A partial column cannot supply a reliable total.
+    const sum = key => rows.every(row => Number.isFinite(row[key]))
+      ? rows.reduce((total, row) => total + row[key], 0) : null;
+    const net = sum("net_settlement_b");
+    const head = [pick("日期", "Date"), pick("品种", "Security"), pick("发行", "Issuance"),
+      pick("到期", "Maturities"), pick("净结算 ($B)", "Net settlement ($B)"), pick("说明", "Note")];
+    const table = el("table", { class: "lq-table lq-settlements" },
+      el("thead", {}, el("tr", {}, ...head.map(label => el("th", { scope: "col" }, label)))),
+      el("tbody", {}, ...rows.map(row => el("tr", {},
+        el("td", {}, row.date),
+        el("td", {}, row.security_type || "—"),
+        el("td", {}, fmtNum(row.gross_issuance_b, 1)),
+        el("td", {}, fmtNum(row.maturities_b, 1)),
+        el("td", { class: "lq-change" }, fmtSigned(row.net_settlement_b, 1)),
+        el("td", {}, pick(row.note_zh || row.note_en, row.note_en || row.note_zh) || "—")))));
+    body.replaceChildren(
+      liquidityMetrics([
+        [pick("发行总额", "Gross issuance"), fmtNum(sum("gross_issuance_b"), 1)],
+        [pick("到期总额", "Maturities"), fmtNum(sum("maturities_b"), 1)],
+        [pick("累计净结算", "Net settlement"), fmtSigned(net, 1)],
+        [pick("净现金影响", "Net cash impact"), fmtSigned(net == null ? null : -net, 1)],
+      ]),
+      el("p", { class: "lq-muted" }, pick(
+        "金额单位为十亿美元。净结算为发行减到期，正值表示市场现金流出。",
+        "Amounts in $B. Net settlement equals issuance less maturities. A positive net settlement drains market cash.",
+      )),
+      el("div", { class: "liquidity-scroll" }, table));
+  }
+  draw();
+  return el("section", { class: "lq-panel", "data-guide-target": "lq-settlements" },
+    el("header", { class: "lq-row" },
+      el("h2", {}, pick("国债净结算前瞻", "Treasury Settlements Calendar")),
+      riskPeriods(pick("结算期限", "Settlement horizon"), [14, 30, 60, 90], "liquiditySettlementHorizon", draw)),
+    body);
+}
+
 export async function renderLiquidityView(root, gen) {
   document.title = `${tr("nav_liquidity")} · ${tr("brand")}`;
   const { ok, data: doc } = await fetchJson("/api/terminal/liquidity");
@@ -458,13 +543,18 @@ export async function renderLiquidityView(root, gen) {
   const sum = doc?.summary;
   const hasSummary = sum && Object.keys(sum).length > 0;
   const weeks = doc?.forward_weeks || [];
+  const funding = doc?.funding;
+  const hasFunding = funding && (funding.series?.length || Object.values(funding).some(Number.isFinite));
   const balance = doc?.balance_sheet || [];
+  const settlements = doc?.settlements || [];
   const rules = doc?.rules || [];
   const lqTabs = [
-    ["forward", weeks.length === 8 ? tr("tab_lq_forward") : pick("资金前瞻", `${weeks.length}W Forward`), weeks],
-    ["balance", tr("tab_lq_balance"), balance],
-    ["rules", tr("tab_lq_rules"), rules],
-  ].filter(([, , rows]) => rows.length > 0);
+    ["forward", weeks.length === 8 ? tr("tab_lq_forward") : pick("资金前瞻", `${weeks.length}W Forward`), weeks.length],
+    ["funding", tr("tab_lq_funding"), hasFunding],
+    ["balance", tr("tab_lq_balance"), balance.length],
+    ["settlements", tr("tab_lq_settlements"), settlements.length],
+    ["rules", tr("tab_lq_rules"), rules.length],
+  ].filter(([, , available]) => available);
   if (!ok || !doc || (!hasSummary && !lqTabs.length)) {
     root.replaceChildren(
       pageBar(tr("nav_liquidity")),
@@ -489,6 +579,8 @@ export async function renderLiquidityView(root, gen) {
   const activateTab = (key) => {
     state.liquidityTab = key;
     drawPanel();
+    // Keep the selected button in view when the sticky tab strip scrolls horizontally.
+    root.querySelector(".lq-tabs")?.querySelector('[aria-pressed="true"]')?.focus?.();
   };
 
   const drawPanel = () => {
@@ -545,7 +637,7 @@ export async function renderLiquidityView(root, gen) {
       panel.appendChild(
         el(
           "div",
-          { class: "lq-tabs", "data-guide-target": "lq-tabs" },
+          { class: "lq-tabs", role: "group", "aria-label": tr("nav_liquidity"), "data-guide-target": "lq-tabs" },
           ...lqTabs.map(([k, lbl]) =>
             el(
               "button",
@@ -698,6 +790,8 @@ export async function renderLiquidityView(root, gen) {
       }
     }
 
+    if (state.liquidityTab === "funding") panel.appendChild(fundingPanel(funding));
+
     if (state.liquidityTab === "balance") {
       panel.appendChild(
         el(
@@ -719,6 +813,8 @@ export async function renderLiquidityView(root, gen) {
         ),
       );
     }
+
+    if (state.liquidityTab === "settlements") panel.appendChild(settlementPanel(settlements, doc.as_of));
 
     if (state.liquidityTab === "rules") {
       panel.appendChild(
@@ -791,6 +887,18 @@ export async function renderLiquidityView(root, gen) {
           whyZh: "把宏观叙事落到可复算的恒等式上，避免凭感觉猜流动性松紧。",
           whyEn: "Grounding liquidity narratives in the accounting identity replaces guesswork with verifiable math.",
         },
+        hasFunding && {
+          nameZh: "融资压力",
+          nameEn: "Funding",
+          tab: "funding",
+          target: "lq-funding",
+          titleZh: "回购利差是否持续高于零？",
+          titleEn: "Is the repo spread staying above zero?",
+          lookZh: "切换 20D、60D 和 120D，比较 SOFR 与 EFFR 的利差走势，并核对 SRF 用量。",
+          lookEn: "Switch between 20D, 60D and 120D to compare SOFR with EFFR. Check SRF usage alongside the spread.",
+          readZh: `已载入 ${funding.series?.length || 0} 个利差观测值。`,
+          readEn: `${funding.series?.length || 0} spread observations loaded.`,
+        },
         balance.length > 0 && {
           nameZh: "资产负债表",
           nameEn: "Balance",
@@ -804,6 +912,18 @@ export async function renderLiquidityView(root, gen) {
           readEn: `${balance.length} H.4.1 items loaded.`,
           whyZh: "周度 H.4.1 能验证前瞻模型是否兑现，并及时发现准备金超预期下滑。",
           whyEn: "Weekly H.4.1 releases verify whether projected drains materialized into bank reserves.",
+        },
+        settlements.length > 0 && {
+          nameZh: "结算前瞻",
+          nameEn: "Settlements",
+          tab: "settlements",
+          target: "lq-settlements",
+          titleZh: "哪些结算日的现金影响最大？",
+          titleEn: "Which settlement dates move the most cash?",
+          lookZh: "切换前瞻期限，对比发行额与到期额。净结算为正时，市场现金流出。",
+          lookEn: "Change the horizon to compare issuance with maturities. A positive net settlement takes cash out of the market.",
+          readZh: `已载入 ${settlements.length} 条国债结算记录。`,
+          readEn: `${settlements.length} Treasury settlement records loaded.`,
         },
         rules.length > 0 && {
           nameZh: "规则提醒",
@@ -826,6 +946,119 @@ export async function renderLiquidityView(root, gen) {
   drawPanel();
 }
 
+function macroOptions(label, options, selected, onSelect) {
+  const buttons = options.map(([value, text]) => el("button", {
+    type: "button", "aria-pressed": String(selected === value),
+    onclick: (event) => {
+      for (const button of buttons) button.setAttribute("aria-pressed", String(button === event.currentTarget));
+      onSelect(value);
+    },
+  }, text));
+  return el("div", { class: "macro-filters", role: "group", "aria-label": label }, ...buttons);
+}
+
+function macroFact(label, value, highlight = false) {
+  return el("div", {}, el("dt", {}, label), el("dd", { class: highlight ? "macro-key-value" : null }, value ?? "—"));
+}
+
+function monthNumber(date) {
+  return Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7));
+}
+
+function macroChanges(points, mode, isRate) {
+  if (mode === "raw") return points;
+  const byMonth = mode === "yoy" ? new Map(points.map(p => [monthNumber(p.date), p.value])) : null;
+  return points.map(({ date, value }, i) => {
+    const prev = byMonth ? byMonth.get(monthNumber(date) - 12) : points[i - 1]?.value;
+    if (!Number.isFinite(value) || !Number.isFinite(prev) || (!isRate && prev <= 0)) {
+      return { date, value: null };
+    }
+    const change = isRate ? value - prev : (value / prev - 1) * 100;
+    return { date, value: Number.isFinite(change) ? change : null };
+  });
+}
+
+function openMacroHistory(item, history) {
+  const points = history?.length ? history : (item.date && Number.isFinite(item.value) ? [item] : []);
+  const isRate = ["%", "pp", "percent", "percentage_points"].includes(item.unit || points.at(-1)?.unit)
+    || /^DGS\d/.test(item.series_id) || ["T10Y2Y", "UNRATE", "CPI_YOY"].includes(item.series_id);
+  const output = el("div", { "aria-live": "polite" });
+  let months = 0;
+  let mode = "raw";
+
+  function draw() {
+    // Compare against the full history before trimming to the visible months.
+    const transformed = macroChanges(points, mode, isRate);
+    const last = transformed.at(-1);
+    const cutoff = months && last ? monthNumber(last.date) - months : null;
+    const visible = cutoff == null ? transformed : transformed.filter(p => monthNumber(p.date) > cutoff);
+    const values = visible.map(p => p.value).filter(Number.isFinite);
+    const unit = mode === "raw" ? item.unit || "" : isRate ? " pp" : "%";
+    const format = value => fmtNum(value, 2, unit);
+    output.replaceChildren(
+      el("dl", { class: "macro-stats" },
+        macroFact(`${pick("最新值", "Latest")} · ${last?.date || "—"}`, format(last?.value), true),
+        macroFact(pick("最低", "Min"), values.length ? format(Math.min(...values)) : null),
+        macroFact(pick("最高", "Max"), values.length ? format(Math.max(...values)) : null)),
+      el("div", { class: "oss-svg-box" }, svgAreaLineChart(visible, { height: 220, zeroLine: mode !== "raw" })),
+    );
+    if (mode !== "raw") {
+      output.appendChild(el("small", {}, isRate
+        ? pick("利率和利差按百分点（pp）显示变化。", "Rate and spread changes are in percentage points (pp).")
+        : pick("缺少可比值或基数非正时不计算涨幅。", "Changes require a positive comparison value.")));
+    }
+  }
+
+  const controls = el("div", { class: "macro-sheet-bar" },
+    macroOptions(pick("时间范围", "Range"), [[12, "1Y"], [36, "3Y"], [60, "5Y"], [0, pick("全部", "All")]],
+      months, value => { months = value; draw(); }),
+    macroOptions(pick("数据变换", "Transform"), [
+      ["raw", pick("原始值", "Raw")], ["yoy", pick("同比 YoY%", "YoY%")], ["mom", pick("环比 MoM%", "MoM%")],
+    ], mode, value => { mode = value; draw(); }));
+  draw();
+  const name = pick(item.label_zh, item.label_en);
+  openSheet(name && name !== item.series_id ? `${item.series_id} · ${name}` : item.series_id,
+    el("div", { class: "macro-sheet" }, controls, output));
+}
+
+function eventSchedule(ev) {
+  if (!ev.time_et) return ev.scheduled_date_et;
+  const time = /\bET$/i.test(ev.time_et) ? ev.time_et : `${ev.time_et} ET`;
+  return `${ev.scheduled_date_et} ${time}`;
+}
+
+function openMacroEvent(ev, histMap) {
+  const released = ev.status === "released_complete";
+  const status = released ? pick("已公布", "Released") : pick("待公布", "Awaiting release");
+  const reaction = released && ev.rates_reaction_bp;
+  const summary = pick(ev.summary_zh, ev.summary_en) || ev.summary_zh || ev.summary_en;
+  const history = ev.series_id && histMap[ev.series_id];
+  const yieldMoves = [["2Y", reaction?.dgs2_bp], ["10Y", reaction?.dgs10_bp]]
+    .filter(([, value]) => Number.isFinite(value));
+  openSheet(`${pick("事件详情", "Event Detail")} · ${pick(ev.name_zh, ev.name_en)}`,
+    el("div", { class: "macro-sheet macro-event-sheet" },
+      el("div", { class: "macro-event-badges" },
+        el("span", { class: "macro-tag" }, `Tier-${ev.tier}`),
+        el("span", { class: "macro-soft" }, status)),
+      el("dl", { class: "macro-facts" },
+        macroFact(pick("公布时间", "Scheduled"), eventSchedule(ev)),
+        macroFact(pick("参考期", "Reference period"), ev.reference_period || "—")),
+      el("dl", { class: "macro-stats" },
+        macroFact(pick("前值", "Prior"), ev.prior),
+        macroFact(pick("市场预期", "Consensus"), ev.consensus, !released),
+        released ? macroFact(pick("实际", "Actual"), ev.actual, true) : null,
+        released ? macroFact(pick("预期差", "Surprise"), ev.surprise) : null,
+        released ? macroFact(pick("修正", "Revision"), ev.revision) : null),
+      yieldMoves.length ? el("section", {},
+        el("h3", {}, pick("公布后美债收益率变动", "Post-release Treasury yield reaction")),
+        el("dl", { class: "macro-facts" }, ...yieldMoves.map(([tenor, value]) =>
+          macroFact(tenor, fmtSigned(value, 2, " bp"))))) : null,
+      summary ? el("p", { class: "macro-insight" }, summary) : null,
+      Array.isArray(history) && history.length ? el("section", {},
+        el("h3", {}, ev.series_id),
+        el("div", { class: "oss-svg-box" }, svgAreaLineChart(history))) : null));
+}
+
 export async function renderMacroView(root, gen) {
   document.title = `${tr("nav_macro")} · ${tr("brand")}`;
   const { ok, data: doc } = await fetchJson("/api/terminal/macro");
@@ -834,6 +1067,30 @@ export async function renderMacroView(root, gen) {
   if (!ok || !doc) {
     root.replaceChildren(pageBar(tr("nav_macro")), el("section", { class: "card card-pad" }, el("p", { class: "macro-warn" }, tr("unavailable"))));
     return;
+  }
+
+  const histMap = doc.series_history || {};
+  function eventButton(ev, heading, empty) {
+    if (!ev) {
+      return el("section", { class: "card macro-section" },
+        el("h2", {}, heading), el("p", { class: "macro-empty" }, empty));
+    }
+    const released = ev.status === "released_complete";
+    const name = pick(ev.name_zh, ev.name_en);
+    return el("button", {
+      type: "button", "aria-haspopup": "dialog", onclick: () => openMacroEvent(ev, histMap),
+      class: heading ? "card macro-section macro-event" : "macro-row macro-event",
+    },
+      heading ? el("span", { class: "macro-event-heading" }, heading) : null,
+      heading ? el("strong", { class: "macro-title" }, name)
+        : el("span", {}, el("span", { class: "macro-tag" }, `Tier-${ev.tier}`), " ", el("strong", {}, name)),
+      el("span", { class: "macro-time" }, `${eventSchedule(ev)} · ${pick("参考期", "Ref")} ${ev.reference_period || "—"}`),
+      heading && released
+        ? el("strong", { class: "macro-actual" }, ev.actual ?? "—")
+        : el("span", { class: "macro-facts" },
+          el("span", {}, el("small", {}, pick("前值", "Prior")), ev.prior ?? "—"),
+          ev.consensus ? el("span", {}, el("small", {}, pick("市场预期", "Consensus")), ev.consensus) : null,
+          released ? el("span", {}, el("small", {}, pick("实际", "Actual")), ev.actual ?? "—") : null));
   }
 
   const drawMacro = () => {
@@ -871,28 +1128,13 @@ export async function renderMacroView(root, gen) {
         el(
           "div",
           { class: "macro-hero", "data-guide-target": "mc-hero" },
-          el(
-            "section",
-            { class: "card macro-section" },
-            el("h2", {}, pick("下一场重磅发布", "Next Tier-1 Release")),
-            nextT1
-              ? el("div", {}, el("h3", { class: "macro-title" }, pick(nextT1.name_zh, nextT1.name_en)), el("p", {}, `${nextT1.scheduled_date_et} · ${nextT1.time_et} · ${pick("参考期", "Ref")} ${nextT1.reference_period}`), el("dl", { class: "macro-facts" }, el("div", {}, el("dt", {}, pick("前值参考", "Prior")), el("dd", {}, nextT1.prior || "—"))))
-              : el("p", { class: "macro-empty" }, pick("暂无排期事件", "No upcoming Tier-1 event")),
-          ),
-          el(
-            "section",
-            { class: "card macro-section" },
-            el("h2", {}, pick("最新 Tier-1 结果", "Latest Tier-1 Result")),
-            latestT1
-              ? el("div", {}, el("h3", { class: "macro-title" }, pick(latestT1.name_zh, latestT1.name_en)), el("p", {}, `${latestT1.scheduled_date_et} · ${pick("参考期", "Ref")} ${latestT1.reference_period}`), el("strong", { class: "macro-actual" }, latestT1.actual != null ? String(latestT1.actual) : "—"))
-              : el("p", { class: "macro-empty" }, pick("暂无已公布结果", "No recent Tier-1 result")),
-          ),
+          eventButton(nextT1, pick("下一场重磅发布", "Next Tier-1 Release"), pick("暂无排期事件", "No upcoming Tier-1 event")),
+          eventButton(latestT1, pick("最新 Tier-1 结果", "Latest Tier-1 Result"), pick("暂无已公布结果", "No recent Tier-1 result")),
         ),
       );
     }
 
     // Grouped indicators with click-to-chart sheet
-    const histMap = doc.series_history || {};
     (doc.groups || []).forEach((grp, gIdx) => {
       stack.appendChild(
         el(
@@ -908,18 +1150,8 @@ export async function renderMacroView(root, gen) {
                 {
                   type: "button",
                   class: "macro-pin-card",
-                  onclick: () => {
-                    const pts = histMap[item.series_id] || [];
-                    openSheet(
-                      `${item.series_id} · ${pick(item.label_zh, item.label_en)}`,
-                      el(
-                        "div",
-                        { class: "macro-sheet" },
-                        el("p", {}, `${pick("最新值", "Latest")}: ${fmtNum(item.value, 2)} ${item.unit || ""}（${item.date}）`),
-                        el("div", { class: "oss-svg-box" }, svgAreaLineChart(pts, { valueKey: "value", dateKey: "date", height: 220 })),
-                      ),
-                    );
-                  },
+                  "aria-haspopup": "dialog",
+                  onclick: () => openMacroHistory(item, histMap[item.series_id]),
                 },
                 el("div", { class: "macro-pin-top" }, el("span", {}, item.series_id), el("small", {}, item.date || "—")),
                 el("div", { class: "macro-pin-title" }, pick(item.label_zh, item.label_en)),
@@ -948,34 +1180,14 @@ export async function renderMacroView(root, gen) {
         el(
           "div",
           { class: "macro-controls" },
-          el(
-            "div",
-            { class: "macro-filters" },
-            el("button", { type: "button", "aria-pressed": state.macroCalTier === "all" ? "true" : "false", onclick: () => { state.macroCalTier = "all"; drawMacro(); } }, pick("全部", "All")),
-            el("button", { type: "button", "aria-pressed": state.macroCalTier === "t1" ? "true" : "false", onclick: () => { state.macroCalTier = "t1"; drawMacro(); } }, pick("仅 Tier-1", "Tier-1 Only")),
-          ),
-          el(
-            "div",
-            { class: "macro-filters" },
-            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "upcoming" ? "true" : "false", onclick: () => { state.macroCalStatus = "upcoming"; drawMacro(); } }, pick("即将公布", "Upcoming")),
-            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "released" ? "true" : "false", onclick: () => { state.macroCalStatus = "released"; drawMacro(); } }, pick("近期已公布", "Released")),
-            el("button", { type: "button", "aria-pressed": state.macroCalStatus === "all" ? "true" : "false", onclick: () => { state.macroCalStatus = "all"; drawMacro(); } }, pick("全部日期", "All Dates")),
-          ),
+          macroOptions(pick("重要程度", "Tier"), [["all", pick("全部", "All")], ["t1", pick("仅 Tier-1", "Tier-1 Only")]],
+            state.macroCalTier, value => { state.macroCalTier = value; drawMacro(); }),
+          macroOptions(pick("发布状态", "Release status"), [
+            ["upcoming", pick("即将公布", "Upcoming")], ["released", pick("近期已公布", "Released")], ["all", pick("全部日期", "All Dates")],
+          ], state.macroCalStatus, value => { state.macroCalStatus = value; drawMacro(); }),
         ),
         filteredCal.length
-          ? el(
-              "div",
-              {},
-              ...filteredCal.map((ev) =>
-                el(
-                  "div",
-                  { class: "macro-row" },
-                  el("div", {}, el("span", { class: "macro-tag" }, `Tier-${ev.tier}`), " ", el("strong", {}, pick(ev.name_zh, ev.name_en))),
-                  el("p", {}, `${ev.scheduled_date_et} ${ev.time_et} · ${pick("参考期", "Ref")} ${ev.reference_period}`),
-                  el("dl", { class: "macro-facts" }, el("div", {}, el("dt", {}, pick("前值", "Prior")), el("dd", {}, ev.prior != null ? String(ev.prior) : "—")), ev.actual != null ? el("div", {}, el("dt", {}, pick("实际", "Actual")), el("dd", {}, String(ev.actual))) : null),
-                ),
-              ),
-            )
+          ? el("div", {}, ...filteredCal.map(ev => eventButton(ev)))
           : el("p", { class: "macro-empty" }, pick("当前筛选条件下暂无日历事件。", "No matching calendar events.")),
       ),
     );
@@ -1039,8 +1251,8 @@ export async function renderMacroView(root, gen) {
           target: "mc-groups",
           titleZh: "点击任意宏观卡片弹出历史走势图",
           titleEn: "Click any indicator card to open its history chart",
-          lookZh: "按美债利率、通胀、就业与附加序列分组；点开卡片可看严格 PIT 截断的历史曲线，避免只看单月读数失真。",
-          lookEn: "Grouped by rates, inflation, labor, and extra series; click any card to inspect its causal historical trend.",
+          lookZh: "选择近一年、三年、五年或全部历史，切换原始值、同比和环比。利率和利差用百分点（pp）显示变化。",
+          lookEn: "Choose 1Y, 3Y, 5Y or all history. Compare raw values with annual or monthly changes. Rates and spreads use percentage points.",
           readZh: `当前共加载 ${Object.keys(histMap).length} 条可绘制历史序列。`,
           readEn: `${Object.keys(histMap).length} plottable historical macro series loaded.`,
           whyZh: "宏观交易重在边际拐点与趋势斜率，而不仅是单个绝对值。",
@@ -1052,8 +1264,8 @@ export async function renderMacroView(root, gen) {
           target: "mc-calendar",
           titleZh: "筛选宏观日历并逐段核对 FOMC 声明措辞变化",
           titleEn: "Filter the calendar & inspect FOMC statement diffs",
-          lookZh: "支持按「仅 Tier-1」与「即将公布 / 近期已公布」筛选；最下方以红删绿增展示两次 FOMC 声明的措辞微调。",
-          lookEn: "Filter by Tier-1 or release status, and inspect red/green paragraph diffs between consecutive FOMC statements below.",
+          lookZh: "按重要程度和发布状态筛选。点击日历行或重磅事件卡片，查看市场预期、已公布的结果和关联走势。",
+          lookEn: "Filter by tier and status. Open a calendar row or Tier-1 card for consensus, released figures and linked history.",
           readZh: `日历共 ${allCal.length} 条事件${doc.fomc_diff ? `，含 FOMC ${doc.fomc_diff.prev_meeting} → ${doc.fomc_diff.curr_meeting} 声明对比` : ""}。`,
           readEn: `${allCal.length} calendar events${doc.fomc_diff ? `, plus FOMC ${doc.fomc_diff.prev_meeting} → ${doc.fomc_diff.curr_meeting} diff` : ""}.`,
           whyZh: "联储政策转向往往先从一两个形容词的删改开始，段落对比能一眼抓出措辞增量。",
