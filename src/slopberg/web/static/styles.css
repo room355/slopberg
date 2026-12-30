@@ -3004,6 +3004,34 @@ dialog>header h2 {
 .mr-page,.macro-page,.liquidity-panel {
   container:monitor / inline-size;
 }
+.mr-vix-legend {
+  display:flex;
+  flex-wrap:wrap;
+  gap:4px 16px;
+  font:12px var(--num);
+  color:#ffb000;
+}
+.mr-vix-legend span + span { color:#38bdf8; }
+.mr-vix-plot svg { min-width:460px; }
+#guide-market-risk .lg-progress { flex-wrap:wrap; }
+#guide-market-risk .lg-progress button { flex:1 1 62px; }
+.mr-credit .caption,.mr-sectors .caption { margin-top:8px; overflow-wrap:anywhere; }
+.mr-sector-layout {
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  gap:12px;
+  align-items:start;
+}
+.mr-sector-layout .oss-svg-box { max-width:680px; justify-self:center; }
+.mr-sector-layout svg { min-width:410px; }
+.mr-sectors .mr-sector-layout .mr-table-scroll { margin-top:0; }
+.mr-sectors .mr-table-scroll :is(th,td) { padding:5px; font:12px/1.5 var(--num); }
+.mr-sectors .mr-table-scroll th span { margin-left:6px; color:var(--muted); font-family:var(--sans); }
+.mr-sectors .up { color:#00d97e; }
+.mr-sectors .down { color:#ff6b6b; }
+@container monitor (min-width:1000px) {
+  .mr-sector-layout { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
 .mr-micro-hero svg,.holdings-card svg {
   max-width:100%;
   height:auto;

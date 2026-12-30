@@ -324,11 +324,13 @@ export function svgLiquidityForward(weeks, { scenario = "base", showCum = true, 
 /**
  * Dual-line SVG chart (e.g., Portfolio Cumulative Return vs SPY Benchmark, or VIX vs Ratio).
  */
-export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb000", colorB = "#38bdf8", unit = "%" } = {}) {
+export function svgDualLineChart(points, {
+  keyA, keyB, dateKey, colorA = "#ffb000", colorB = "#38bdf8", unit = "%", ratioAxis = false,
+} = {}) {
   const W = 720;
   const H = 200;
   const padL = 54;
-  const padR = 16;
+  const padR = ratioAxis ? 54 : 16;
   const padT = 14;
   const padB = 26;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
@@ -339,23 +341,41 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
   }
   let minV = Infinity;
   let maxV = -Infinity;
+  // Keep parity visible on the independent right axis for VIX / VIX3M.
+  let minRatio = 0.995;
+  let maxRatio = 1.005;
   for (const p of valid) {
-    const b = keyB && Number.isFinite(p[keyB]) ? p[keyB] : p[keyA];
-    minV = Math.min(minV, p[keyA], b);
-    maxV = Math.max(maxV, p[keyA], b);
+    minV = Math.min(minV, p[keyA]);
+    maxV = Math.max(maxV, p[keyA]);
+    if (!keyB || !Number.isFinite(p[keyB])) continue;
+    if (ratioAxis) {
+      minRatio = Math.min(minRatio, p[keyB]);
+      maxRatio = Math.max(maxRatio, p[keyB]);
+    } else {
+      minV = Math.min(minV, p[keyB]);
+      maxV = Math.max(maxV, p[keyB]);
+    }
   }
   const span = maxV - minV || 1;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const xAt = (i) => padL + (i / (valid.length - 1)) * plotW;
   const yAt = (v) => padT + (1 - (v - minV) / span) * plotH;
+  const yRatio = (v) => padT + (maxRatio - v) / (maxRatio - minRatio) * plotH;
 
   for (const frac of [0, 0.5, 1]) {
     const y = padT + plotH * (1 - frac);
     svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: y, y2: y, stroke: "#25231c", "stroke-dasharray": "3 3" }));
     svg.appendChild(
-      svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, `${(minV + span * frac).toFixed(1)}${unit}`),
+      svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: ratioAxis ? colorA : "#a69e8e", "font-size": 10, "font-family": "monospace" }, `${(minV + span * frac).toFixed(1)}${unit}`),
     );
+    if (ratioAxis) {
+      svg.append(svgEl("text", { x: W - padR + 6, y: y + 4, fill: colorB, "font-size": 10, "font-family": "monospace" },
+        (minRatio + (maxRatio - minRatio) * frac).toFixed(3)));
+    }
+  }
+  if (ratioAxis) {
+    svg.append(svgEl("line", { x1: padL, x2: W - padR, y1: yRatio(1), y2: yRatio(1), stroke: colorB, opacity: 0.5, "stroke-dasharray": "2 4" }));
   }
   if (minV < 0 && maxV > 0) {
     svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: yAt(0), y2: yAt(0), stroke: "#787164", "stroke-dasharray": "4 3" }));
@@ -365,11 +385,11 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
   svg.appendChild(svgEl("polyline", { fill: "none", stroke: colorA, "stroke-width": 2.2, points: ptsA }));
 
   if (keyB) {
-    // Never connect benchmark observations through a missing interval.
+    // Never connect observations through a missing interval.
     const segment = [];
     valid.forEach((p, i) => {
       if (!Number.isFinite(p[keyB])) return;
-      const x = xAt(i), y = yAt(p[keyB]);
+      const x = xAt(i), y = ratioAxis ? yRatio(p[keyB]) : yAt(p[keyB]);
       segment.push(`${x.toFixed(1)},${y.toFixed(1)}`);
       if (Number.isFinite(valid[i + 1]?.[keyB])) return;
       svg.appendChild(segment.length === 1
@@ -384,6 +404,43 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
       svgEl("text", { x: xAt(idx), y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, valid[idx][dateKey] || ""),
     );
   }
+  return svg;
+}
+
+/** A common zero line and symmetric scale keep positive and negative excess returns comparable. */
+export function svgSectorStrengthBars(rows, { horizon = "20d" } = {}) {
+  const key = `excess_${horizon}_pct`;
+  const width = 510, rowHeight = 30, height = 28 + rowHeight * rows.length;
+  const zero = 300, halfSpan = 130;
+  const values = rows.map(row => row[key]).filter(Number.isFinite);
+  const largest = Math.max(0, ...values.map(Math.abs)) || 1;
+  const period = horizon.toUpperCase();
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${width} ${height}`, role: "img", "font-size": 13, "font-family": "monospace",
+    "aria-label": pick(`${period} 板块相对 SPY 超额收益`, `${period} sector excess returns vs SPY`),
+  });
+  svg.append(
+    svgEl("text", { x: 8, y: 17, fill: "#a69e8e" }, pick("板块", "Sector")),
+    svgEl("text", { x: zero, y: 17, fill: "#a69e8e", "text-anchor": "middle" }, "0%"),
+    svgEl("line", { x1: zero, x2: zero, y1: 24, y2: height, stroke: "#787164" }),
+    svgEl("text", { x: width - 8, y: 17, fill: "#a69e8e", "text-anchor": "end" }, period),
+  );
+  rows.forEach((row, i) => {
+    const y = 26 + (i + 0.5) * rowHeight;
+    const value = row[key];
+    const color = value > 0 ? "#00d97e" : value < 0 ? "#ff6b6b" : "#a69e8e";
+    svg.append(
+      svgEl("text", { x: 8, y: y + 4, fill: "#e7e2d5", "font-weight": 700 }, row.symbol),
+      svgEl("text", { x: 53, y: y + 4, fill: "#c9bfad", "font-family": "sans-serif" }, pick(row.name_zh, row.name_en)),
+    );
+    if (Number.isFinite(value)) {
+      const dx = value / largest * halfSpan;
+      svg.append(value === 0
+        ? svgEl("circle", { cx: zero, cy: y, r: 2.5, fill: color })
+        : svgEl("rect", { x: zero + Math.min(0, dx), y: y - 7, width: Math.abs(dx), height: 14, fill: color }));
+    }
+    svg.append(svgEl("text", { x: width - 8, y: y + 4, fill: color, "text-anchor": "end" }, fmtSigned(value, 2, "%")));
+  });
   return svg;
 }
 

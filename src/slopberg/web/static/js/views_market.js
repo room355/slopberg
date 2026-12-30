@@ -4,6 +4,7 @@ import {
   svgDualLineChart,
   svgHawkDoveMeter,
   svgLiquidityForward,
+  svgSectorStrengthBars,
 } from "./charts.js";
 import {
   el,
@@ -17,6 +18,69 @@ import {
   tr,
 } from "./core.js";
 import { createGuideTrigger, wrapWithGuide } from "./guide.js";
+
+function riskPeriods(label, values, stateKey, redraw) {
+  const buttons = values.map(value => el("button", {
+    type: "button",
+    "aria-pressed": String(state[stateKey] === value),
+    onclick: () => {
+      state[stateKey] = value;
+      buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(values[i] === value)));
+      redraw();
+    },
+  }, typeof value === "number" ? `${value}D` : value.toUpperCase()));
+  return el("div", { class: "mr-periods", role: "group", "aria-label": label }, ...buttons);
+}
+
+function creditCard(credit, metrics) {
+  const empty = metrics.every(([, value]) => value === "—");
+  return el("section", { class: "card card-pad mr-context mr-credit", "data-guide-target": "mr-credit" },
+    el("header", { class: "oss-toolbar" },
+      el("h2", {}, pick("信用利差与金融条件", "Credit Spreads & Financial Conditions")),
+      el("span", { class: `mr-overview-posture mr-tone-${credit.tone || "muted"}` },
+        pick(credit.summary_zh, credit.summary_en) || pick("暂无数据", "Unavailable"))),
+    el("div", { class: "mr-factors" }, ...metrics.map(([name, value]) =>
+      el("article", {}, el("h3", {}, name), el("strong", {}, value)))),
+    empty ? el("p", { class: "caption" }, pick(
+      "可同步 FRED 的 BAMLH0A0HYM2、BAMLC0A0CM、NFCI，或导入 market_risk.json。",
+      "Sync BAMLH0A0HYM2, BAMLC0A0CM and NFCI from FRED or import market_risk.json.",
+    )) : null);
+}
+
+function sectorCard(sectors) {
+  const horizons = ["5d", "20d", "60d"];
+  const body = el("div", { class: "mr-sector-layout" });
+  function draw() {
+    const horizon = state.mrSectorHorizon;
+    const excess = `excess_${horizon}_pct`;
+    const raw = `ret_${horizon}_pct`;
+    const score = value => Number.isFinite(value) ? value : -Infinity;
+    const ranked = [...sectors].sort((a, b) =>
+      score(b[excess]) - score(a[excess]) || score(b[raw]) - score(a[raw]) || a.symbol.localeCompare(b.symbol));
+    const table = el("table", {},
+      el("thead", {}, el("tr", {},
+        el("th", { scope: "col" }, pick("板块", "Sector")),
+        ...horizons.map(period => el("th", { scope: "col" }, period.toUpperCase())),
+        el("th", { scope: "col", "aria-sort": "descending" },
+          pick("相对 SPY 超额", "Excess vs SPY"), el("br"), horizon.toUpperCase()))),
+      el("tbody", {}, ...ranked.map(row => el("tr", {},
+        el("th", { scope: "row" }, row.symbol, el("span", {}, pick(row.name_zh, row.name_en))),
+        ...horizons.map(period => el("td", {}, fmtSigned(row[`ret_${period}_pct`], 2, "%"))),
+        el("td", { class: row[excess] > 0 ? "up" : row[excess] < 0 ? "down" : "" }, fmtSigned(row[excess], 2, "%"))))));
+    body.replaceChildren(
+      el("div", { class: "oss-svg-box" }, svgSectorStrengthBars(ranked, { horizon })),
+      el("div", { class: "mr-table-scroll" }, table));
+  }
+  if (sectors.length) draw();
+  return el("section", { class: "card card-pad mr-context mr-sectors", "data-guide-target": "mr-sectors" },
+    el("header", { class: "oss-toolbar" },
+      el("h2", {}, pick("11 板块相对强弱（vs SPY）", "11-Sector Relative Strength vs SPY")),
+      sectors.length ? riskPeriods(pick("板块比较周期", "Sector horizon"), horizons, "mrSectorHorizon", draw) : null),
+    sectors.length ? body : el("p", { class: "caption" }, pick(
+      "可同步 SPY 和板块 ETF 的日线，或在 market_risk.json 中提供 sector_strength。",
+      "Sync daily prices for SPY and sector ETFs or supply sector_strength in market_risk.json.",
+    )));
+}
 
 export async function renderMarketRiskView(root, gen) {
   document.title = `${tr("nav_market_risk")} · ${tr("brand")}`;
@@ -36,6 +100,8 @@ export async function renderMarketRiskView(root, gen) {
   const moves = doc.expected_moves || {};
   const breadth = doc.breadth || {};
   const cross = doc.cross_market || {};
+  const credit = doc.credit || {};
+  const sectors = doc.sectors || [];
   const trend = doc.trend || {};
 
   const stack = el("div", { class: "mr-page mr-stack" });
@@ -75,12 +141,27 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // VIX Term Structure + SVG trend + clean generic regime rules (zero course codes!)
+  const vixPlot = el("div", { class: "oss-svg-box mr-vix-plot" });
+  function drawVix() {
+    const history = (vix.series || []).slice(-state.mrVixWindow);
+    const hasRatio = history.some(point => Number.isFinite(point.ratio));
+    const chart = svgDualLineChart(history, {
+      keyA: "vix", keyB: "ratio", dateKey: "date", unit: "", ratioAxis: hasRatio,
+    });
+    const legend = el("div", { class: "mr-vix-legend" },
+      el("span", {}, hasRatio ? pick("VIX（左轴）", "VIX (left)") : "VIX"),
+      hasRatio ? el("span", {}, pick("VIX / VIX3M（右轴）· 点线为 1.00", "VIX / VIX3M (right) · dotted line at 1.00")) : null);
+    chart.setAttribute("role", "img");
+    chart.setAttribute("aria-label", `${state.mrVixWindow}D · ${legend.textContent}`);
+    vixPlot.replaceChildren(legend, chart);
+  }
+  drawVix();
   stack.appendChild(
     el(
       "section",
       { class: "card mr-summary", "data-guide-target": "mr-vix" },
-      el("header", {}, el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")), el("span", {}, `${pick("状态", "Regime")}: ${pick(vix.regime, vix.regime_en || vix.regime) || "—"}`)),
+      el("header", {}, el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")),
+        riskPeriods(pick("VIX 时间范围", "VIX window"), [21, 63, 126], "mrVixWindow", drawVix)),
       el(
         "div",
         { class: "mr-metrics" },
@@ -88,7 +169,7 @@ export async function renderMarketRiskView(root, gen) {
         el("div", {}, el("span", {}, "VIX"), el("strong", {}, fmtNum(vix.vix, 2))),
         el("div", {}, el("span", {}, "VIX3M"), el("strong", {}, fmtNum(vix.vix3m, 2))),
       ),
-      el("div", { class: "oss-svg-box" }, svgAreaLineChart(vix.series || [], { valueKey: "vix", dateKey: "date", stroke: "#ffb000", height: 130 })),
+      vixPlot,
       el(
         "details",
         { class: "mr-rules" },
@@ -225,6 +306,17 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
+  // Use the same precision on the card and guide, especially around posture thresholds.
+  const spread = value => Number.isFinite(value) ? `${value} bp` : "—";
+  const creditMetrics = [
+    ["HY OAS", spread(credit.hy_oas_bp)],
+    ["IG OAS", spread(credit.ig_oas_bp)],
+    ["MOVE Index", fmtNum(credit.move_index, 2)],
+    ["NFCI", fmtNum(credit.nfci, 2)],
+  ];
+  const creditReading = creditMetrics.map(([label, value]) => `${label} ${value}`).join(" · ");
+  stack.append(creditCard(credit, creditMetrics), sectorCard(sectors));
+
   // Index Trend Monitor
   stack.appendChild(
     el(
@@ -273,10 +365,10 @@ export async function renderMarketRiskView(root, gen) {
         nameZh: "VIX 期限",
         nameEn: "VIX",
         target: "mr-vix",
-        titleZh: "盯紧 VIX / VIX3M 比值是否突破 1.00 倒挂",
-        titleEn: "Watch whether VIX / VIX3M inverts above 1.00",
-        lookZh: "平静期远端 VIX3M 高于近端 VIX（R < 0.90 升水）；当 R ≥ 1.00 倒挂说明近端恐慌正在定价，可展开五档规则核对操作纪律。",
-        lookEn: "Calm markets trade in contango (R < 0.90); inversion (R ≥ 1.00) signals acute front-end stress. Expand the 5 regimes below.",
+        titleZh: "观察 VIX / VIX3M 比值是否达到 1.00",
+        titleEn: "Check whether VIX / VIX3M reaches 1.00",
+        lookZh: "切换 21D、63D 和 126D，观察比值 R 何时达到或超过 1.00。倒挂时，近端波动率至少与远端持平。",
+        lookEn: "Switch between 21D, 63D and 126D to check when the ratio reached 1.00. At or above this level, VIX equals or exceeds VIX3M.",
         readZh: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}，比值 R ${ratioDisplay}（${vix.regime || "—"}）。`,
         readEn: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}, R ${ratioDisplay} (${vix.regime_en || "—"}).`,
         whyZh: "期限倒挂比单一 VIX 绝对值更能区分“常规回调”和“流动性冲击”。",
@@ -324,6 +416,32 @@ export async function renderMarketRiskView(root, gen) {
         readEn: `DXY ${fmtNum(cross.dxy, 2)} (5D ${fmtSigned(cross.dxy_5d_pct, 2, "%")} / 20D ${fmtSigned(cross.dxy_20d_pct, 2, "%")}), 10Y ${fmtNum(cross.dgs10, 2)}%.`,
         whyZh: "跨市场因子往往比股票指数本身更早反映通胀再抬头或金融条件收紧。",
         whyEn: "Rates, oil, and the dollar frequently signal tightening conditions before equities react.",
+      },
+      {
+        nameZh: "信用利差",
+        nameEn: "Credit",
+        target: "mr-credit",
+        titleZh: "核对信用利差和利率波动",
+        titleEn: "Check credit spreads and rate volatility",
+        lookZh: "状态按高收益债利差（HY OAS）划分。低于 400 bp 为平稳，400 至不足 550 bp 需关注，达到 550 bp 进入警戒。",
+        lookEn: "The badge tracks high-yield spreads. HY OAS below 400 bp is calm, 400 to under 550 bp is watch, and 550 bp or more is alert.",
+        readZh: creditReading,
+        readEn: creditReading,
+        whyZh: "将高收益债与投资级债（IG）的利差一起看，再对照 MOVE 衡量的美债波动和 NFCI 反映的金融条件。",
+        whyEn: "Compare high-yield and investment-grade spreads alongside Treasury volatility (MOVE) and broader financial conditions (NFCI).",
+      },
+      {
+        nameZh: "板块轮动",
+        nameEn: "Sector Rotation",
+        target: "mr-sectors",
+        titleZh: "哪些板块跑赢了 SPY？",
+        titleEn: "Which sectors outperformed SPY?",
+        lookZh: "切换 5D、20D 和 60D，按超额收益重新排序。绿色条向右表示跑赢 SPY，红色条向左表示跑输。",
+        lookEn: "Switch between 5D, 20D and 60D to rank sectors by excess return. Green bars to the right beat SPY. Coral bars to the left lagged.",
+        readZh: `当前有 ${sectors.length} 个板块 ETF，缺失的收益率以破折号表示。`,
+        readEn: `${sectors.length} sector ETFs loaded. A dash marks a missing return.`,
+        whyZh: "表格列出各期收益。最后一列减去了同期 SPY 的收益，可区分板块相对强弱和市场整体涨跌。",
+        whyEn: "The table shows each ETF’s return. The last column subtracts SPY’s return over the selected period to show relative strength.",
       },
     ],
   });

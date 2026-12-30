@@ -23,6 +23,7 @@ from slopberg.core.pit import (
     close_cutoff,
     filter_causal_bars,
     is_visible,
+    parse_instant,
 )
 from slopberg.core.privacy import PrivacyMode, parse_privacy_mode
 
@@ -472,6 +473,7 @@ class DemoProvider:
             ndx200 = round(max(15.0, min(95.0, 66.0 + 14.0 * math.cos(idx / 57.0))), 2)
             dgs10_val = dgs10_series[idx].value
             dgs10_5d_bp = round((dgs10_val - dgs10_series[idx - 5].value) * 100.0, 1) if idx >= 5 else 0.0
+            stress = (vix - 16.0) / 5.0 + 0.5 * math.sin(idx / 75.0)
             cross = (
                 ("dgs10", (("value", dgs10_val), ("unit", "percent"), ("change_5d_bp", dgs10_5d_bp))),
                 ("dxy", (("value", round(103.5 + 2.5 * math.cos(idx / 45.0), 2)), ("unit", "index"), ("change_5d_pct", round(0.45 * math.sin(idx / 11.0), 2)), ("change_20d_pct", round(1.1 * math.cos(idx / 29.0), 2)))),
@@ -490,6 +492,10 @@ class DemoProvider:
                 ndx_above_sma50_pct=ndx50,
                 ndx_above_sma200_pct=ndx200,
                 cross_market=cross,
+                hy_oas_bp=round(340 + 65 * stress, 1),
+                ig_oas_bp=round(92 + 14 * stress + 4 * math.sin(idx / 34.0), 1),
+                move_index=round(101 + 14 * stress + 9 * math.cos(idx / 24.0), 2),
+                nfci=round(-0.38 + 0.18 * stress, 3),
             )
 
     def _fifo_holdings(self, *, as_of: date, cutoff_instant: datetime) -> dict[str, tuple[float, float, datetime]]:
@@ -606,15 +612,32 @@ class DemoProvider:
         as_of: date,
         cutoff_instant: datetime,
     ) -> MarketRiskSnapshot | None:
-        eligible = [
-            snap
-            for snap in self._market_risk_by_day.values()
-            if is_visible(snap.as_of, snap.known_at, as_of=as_of, cutoff_instant=cutoff_instant)
-        ]
-        if not eligible:
-            return None
-        eligible.sort(key=lambda s: s.as_of)
-        return eligible[-1]
+        exact = self._market_risk_by_day.get(as_of)
+        if exact and is_visible(exact.as_of, exact.known_at, as_of=as_of, cutoff_instant=cutoff_instant):
+            return exact
+        for snap in reversed(self._market_risk_by_day.values()):
+            if is_visible(snap.as_of, snap.known_at, as_of=as_of, cutoff_instant=cutoff_instant):
+                return snap
+        return None
+
+    def get_market_risk_history(
+        self, *, as_of: date, cutoff_instant: datetime, limit: int = 130
+    ) -> tuple[MarketRiskSnapshot, ...]:
+        """Read exact demo sessions via the provider's public snapshot lookup."""
+        history: list[MarketRiskSnapshot] = []
+        cutoff = parse_instant(cutoff_instant)
+        for day in reversed(self._days):
+            if len(history) >= limit:
+                break
+            if day > as_of or close_cutoff(day) > cutoff:
+                continue
+            try:
+                snap = self.get_market_risk(as_of=day, cutoff_instant=cutoff)
+            except NotImplementedError:
+                continue
+            if snap and snap.as_of == day and is_visible(snap.as_of, snap.known_at, as_of=as_of, cutoff_instant=cutoff):
+                history.append(snap)
+        return tuple(reversed(history))
 
     def get_macro_series(
         self,
@@ -938,7 +961,7 @@ class DemoProvider:
                 coverage_start=self._days[0] if self._days else None,
                 coverage_end=last_day,
                 record_count=len(self._market_risk_by_day),
-                detail="VIX term structure, index breadth, and cross-market indicators",
+                detail="VIX term structure, index breadth, credit, and cross-market indicators",
             ),
             DatasetHealth(
                 dataset="earnings_calls",

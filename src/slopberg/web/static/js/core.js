@@ -196,6 +196,8 @@ export const state = {
   companyCallQuery: "",
   ...KLINE_DEFAULTS,
   tradesTab: "pnl",
+  mrVixWindow: 63,
+  mrSectorHorizon: "20d",
   liquidityScenario: "base",
   liquidityShowCum: true,
   liquidityWeekIdx: 0,

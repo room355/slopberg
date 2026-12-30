@@ -19,7 +19,7 @@ Use this workflow when helping a user transition Slopberg from built-in `demo` d
 
 1. **Local-First & Zero Exfiltration**: Keep all private files (`trades.csv`, `watchlist.json`, `decisions.json`, `slopberg.toml`) inside gitignored `./local/` or the user's chosen local data directory. Never commit private ledgers, API keys, or emails to Git.
 2. **Never Fabricate Missing Financial Data**: Never invent share counts, fill prices, dates, EPS, or transcript quotes. When a broker export lacks a required column (`trade_date`, `symbol`, `action`, `quantity`, `price`), ask the user to confirm before writing.
-3. **Strict Point-in-Time (PIT) Timestamps**: Every imported fundamental, valuation, earnings call, or optional overlay (`liquidity.json`, `macro_calendar.json`, `live_sessions.json`) must carry honest observation/filing timestamps (`as_of`, `event_time`, `known_at`). Never backdate future information.
+3. Preserve **point-in-time (PIT) timestamps** for all filings, earnings calls, valuations and optional overlays, including `market_risk.json`. Record both observation and availability times. Never backdate future information.
 4. **Safe Privacy Defaults**:
    - Start verification with `--privacy-mode research` (public market data only).
    - Recommend `--privacy-mode analytics` (weights & NAV without dollar amounts or trade rows) for AI MCP clients.
@@ -37,7 +37,7 @@ slopberg doctor --json
 
 If the user already has a local directory, pass `--provider local --data-dir ./local/data`. Summarize clearly:
 - Active provider (`demo` vs `local`) and privacy tier (`research` / `analytics` / `personal`)
-- Which datasets are `ready` vs `missing` (`prices`, `portfolio`, `fundamentals`, `earnings_calls`, `macro`)
+- Which datasets are `ready` vs `missing` (`prices`, `portfolio`, `fundamentals`, `earnings_calls`, `macro`, `market_risk`)
 - Which environment variables are set (check presence only — never echo secret token values!)
 
 ---
@@ -93,6 +93,15 @@ Optional companion files in `./local/data/`:
      --macro DGS10,DGS2,DGS3MO,T10Y2Y,CPIAUCSL,UNRATE,VIXCLS
    ```
 
+4. To add **credit spreads and financial conditions**, sync high-yield OAS (`BAMLH0A0HYM2`), investment-grade OAS (`BAMLC0A0CM`) and the Chicago Fed NFCI. For **sector rotation**, include SPY with all 11 sector ETFs to compare excess returns over 5, 20 and 60 sessions. The longest horizon needs 61 closes.
+
+   ```bash
+   slopberg sync --data-dir ./local/data --macro BAMLH0A0HYM2,BAMLC0A0CM,NFCI
+   slopberg sync --data-dir ./local/data --symbols SPY,XLK,XLF,XLV,XLY,XLP,XLE,XLI,XLB,XLU,XLRE,XLC
+   ```
+
+   FRED CSV sync records retrieval time in `known_at`. Earlier cutoffs may exclude newly synced data. Market Risk converts FRED spreads from percent to basis points and uses the latest visible FRED value for each spread and NFCI before consulting the local snapshot.
+
 ---
 
 ## Step 4 — Import Earnings Call Transcripts & Optional Valuations / Overlays
@@ -136,6 +145,33 @@ Optional companion files in `./local/data/`:
    - `liquidity.json` (8-week reserve forward model & H.4.1 balance sheet)
    - `macro_calendar.json` (upcoming/released macro events & FOMC statement diff)
    - `live_sessions.json` (FOMC press conference hawk-dove signals & bilingual segments)
+
+4. For **optional market risk history**, save `./local/data/market_risk.json` as a regular file up to 5 MiB. Supply one snapshot, an array or the envelope below. Use finite numbers and omit unavailable metrics. Replace all sample values with sourced observations.
+
+   ```json
+   {
+     "snapshots": [
+       {
+         "as_of": "2026-01-15",
+         "known_at": "2026-01-15T21:00:00Z",
+         "vix": 18.0, "vix3m": 20.0, "spx_above_sma50_pct": 61.5,
+         "hy_oas_bp": 325, "ig_oas_bp": 94, "move_index": 85.2, "nfci": -0.35,
+         "gamma_direction": "positive", "gamma_flip_spx": 5800,
+         "sector_strength": [
+           {
+             "symbol": "XLK",
+             "ret_5d_pct": 1.2, "ret_20d_pct": 3.4, "ret_60d_pct": 6.2,
+             "excess_5d_pct": 0.5, "excess_20d_pct": 1.1, "excess_60d_pct": -0.4
+           }
+         ]
+       }
+     ]
+   }
+   ```
+
+   - Require the observation date (`as_of`) and actual availability time (`known_at`, with UTC offset or `Z`) on every snapshot. Keep previous snapshots when appending observations.
+   - Pair `vix` and `vix3m` for the ratio over 21, 63 or 126 sessions. Supply spreads in basis points, MOVE and NFCI in index units and `gamma_direction` as `positive` or `negative` when known.
+   - Only supply `sector_strength` as a fallback when no sector ETF bars are visible. Use the tickers in Step 3, returns in percent and excess over SPY in percentage points.
 
 ---
 

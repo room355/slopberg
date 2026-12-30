@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import tempfile
@@ -31,6 +32,15 @@ from slopberg.core.privacy import PrivacyMode, parse_privacy_mode
 
 from .base import DataStatusReport, DatasetHealth, DatasetStatus
 from .csv_ledger import build_portfolio_history, build_portfolio_snapshot, load_transactions_csv
+
+_MAX_MARKET_RISK_BYTES = 5 * 1024 * 1024
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not isfinite(value):
+        raise ValueError("Expected a finite number")
+    return value
 
 
 def _read_json(path: Path) -> Any:
@@ -140,6 +150,9 @@ class LocalCompositeProvider:
             "valuations", self._load_all_valuations, {}
         )
         self._macro: dict[str, tuple[MacroPoint, ...]] = self._load_isolated("macro", self._load_all_macro, {})
+        self._market_risk: tuple[MarketRiskSnapshot, ...] = self._load_isolated(
+            "market_risk", self._load_market_risk, ()
+        )
         self._earnings_calls: dict[str, tuple[EarningsCallTurn, ...]] = self._load_isolated(
             "earnings_calls", self._load_all_earnings_calls, {}
         )
@@ -175,7 +188,7 @@ class LocalCompositeProvider:
     def _load_isolated(self, dataset: str, loader: Any, fallback: Any) -> Any:
         try:
             return loader()
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             self._dataset_errors[dataset] = "VALIDATION_FAILED"
             return fallback
 
@@ -338,6 +351,41 @@ class LocalCompositeProvider:
                 out[sid] = tuple(items)
         return out
 
+    def _load_market_risk(self) -> tuple[MarketRiskSnapshot, ...]:
+        path = self._root / "market_risk.json"
+        if path.is_symlink():
+            raise ValueError("Market risk data cannot be a symlink")
+        if not path.is_file():
+            return ()
+        # Bound the actual read and disallow following a link swapped in after the check.
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))) as file:
+            payload = file.read(_MAX_MARKET_RISK_BYTES + 1)
+        if len(payload) > _MAX_MARKET_RISK_BYTES:
+            raise ValueError("Market risk data exceeds 5 MiB")
+        raw = json.loads(
+            payload.decode("utf-8"), parse_int=_finite_number, parse_float=_finite_number, parse_constant=_finite_number
+        )
+        rows = raw.get("snapshots", [raw]) if isinstance(raw, dict) else raw
+        if not isinstance(rows, list):
+            raise ValueError("Invalid market risk JSON structure")
+        snapshots = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid market risk snapshot")
+            cross = row.pop("cross_market", {})
+            if not isinstance(cross, dict):
+                raise ValueError("Invalid cross-market observations")
+            observations = []
+            for metric, fields in cross.items():
+                if not isinstance(fields, dict):
+                    fields = {"value": fields}
+                for key, value in fields.items():
+                    if value is not None and not isinstance(value, str if key == "unit" else float):
+                        raise ValueError("Invalid cross-market metric")
+                observations.append((metric, tuple(fields.items())))
+            snapshots.append(MarketRiskSnapshot(**row, cross_market=tuple(observations)))
+        return tuple(sorted(snapshots, key=lambda s: (s.as_of, s.known_at)))
+
     def _load_all_earnings_calls(self) -> dict[str, tuple[EarningsCallTurn, ...]]:
         folder = self._root / "earnings_calls"
         out: dict[str, tuple[EarningsCallTurn, ...]] = {}
@@ -418,6 +466,10 @@ class LocalCompositeProvider:
             for p in rows:
                 if p.known_at <= effective_now:
                     dates.append(p.observation_date)
+        dates.extend(
+            snap.as_of for snap in self._market_risk
+            if is_visible(snap.as_of, snap.known_at, as_of=effective_now.date(), cutoff_instant=effective_now)
+        )
         if dates:
             return max(dates)
         return effective_now.date()
@@ -474,7 +526,22 @@ class LocalCompositeProvider:
         return tuple(rows)
 
     def get_market_risk(self, *, as_of: date, cutoff_instant: datetime) -> MarketRiskSnapshot | None:
-        return None
+        history = self.get_market_risk_history(as_of=as_of, cutoff_instant=cutoff_instant, limit=1)
+        return history[-1] if history else None
+
+    def get_market_risk_history(
+        self, *, as_of: date, cutoff_instant: datetime, limit: int = 130
+    ) -> tuple[MarketRiskSnapshot, ...]:
+        """Return the most recent visible revision per session, oldest session first."""
+        history: list[MarketRiskSnapshot] = []
+        for snap in reversed(self._market_risk):
+            if len(history) >= limit:
+                break
+            if history and history[-1].as_of == snap.as_of:
+                continue
+            if is_visible(snap.as_of, snap.known_at, as_of=as_of, cutoff_instant=cutoff_instant):
+                history.append(snap)
+        return tuple(reversed(history))
 
     def get_portfolio_snapshot(
         self, *, as_of: date, cutoff_instant: datetime, privacy_mode: PrivacyMode | str
@@ -626,6 +693,7 @@ class LocalCompositeProvider:
         all_funds = [f for rows in self._fundamentals.values() for f in rows]
         all_vals = [v for rows in self._valuations.values() for v in rows]
         all_macro = [m for rows in self._macro.values() for m in rows]
+        vix_fallback = self._macro.get("VIXCLS", ())
         all_turns = [t for rows in self._earnings_calls.values() for t in rows]
 
         datasets: list[DatasetHealth] = []
@@ -671,6 +739,16 @@ class LocalCompositeProvider:
                 detail=", ".join(sorted(self._macro)) or "none",
                 date_fn=lambda m: m.observation_date,
                 known_fn=lambda m: m.known_at,
+            ),
+            self._public_dataset_health(
+                "market_risk",
+                list(self._market_risk or vix_fallback),
+                missing_code="NO_LOCAL_MARKET_RISK",
+                detail="market_risk.json" if self._market_risk else (
+                    "VIXCLS fallback" if vix_fallback else "No market_risk.json or VIXCLS"
+                ),
+                date_fn=lambda r: r.as_of if isinstance(r, MarketRiskSnapshot) else r.observation_date,
+                known_fn=lambda r: r.known_at,
             ),
             self._public_dataset_health(
                 "earnings_calls",

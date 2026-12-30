@@ -62,9 +62,48 @@ slopberg serve --provider local --data-dir ./local/data --privacy-mode analytics
 Expected local directory layout:
 - `prices/<SYMBOL>.json` — daily OHLCV bars (`slopberg sync --symbols`)
 - `macro/<SERIES_ID>.json` — FRED macro observations (`slopberg sync --macro`)
+- `market_risk.json` — optional dated snapshots for the Market Risk page
 - `fundamentals/<SYMBOL>.json` — SEC EDGAR filing-dated fundamentals (`slopberg sync --sec-cik`)
 - `valuations/<SYMBOL>.json`, `earnings_calls/<SYMBOL>.json`, `instruments.json`, `watchlist.json`, `decisions.json` (optional)
 - `trades.csv` — generic broker CSV (`trade_date,symbol,action,quantity,price[,fees,currency,known_at,note]`) for strictly PIT FIFO portfolio reconstruction
+
+### Market Risk (`#market-risk`)
+
+Sync VIX, credit spreads, financial conditions and the 11 sector ETFs with SPY.
+
+```bash
+slopberg sync --data-dir ./local/data --macro VIXCLS,BAMLH0A0HYM2,BAMLC0A0CM,NFCI
+slopberg sync --data-dir ./local/data --symbols SPY,XLK,XLF,XLV,XLY,XLP,XLE,XLI,XLB,XLU,XLRE,XLC
+```
+
+The page shows up to 21, 63 or 126 sessions of VIX history. Add VIX3M observations to plot the VIX/VIX3M ratio. Sector rankings default to the 20-session return minus SPY's return, with 5- and 60-session options. A 60-session return needs 61 closes.
+
+For optional local inputs, save a regular file at `./local/data/market_risk.json` (up to 5 MiB). Supply one snapshot, an array of snapshots or the following envelope. Replace the example values with finite observations and omit unavailable metrics.
+
+```json
+{
+  "snapshots": [
+    {
+      "as_of": "2026-01-15",
+      "known_at": "2026-01-15T21:00:00Z",
+      "vix": 18.0, "vix3m": 20.0, "spx_above_sma50_pct": 61.5,
+      "hy_oas_bp": 325, "ig_oas_bp": 94, "move_index": 85.2, "nfci": -0.35,
+      "gamma_direction": "positive", "gamma_flip_spx": 5800,
+      "sector_strength": [
+        {
+          "symbol": "XLK",
+          "ret_5d_pct": 1.2, "ret_20d_pct": 3.4, "ret_60d_pct": 6.2,
+          "excess_5d_pct": 0.5, "excess_20d_pct": 1.1, "excess_60d_pct": -0.4
+        }
+      ]
+    }
+  ]
+}
+```
+
+Each snapshot needs its observation date (`as_of`) and the time the data became available (`known_at`, with UTC offset or `Z`). Both must fall within the requested cutoffs. FRED CSV sync records retrieval time, so an earlier replay may exclude recently downloaded observations.
+
+Visible FRED high-yield (`BAMLH0A0HYM2`) and investment-grade (`BAMLC0A0CM`) spreads convert from percent to basis points. The page uses snapshot values for missing spreads, NFCI and MOVE. It uses `sector_strength` only when no sector ETF bars are visible. Enter returns in percent and excess returns in percentage points.
 
 ### AI-Assisted Onboarding Skill (`skills/slopberg-onboard/SKILL.md`)
 

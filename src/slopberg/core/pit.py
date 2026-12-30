@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import date, datetime, time, timezone
 from functools import lru_cache
 from math import isfinite
-from typing import Iterable
+from types import MappingProxyType
+from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .privacy import PrivacyMode, parse_privacy_mode
@@ -438,35 +439,85 @@ class DecisionEvent:
         object.__setattr__(self, "decision", dec)
 
 
+SECTOR_ETFS = {
+    "XLK": ("科技", "Tech"),
+    "XLF": ("金融", "Financials"),
+    "XLV": ("医疗", "Health Care"),
+    "XLY": ("可选消费", "Cons. Disc."),
+    "XLP": ("必选消费", "Cons. Staples"),
+    "XLE": ("能源", "Energy"),
+    "XLI": ("工业", "Industrials"),
+    "XLB": ("材料", "Materials"),
+    "XLU": ("公用事业", "Utilities"),
+    "XLRE": ("房地产", "Real Estate"),
+    "XLC": ("通信", "Comm. Services"),
+}
+
+
 @dataclass(frozen=True)
 class MarketRiskSnapshot:
     """Point-in-time market regime, volatility, breadth, and cross-market context."""
 
     as_of: date
     known_at: datetime
-    vix: float
-    vix3m: float
-    vix_term_ratio: float
-    vix_regime: str
-    spx_above_sma50_pct: float
-    spx_above_sma200_pct: float
-    ndx_above_sma50_pct: float
-    ndx_above_sma200_pct: float
-    cross_market: tuple[tuple[str, tuple[tuple[str, float | str | None], ...]], ...]
+    vix: float | None = None
+    vix3m: float | None = None
+    vix_term_ratio: float | None = None
+    vix_regime: str | None = None
+    spx_above_sma50_pct: float | None = None
+    spx_above_sma200_pct: float | None = None
+    ndx_above_sma50_pct: float | None = None
+    ndx_above_sma200_pct: float | None = None
+    cross_market: tuple[tuple[str, tuple[tuple[str, float | str | None], ...]], ...] = ()
+    hy_oas_bp: float | None = None
+    ig_oas_bp: float | None = None
+    move_index: float | None = None
+    nfci: float | None = None
+    gamma_direction: str | None = None
+    gamma_flip_spx: float | None = None
+    sector_strength: tuple[Mapping[str, str | float | None], ...] = field(default=(), hash=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "as_of", parse_iso_date(self.as_of))
         object.__setattr__(self, "known_at", parse_instant(self.known_at))
-        for field_name in (
-            "vix",
-            "vix3m",
-            "vix_term_ratio",
+        for name in ("vix", "vix3m", "move_index", "gamma_flip_spx"):
+            _require_finite(name, getattr(self, name), positive=True)
+        if self.vix_term_ratio is None and self.vix is not None and self.vix3m is not None:
+            object.__setattr__(self, "vix_term_ratio", self.vix / self.vix3m)
+        _require_finite("vix_term_ratio", self.vix_term_ratio, positive=True)
+        for name in ("hy_oas_bp", "ig_oas_bp", "nfci"):
+            _require_finite(name, getattr(self, name))
+        for name in (
             "spx_above_sma50_pct",
             "spx_above_sma200_pct",
             "ndx_above_sma50_pct",
             "ndx_above_sma200_pct",
         ):
-            _require_finite(field_name, getattr(self, field_name), required=True)
+            value = getattr(self, name)
+            _require_finite(name, value, non_negative=True)
+            if value is not None and value > 100:
+                raise ValueError(f"{name} exceeds 100 percent")
+        if self.vix_regime is not None and not isinstance(self.vix_regime, str):
+            raise ValueError("Invalid VIX regime")
+        if self.gamma_direction not in (None, "positive", "negative"):
+            raise ValueError("Invalid gamma direction")
+
+        rows = {}
+        for row in self.sector_strength:
+            if not isinstance(row, Mapping) or not isinstance(row.get("symbol"), str):
+                raise ValueError("Invalid sector entry")
+            symbol = row["symbol"].strip().upper()
+            if symbol not in SECTOR_ETFS:
+                continue
+            values = {}
+            for horizon in ("5d", "20d", "60d"):
+                for key in (f"ret_{horizon}_pct", f"excess_{horizon}_pct"):
+                    if row.get(key) is not None:
+                        _require_finite(key, row[key])
+                        values[key] = row[key]
+            if values:
+                rows[symbol] = MappingProxyType({"symbol": symbol, **values})
+        object.__setattr__(self, "sector_strength", tuple(rows.values()))
         object.__setattr__(
             self,
             "cross_market",

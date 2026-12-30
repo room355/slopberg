@@ -559,6 +559,7 @@ class WebApp:
                 self._call_mcp,
                 self._call_mcp_trailing,
                 as_of=_first(query, "as_of"),
+                cutoff_instant=_first(query, "cutoff_instant"),
             )
             return self._json_response(code, payload)
 

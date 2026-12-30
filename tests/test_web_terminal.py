@@ -565,6 +565,10 @@ class TestWebTerminal(unittest.TestCase):
             self.assertEqual(mr["vix"]["series"], [])
             self.assertEqual(mr["expected_moves"]["horizons"], [])
             self.assertIsNone(mr["cross_market"]["dxy"])
+            for field in ("hy_oas_bp", "ig_oas_bp", "move_index", "nfci"):
+                self.assertIsNone(mr["credit"][field])
+            self.assertEqual(mr["credit"]["tone"], "muted")
+            self.assertEqual(mr["sectors"], [])
 
             st_mc, _, b_mc = app.dispatch("GET", "/api/terminal/macro")
             self.assertEqual(st_mc, 200)
@@ -839,6 +843,236 @@ class TestWebTerminal(unittest.TestCase):
             self.assertNotIn("derived_from", cpi)
             self.assertEqual([p["value"] for p in direct["series_history"]["CPI_YOY"]], [2.8])
 
+    def _local_market_risk(self, root: Path, query: str) -> dict:
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(), provider=LocalCompositeProvider(data_dir=root),
+            registry=EngineRegistry.discover(include_entry_points=False),
+        ))
+        status, _, body = app.dispatch("GET", f"/api/terminal/market-risk?{query}")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def test_market_risk_demo_history_uses_126_real_demo_sessions(self) -> None:
+        app = self._make_app()
+        status, _, body = app.dispatch("GET", "/api/terminal/market-risk?as_of=2025-03-14")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        vix = doc["vix"]
+        series = vix["series"]
+        self.assertEqual(len(series), 126)
+        days = [date.fromisoformat(pt["date"]) for pt in series]
+        self.assertEqual(days, sorted(set(days)))
+        self.assertTrue(all(day.weekday() < 5 for day in days))
+        self.assertEqual(days[-1], date(2025, 3, 14))
+        for key in ("vix", "vix3m", "ratio"):
+            self.assertEqual(series[-1][key], vix[key])
+        self.assertEqual(series[-1]["spx"], doc["expected_moves"]["spx_ref"])
+        self.assertGreater(len({pt["ratio"] for pt in series}), 1)
+
+    def test_market_risk_local_vix_history_revisions_and_unwind_at_request_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "macro").mkdir()
+            (root / "macro" / "VIXCLS.json").write_text(json.dumps([
+                {"observation_date": "2025-03-06", "value": 13},
+                {"observation_date": "2025-03-06", "value": 14, "revision": 2},
+                {"observation_date": "2025-03-07", "value": 18},
+                {"observation_date": "2025-03-10", "value": 12, "known_at": "2025-03-10T20:01:00Z"},
+            ]))
+            (root / "market_risk.json").write_text(json.dumps({"snapshots": [
+                {"as_of": "2025-03-07", "known_at": "2025-03-07T21:00:00Z", "vix": 15, "vix3m": 20},
+                {"as_of": "2025-03-07", "known_at": "2025-03-10T19:30:00Z", "vix": 24, "vix3m": 20},
+                {"as_of": "2025-03-10", "known_at": "2025-03-10T18:00:00Z", "vix": 14, "vix3m": 20},
+                {"as_of": "2025-03-11", "known_at": "2025-03-10T19:00:00Z", "vix": 35, "vix3m": 20},
+            ]}))
+            query = "as_of=2025-03-10"
+            before = self._local_market_risk(root, query + "&cutoff_instant=2025-03-10T19:00:00Z")["vix"]
+            self.assertEqual(before["regime_en"], "Calm Contango")
+            self.assertEqual([p["vix"] for p in before["series"]], [14, 15, 14])
+            vix = self._local_market_risk(root, query)["vix"]
+            self.assertEqual(vix["regime_en"], "Post-Spike Unwind")
+            self.assertEqual(vix["series"], [
+                {"date": "2025-03-06", "vix": 14},
+                {"date": "2025-03-07", "vix": 24, "vix3m": 20, "ratio": 1.2},
+                {"date": "2025-03-10", "vix": 14, "vix3m": 20, "ratio": 0.7},
+            ])
+
+    def test_market_risk_partial_breadth_and_local_macro_term_pairing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day = date(2025, 3, 3)
+            (root / "market_risk.json").write_text(json.dumps({
+                "as_of": str(day), "known_at": close_cutoff(day).isoformat(),
+                "vix3m": 20, "ndx_above_sma200_pct": 54,
+            }))
+            partial = self._local_market_risk(root, f"as_of={day}")
+            self.assertEqual(partial["status"], "partial")
+            self.assertEqual(partial["breadth"]["ndx_above_sma200_pct"], 54)
+            self.assertIsNone(partial["vix"]["ratio"])
+
+            (root / "macro").mkdir()
+            (root / "macro" / "VIXCLS.json").write_text(json.dumps([
+                {"observation_date": str(day - timedelta(days=i)), "value": 18 if i == 0 else 16}
+                for i in range(-1, 200) if (day - timedelta(days=i)).weekday() < 5
+            ]))
+            paired = self._local_market_risk(root, f"as_of={day}")["vix"]
+            self.assertEqual(len(paired["series"]), 126)
+            self.assertEqual(paired["series"][-1], {"date": str(day), "vix": 18, "vix3m": 20, "ratio": 0.9})
+            newer = self._local_market_risk(root, "as_of=2025-03-04")["vix"]
+            self.assertEqual(newer["vix"], 16)
+            self.assertIsNone(newer["vix3m"])
+            self.assertIsNone(newer["ratio"])
+
+    def test_market_risk_sparse_snapshots_cannot_extend_unwind_across_missing_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "market_risk.json").write_text(json.dumps([
+                {"as_of": "2025-01-02", "known_at": "2025-01-02T21:00:00Z", "vix": 24, "vix3m": 20},
+                {"as_of": "2025-03-03", "known_at": "2025-03-03T21:00:00Z", "vix": 14, "vix3m": 20},
+                {"as_of": "2025-03-04", "known_at": "2025-03-04T21:00:00Z", "vix": 23, "vix3m": 20},
+                {"as_of": "2025-03-12", "known_at": "2025-03-12T20:00:00Z", "vix": 14, "vix3m": 20},
+            ]))
+            self.assertEqual(self._local_market_risk(root, "as_of=2025-03-03")["vix"]["regime_en"], "Calm Contango")
+            days = [date(2025, 3, n) for n in (4, 5, 6, 7, 10, 11, 12)]
+            save_bars_json(root / "prices" / "SPY.json", [
+                Bar(day, 100, 100, 100, 100, 1, close_cutoff(day)) for day in days
+            ])
+            self.assertEqual(self._local_market_risk(root, "as_of=2025-03-12")["vix"]["regime_en"], "Calm Contango")
+
+    def test_market_risk_credit_uses_visible_fred_then_snapshot_and_applies_bp_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "market_risk.json").write_text(json.dumps({
+                "as_of": "2025-03-03", "known_at": "2025-03-03T21:00:00Z",
+                "hy_oas_bp": 399, "ig_oas_bp": 88, "move_index": 91.25, "nfci": -0.3,
+                "gamma_direction": "negative", "gamma_flip_spx": 5100,
+            }))
+            macro = root / "macro"
+            macro.mkdir()
+            (macro / "BAMLH0A0HYM2.json").write_text(json.dumps([
+                {"observation_date": "2025-03-04", "value": 4, "unit": "percent"},
+                {"observation_date": "2025-03-05", "value": 5.5, "unit": "%"},
+                {"observation_date": "2025-03-05", "value": 1, "known_at": "2025-03-06T12:00:00Z"},
+            ]))
+            (macro / "BAMLC0A0CM.json").write_text(json.dumps([
+                {"observation_date": "2025-03-04", "value": 1.13},
+                {"observation_date": "2025-03-05", "value": 128, "unit": "bp"},
+            ]))
+            (macro / "NFCI.json").write_text(json.dumps([
+                {"observation_date": "2025-03-03", "value": 0, "known_at": "2025-03-04T15:00:00Z"},
+            ]))
+            for day, hy, ig, nfci, tone in (
+                ("03", 399, 88, -0.3, "calm"), ("04", 400, 113, 0, "watch"), ("05", 550, 128, 0, "alert"),
+            ):
+                with self.subTest(day=day):
+                    doc = self._local_market_risk(root, f"as_of=2025-03-{day}")
+                    self.assertNotEqual(doc["status"], "empty")
+                    self.assertEqual(doc["as_of"], f"2025-03-{day}")
+                    credit = doc["credit"]
+                    self.assertEqual((credit["hy_oas_bp"], credit["ig_oas_bp"], credit["nfci"]), (hy, ig, nfci))
+                    self.assertEqual((credit["move_index"], credit["tone"]), (91.25, tone))
+                    self.assertTrue(credit["summary_zh"] and credit["summary_en"])
+                    self.assertEqual(doc["breadth"]["gamma_direction"], "negative")
+                    self.assertEqual(doc["breadth"]["gamma_flip_spx"], 5100)
+
+    def test_market_risk_sector_returns_use_visible_closes_and_matching_spy_dates(self) -> None:
+        start = date(2025, 1, 2)
+        days = [start + timedelta(days=i) for i in range(100)]
+        days = [day for day in days if day.weekday() < 5][:63]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "market_risk.json").write_text(json.dumps({
+                "as_of": str(days[0]), "known_at": close_cutoff(days[0]).isoformat(),
+                "sector_strength": [{"symbol": "XLRE", "ret_20d_pct": 99}],
+            }))
+
+            def save_prices(symbol, levels, *, omit=()):
+                bars = []
+                for index, day in enumerate(days):
+                    if index in omit:
+                        continue
+                    price = levels.get(index, 100) if index <= 60 else 1000
+                    known = close_cutoff(days[62]) if index == 61 else close_cutoff(day)
+                    bars.append(Bar(day, price, price, price, price, 100, close_cutoff(day), known_at=known))
+                save_bars_json(root / "prices" / f"{symbol}.json", bars)
+
+            save_prices("SPY", {0: 80, 40: 100, 55: 125, 60: 100}, omit=(54,))
+            save_prices("XLK", {0: 60, 40: 96, 55: 100, 60: 120})
+            save_prices("XLE", {60: 95})
+            save_prices("XLF", {59: 105}, omit=(60,))
+            save_prices("XLU", {60: 90}, omit=range(55))
+            for query in (f"as_of={days[61]}", f"as_of={days[62]}&cutoff_instant={days[61]}T21:00:00Z"):
+                with self.subTest(query=query):
+                    doc = self._local_market_risk(root, query)
+                    self.assertEqual(doc["trend"]["close"], 100)
+                    rows = doc["sectors"]
+                    self.assertEqual([row["symbol"] for row in rows], ["XLK", "XLF", "XLE", "XLU"])
+                    tech, financials, energy, utilities = rows
+                    self.assertEqual((tech["name_zh"], tech["name_en"]), ("科技", "Tech"))
+                    self.assertEqual([tech[f"ret_{n}d_pct"] for n in (5, 20, 60)], [20, 25, 100])
+                    self.assertEqual([tech[f"excess_{n}d_pct"] for n in (5, 20, 60)], [40, 25, 75])
+                    self.assertEqual(energy["excess_20d_pct"], -5)
+                    self.assertEqual(financials["ret_5d_pct"], 5)
+                    self.assertIsNone(financials["excess_5d_pct"])  # SPY missing on its start date
+                    self.assertEqual(utilities["ret_5d_pct"], -10)
+                    self.assertIsNone(utilities["ret_20d_pct"])
+                    self.assertIsNone(utilities["excess_60d_pct"])
+
+    def test_market_risk_retains_spy_endpoints_older_than_the_trend_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            days = [date(2024, 1, 2) + timedelta(days=i) for i in range(365)]
+            days = [d for d in days if d.weekday() < 5]
+            save_bars_json(root / "prices" / "SPY.json", [
+                Bar(d, 105, 105, 105, 105, 1, close_cutoff(d)) for d in days
+            ])
+            save_bars_json(root / "prices" / "XLV.json", [
+                Bar(d, p, p, p, p, 1, close_cutoff(d)) for d, p in zip(days, (100, 102, 103, 105, 107, 110))
+            ])
+            (root / "market_risk.json").write_text(json.dumps({
+                "as_of": str(days[5]), "known_at": close_cutoff(days[5]).isoformat(), "vix": 18,
+            }))
+            doc = self._local_market_risk(root, f"as_of={days[-1]}")
+            self.assertEqual(doc["sectors"][0]["excess_5d_pct"], 10)
+            self.assertEqual(doc["vix"]["series"][0]["spx"], 1050)
+
+    def test_market_risk_sector_fallback_is_sanitized_ranked_and_cutoff_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "market_risk.json").write_text(json.dumps({
+                "as_of": "2025-03-03", "known_at": "2025-03-04T12:00:00Z",
+                "sector_strength": [
+                    {"symbol": "XLK", "ret_20d_pct": 3, "excess_20d_pct": 1, "name_en": "ignored"},
+                    {"symbol": "xle", "ret_20d_pct": 3, "excess_20d_pct": 1},
+                    {"symbol": "XLF", "ret_20d_pct": 4, "excess_20d_pct": 1},
+                    {"symbol": "XLB", "ret_20d_pct": 8},
+                    {"symbol": "SPY", "ret_20d_pct": 20},
+                ],
+            }))
+            self.assertEqual(self._local_market_risk(root, "as_of=2025-03-03")["sectors"], [])
+            doc = self._local_market_risk(root, "as_of=2025-03-04")
+            self.assertEqual(doc["status"], "partial")
+            self.assertEqual([r["symbol"] for r in doc["sectors"]], ["XLF", "XLE", "XLK", "XLB"])
+            self.assertEqual(doc["sectors"][2]["name_en"], "Tech")
+            self.assertIsNone(doc["sectors"][2]["ret_5d_pct"])
+            self.assertIsNone(doc["sectors"][3]["excess_20d_pct"])
+
+    def test_market_risk_demo_credit_and_all_eleven_sectors(self) -> None:
+        app = self._make_app()
+        status, _, body = app.dispatch("GET", "/api/terminal/market-risk")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        self.assertTrue(all(doc["credit"][k] is not None for k in ("hy_oas_bp", "ig_oas_bp", "move_index", "nfci")))
+        rows = doc["sectors"]
+        self.assertCountEqual([r["symbol"] for r in rows], "XLK XLF XLV XLY XLP XLE XLI XLB XLU XLRE XLC".split())
+        excess = [row["excess_20d_pct"] for row in rows]
+        self.assertEqual(excess, sorted(excess, reverse=True))
+        self.assertGreater(excess[0], 0)
+        self.assertLess(excess[-1], 0)
+        for n in (5, 20, 60):
+            spy = {round(row[f"ret_{n}d_pct"] - row[f"excess_{n}d_pct"], 4) for row in rows}
+            self.assertEqual(len(spy), 1)
+
     def test_market_risk_vix_regimes_use_only_five_prior_sessions(self) -> None:
         class TermStructureProvider(DemoProvider):
             def get_market_risk(self, *, as_of: date, cutoff_instant: datetime) -> MarketRiskSnapshot | None:
@@ -941,6 +1175,20 @@ class TestWebTerminal(unittest.TestCase):
         macro_cmd = steps_by_id["macro_liquidity"]["commands"][0]["code"]
         self.assertIn("CPIAUCSL", macro_cmd)
         self.assertNotIn("CPI_YOY", macro_cmd)
+        sector_cmd, risk_json = steps_by_id["macro_liquidity"]["commands"][1:3]
+        for sid in ("BAMLH0A0HYM2", "BAMLC0A0CM", "NFCI"):
+            self.assertIn(sid, macro_cmd)
+            self.assertIn(sid, skill_text)
+        symbols = "SPY,XLK,XLF,XLV,XLY,XLP,XLE,XLI,XLB,XLU,XLRE,XLC"
+        self.assertIn(f"--symbols {symbols}", sector_cmd["code"])
+        self.assertIn(symbols, skill_text)
+        self.assertIn("market_risk.json", skill_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "market_risk.json").write_text(risk_json["code"])
+            sample = self._local_market_risk(Path(tmp), "as_of=2026-01-15")
+            self.assertEqual(sample["credit"]["hy_oas_bp"], 325)
+            self.assertEqual(sample["sectors"][0]["symbol"], "XLK")
+            self.assertEqual(sample["vix"]["ratio"], 0.9)
         # All env export examples must be shell-parseable (properly quoted)
         for ev in doc_r["env_vars"]:
             tokens = shlex.split(ev["example"])

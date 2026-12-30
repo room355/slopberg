@@ -38,6 +38,8 @@ DEFAULT_FRED_UNITS: Mapping[str, str] = {
     "T10Y2Y": "percent",
     "T10YIE": "percent",
     "BAMLH0A0HYM2": "percent",
+    "BAMLC0A0CM": "percent",
+    "NFCI": "index",
     "CPIAUCSL": "index",
     "CPILFESL": "index",
     "PCEPI": "index",

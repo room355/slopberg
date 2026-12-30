@@ -14,7 +14,10 @@ from statistics import fmean, stdev
 from typing import Any, Callable, Mapping, Sequence
 
 from slopberg.core.instruments import normalize_symbol
-from slopberg.core.pit import Bar, close_cutoff, filter_causal_bars, is_visible, parse_instant, parse_iso_date
+from slopberg.core.pit import (
+    SECTOR_ETFS, Bar, MacroPoint, MarketRiskSnapshot, close_cutoff, filter_causal_bars, is_visible,
+    parse_instant, parse_iso_date,
+)
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import McpContext
 from slopberg.signals.runner import evaluation_sort_key
@@ -353,29 +356,171 @@ def _extract_cross_metric(cross: Mapping[str, Any], *keys: str) -> dict[str, flo
     return {"value": None, "change_5d_pct": None, "change_20d_pct": None, "change_5d_bp": None}
 
 
-def _recent_vix_inversion(ctx: McpContext, session: date) -> bool:
-    """Check five prior sessions, limiting exact-date lookups to two calendar weeks."""
-    lookup = getattr(ctx.provider, "get_market_risk", None)
-    if not callable(lookup):
-        return False
-    earliest = _safe_shift_date(session, -14)
-    observed = 0
-    while session > earliest and observed < 5:
-        session -= timedelta(days=1)
-        cutoff = close_cutoff(session)
+def _market_snapshots(ctx: McpContext, day: date, cutoff: datetime) -> list[MarketRiskSnapshot]:
+    """Read history when supported, retaining the five-session lookup for older providers."""
+    history = getattr(ctx.provider, "get_market_risk_history", None)
+    if callable(history):
         try:
-            snap = lookup(as_of=session, cutoff_instant=cutoff)
+            return [
+                snap for snap in history(as_of=day, cutoff_instant=cutoff, limit=130)
+                if is_visible(snap.as_of, snap.known_at, as_of=day, cutoff_instant=cutoff)
+            ]
         except (NotImplementedError, OSError, ValueError):
-            return False
-        if snap is None or not is_visible(snap.as_of, snap.known_at, as_of=session, cutoff_instant=cutoff):
-            continue
-        if snap.as_of < earliest:
+            pass
+    snapshots = []
+    session = day
+    for _ in range(15):
+        try:
+            snap = ctx.provider.get_market_risk(as_of=session, cutoff_instant=cutoff)
+        except (NotImplementedError, OSError, ValueError):
             break
-        if snap.vix_term_ratio >= 1.0:
-            return True
-        observed += 1
-        session = snap.as_of
-    return False
+        if snap is not None and is_visible(snap.as_of, snap.known_at, as_of=session, cutoff_instant=cutoff):
+            snapshots.append(snap)
+            session = snap.as_of
+        if len(snapshots) == 6 or session == date.min:
+            break
+        session -= timedelta(days=1)
+    return snapshots[::-1]
+
+
+def _vix_history(
+    snapshots: Sequence[MarketRiskSnapshot], macro: Sequence[MacroPoint], spy: Mapping[str, float],
+) -> list[dict[str, Any]]:
+    """Join only same-session observations. Later visible revisions replace earlier ones."""
+    by_day: dict[str, dict[str, Any]] = {}
+    for obs in sorted(macro, key=lambda p: (p.observation_date, p.known_at, p.revision)):
+        day = obs.observation_date.isoformat()
+        by_day[day] = {"date": day, "vix": obs.value}
+    for snap in snapshots:
+        day = snap.as_of.isoformat()
+        vix = snap.vix if snap.vix is not None else by_day.get(day, {}).get("vix")
+        if vix is None:
+            continue
+        point = {"date": day, "vix": vix}
+        ratio = snap.vix_term_ratio
+        if snap.vix3m is not None:
+            point["vix3m"] = snap.vix3m
+            if ratio is None:
+                ratio = _as_float(vix / snap.vix3m)
+        if ratio is not None:
+            point["ratio"] = ratio
+        by_day[day] = point
+    series = [by_day[key] for key in sorted(by_day)[-126:]]
+    for pt in series:
+        if pt["date"] in spy:
+            pt["spx"] = round(spy[pt["date"]] * 10, 2)
+    return series
+
+
+def _recent_vix_inversion(series: Sequence[Mapping[str, Any]], spy: Mapping[str, float]) -> bool:
+    """Count missing term observations as sessions when SPY is present. Bound sparse data to two weeks."""
+    if not series:
+        return False
+    day = series[-1]["date"]
+    earliest = _safe_shift_date(parse_iso_date(day), -14).isoformat()
+    ratios = {pt["date"]: pt.get("ratio") for pt in series[-6:-1]}
+    sessions = set(ratios).union(d for d in spy if earliest <= d < day)
+    return any(d >= earliest and (ratios.get(d) or 0) >= 1.0 for d in sorted(sessions)[-5:])
+
+
+def _credit_conditions(
+    macro: Mapping[str, Mapping[str, Any]], snapshot: MarketRiskSnapshot | None,
+) -> dict[str, Any]:
+    def spread_bp(series: str, fallback: float | None) -> float | None:
+        point = macro.get(series, {})
+        value = _as_float(point.get("value"))
+        if value is None:
+            return fallback
+        # FRED publishes both OAS series in percent. Older local syncs labeled IG as "index".
+        if str(point.get("unit", "")).strip().lower() in {"bp", "bps", "basis points", "basis_points"}:
+            return value
+        return _as_float(round(value * 100, 6))
+
+    hy = spread_bp("BAMLH0A0HYM2", snapshot.hy_oas_bp if snapshot else None)
+    ig = spread_bp("BAMLC0A0CM", snapshot.ig_oas_bp if snapshot else None)
+    nfci = _as_float(macro.get("NFCI", {}).get("value"))
+    if nfci is None and snapshot:
+        nfci = snapshot.nfci
+    if hy is None:
+        tone, zh, en = "muted", "高收益债利差暂缺", "HY unavailable"
+    elif hy >= 550:
+        tone, zh, en = "alert", "警戒", "Alert"
+    elif hy >= 400:
+        tone, zh, en = "watch", "观察", "Watch"
+    else:
+        tone, zh, en = "calm", "平稳", "Calm"
+    return {
+        "hy_oas_bp": hy, "ig_oas_bp": ig, "nfci": nfci,
+        "move_index": snapshot.move_index if snapshot else None,
+        "posture": tone, "tone": tone, "summary_zh": zh, "summary_en": en,
+    }
+
+
+_SECTOR_WINDOWS = (5, 20, 60)
+_DEMO_SECTOR_EXCESS = {
+    "XLK": (0.8, 3.2, 5.1), "XLF": (-0.3, 1.4, 2.3), "XLV": (0.2, -1.6, -3.1),
+    "XLY": (0.5, 0.9, -1.2), "XLP": (-0.4, -2.1, -2.8), "XLE": (1.3, -0.6, 3.8),
+    "XLI": (-0.1, 1.7, 1.1), "XLB": (-0.7, -1.1, 0.6), "XLU": (0.4, -0.8, -4.1),
+    "XLRE": (-1.1, -2.6, -1.9), "XLC": (0.6, 2.3, 4.5),
+}
+
+
+def _sector_row(symbol: str, values: Mapping[str, Any]) -> dict[str, Any]:
+    zh, en = SECTOR_ETFS[symbol]
+    row = {"symbol": symbol, "name_zh": zh, "name_en": en}
+    for n in _SECTOR_WINDOWS:
+        for key in (f"ret_{n}d_pct", f"excess_{n}d_pct"):
+            row[key] = values.get(key)
+    return row
+
+
+def _sector_strength(
+    ctx: McpContext, day: date, cutoff: datetime, spy: Mapping[str, float], snapshot: MarketRiskSnapshot | None,
+) -> list[dict[str, Any]]:
+    rows = []
+    for symbol in SECTOR_ETFS:
+        try:
+            raw = ctx.provider.get_bars(symbol, as_of=day, cutoff_instant=cutoff)
+            bars = filter_causal_bars(raw, as_of=day, cutoff_instant=cutoff)
+        except (NotImplementedError, OSError, ValueError):
+            continue
+        if not bars:
+            continue
+        row = _sector_row(symbol, {})
+        end = bars[-1]
+        spy_end = spy.get(end.date.isoformat())
+        for n in _SECTOR_WINDOWS:
+            ret = excess = None
+            if len(bars) > n:
+                start = bars[-n - 1]
+                ret = _as_float((end.close / start.close - 1) * 100)
+                # Missing benchmark endpoints never shift a comparison to another session.
+                spy_start = spy.get(start.date.isoformat())
+                if ret is not None and spy_start and spy_end:
+                    excess = _as_float(ret - (spy_end / spy_start - 1) * 100)
+            row[f"ret_{n}d_pct"] = round(ret, 6) if ret is not None else None
+            row[f"excess_{n}d_pct"] = round(excess, 6) if excess is not None else None
+        rows.append(row)
+
+    if not rows and snapshot:
+        rows = [_sector_row(str(item["symbol"]), item) for item in snapshot.sector_strength]
+    if not rows and ctx.provider.provider_id == "demo" and spy:
+        # Anchor all simulated sectors to the same visible demo benchmark over each horizon.
+        closes = list(spy.values())
+        for symbol, offsets in _DEMO_SECTOR_EXCESS.items():
+            row = _sector_row(symbol, {})
+            for n, offset in zip(_SECTOR_WINDOWS, offsets):
+                if len(closes) > n:
+                    row[f"ret_{n}d_pct"] = round((closes[-1] / closes[-n - 1] - 1) * 100 + offset, 6)
+                    row[f"excess_{n}d_pct"] = offset
+            rows.append(row)
+
+    def rank(row: dict[str, Any]) -> tuple[float, float, str]:
+        excess, ret = row["excess_20d_pct"], row["ret_20d_pct"]
+        return (-excess if excess is not None else float("inf"),
+                -ret if ret is not None else float("inf"), row["symbol"])
+
+    return sorted(rows, key=rank)
 
 
 def _classify_vix_regime(
@@ -1350,11 +1495,13 @@ def build_market_risk_view(
     call_trailing: CallMcpTrailingFn,
     *,
     as_of: str | None = None,
+    cutoff_instant: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    mkt_args: dict[str, Any] = {"view": "market"}
-    if as_of:
-        mkt_args["as_of"] = as_of
-    mkt_env = call_mcp("get_research", mkt_args)
+    # The market envelope can refer to an older snapshot. All datasets share the requested clock.
+    clock = {"as_of": as_of or ctx.provider.latest_session().isoformat()}
+    if cutoff_instant:
+        clock["cutoff_instant"] = cutoff_instant
+    mkt_env = call_mcp("get_research", {"view": "market", **clock})
     if mkt_env.get("status") == "invalid_arguments":
         return 400, mkt_env
     if mkt_env.get("status") == "unavailable":
@@ -1362,41 +1509,45 @@ def build_market_risk_view(
 
     mdata = mkt_env.get("data") or {}
     is_demo = ctx.provider.provider_id == "demo"
-    vix_data = mdata.get("vix") or {}
     breadth = mdata.get("breadth") or {}
     cross = mdata.get("cross_market") or {}
     rates = mdata.get("macro_rates") or {}
     indicators = mdata.get("macro_indicators") or {}
     all_macro = {**rates, **indicators}
 
-    resolved_day = parse_iso_date(mkt_env["as_of"]) if mkt_env.get("as_of") else ctx.provider.latest_session()
+    resolved_day = parse_iso_date(clock["as_of"])
+    cutoff = parse_instant(cutoff_instant) if cutoff_instant else close_cutoff(resolved_day)
+    snapshots = _market_snapshots(ctx, resolved_day, cutoff)
+    snapshot = snapshots[-1] if snapshots else None
+    credit = _credit_conditions(all_macro, snapshot)
+    spy_args = {"dataset": "prices", "symbols": ["SPY"], "interval": "1d", **clock}
+    spy_env = call_trailing("get_time_series", spy_args, list_key="points", tail_limit=None)
+    spy_data = spy_env.get("data") or {}
+    spy = {pt["date"]: float(pt["close"]) for pt in spy_data.get("points") or []}
+    sectors = _sector_strength(ctx, resolved_day, cutoff, spy, snapshot)
+    spy_closes = list(spy.values())[-220:]
+    spy_last = spy_closes[-1] if spy_closes else None
+    spx_est = round(spy_last * 10.0, 2) if spy_last is not None else None
 
-    # Pull VIX from provider market-risk snapshot OR local VIXCLS macro series (never fabricate missing history)
-    vix_val = _as_float(vix_data.get("vix"))
-    vix3m_val = _as_float(vix_data.get("vix3m"))
-    if vix_val is None and "VIXCLS" in all_macro:
-        vix_val = _as_float(all_macro["VIXCLS"].get("value"))
-    ratio = _as_float(vix_data.get("vix_term_ratio"))
-    if ratio is None and vix_val is not None and vix3m_val is not None and vix3m_val > 0:
-        ratio = _as_float(vix_val / vix3m_val)
-    vix_day = min(resolved_day, _parse_optional_date(vix_data.get("as_of")) or resolved_day)
-    prior_inverted = ratio is not None and ratio < 1.0 and _recent_vix_inversion(ctx, vix_day)
+    macro_vix: list[MacroPoint] = []
+    if "VIXCLS" in all_macro:
+        # A full FRED series can span decades. Filter revisions once before taking the daily tail.
+        macro_vix = [
+            p for p in ctx.provider.get_macro_series("VIXCLS", as_of=resolved_day, cutoff_instant=cutoff)
+            if is_visible(p.observation_date, p.known_at, as_of=resolved_day, cutoff_instant=cutoff)
+        ]
+    vix_series = _vix_history(snapshots, macro_vix, spy)
+    latest = vix_series[-1] if vix_series else {}
+    vix_val = latest.get("vix")
+    vix3m_val = snapshot.vix3m if not latest and snapshot else latest.get("vix3m")
+    ratio = snapshot.vix_term_ratio if not latest and snapshot else latest.get("ratio")
+    prior_inverted = ratio is not None and ratio < 1.0 and _recent_vix_inversion(vix_series, spy)
     vix_regime_zh, vix_regime_en, vix_tone = _classify_vix_regime(vix_val, ratio, prior_inverted=prior_inverted)
     ratio_display = f"{ratio:.3f}" if ratio is not None else "—"
     # Presentation rounding must not imply a crossing of the inversion threshold.
     if ratio is not None and ratio < 1.0 and ratio_display == "1.000":
         ratio_display = "<1.000"
 
-    # Pull SPY bars causally to compute index trend & SPY×10 SPX proxy
-    spy_args: dict[str, Any] = {"dataset": "prices", "symbols": ["SPY"], "interval": "1d"}
-    if as_of:
-        spy_args["as_of"] = as_of
-    spy_env = call_trailing("get_time_series", spy_args, list_key="points", tail_limit=220)
-    spy_data = spy_env.get("data") or {}
-    spy_pts = spy_data.get("points") or []
-    spy_closes = [float(p["close"]) for p in spy_pts]
-    spy_last = spy_closes[-1] if spy_closes else None
-    spx_est = round(spy_last * 10.0, 2) if spy_last is not None else None
     sma30 = _rolling_sma(spy_closes, 30)[-1] if len(spy_closes) >= 30 else None
     sma50 = _rolling_sma(spy_closes, 50)[-1] if len(spy_closes) >= 50 else None
     sma200 = _rolling_sma(spy_closes, 200)[-1] if len(spy_closes) >= 200 else None
@@ -1451,28 +1602,6 @@ def build_market_risk_view(
     copper_val = copper_info["value"]
     gold_val = gold_info["value"]
 
-    # Build VIX & DXY sparklines causally: use actual macro series if present, or anchor demo curves cleanly to headline values
-    vix_series: list[dict[str, Any]] = []
-    if "VIXCLS" in set(ctx.provider.list_macro_series()):
-        vix_ts_args: dict[str, Any] = {"dataset": "macro", "symbols": ["VIXCLS"], "interval": "1d"}
-        if as_of:
-            vix_ts_args["as_of"] = as_of
-        vix_ts_env = call_trailing("get_time_series", vix_ts_args, list_key="points", tail_limit=60)
-        for pt in (vix_ts_env.get("data") or {}).get("points") or []:
-            v_num = _as_float(pt.get("value"))
-            if v_num is not None:
-                vix_series.append({"date": pt.get("date") or "", "vix": v_num})
-    elif is_demo and vix_val is not None:
-        # Anchor the final point strictly to `vix_val` so the chart never contradicts the headline number
-        offsets = [-0.9, -0.5, -0.2, 0.4, 0.8, 0.3, -0.1, -0.6, -0.3, 0.2, 0.5, 0.9, 0.4, 0.1, -0.4, -0.2, 0.3, 0.6, 0.2, -0.1, 0.0]
-        vix_series = [
-            {
-                "date": _safe_shift_date(resolved_day, -(20 - i)).isoformat(),
-                "vix": round(max(10.0, vix_val + offsets[i]), 2),
-            }
-            for i in range(21)
-        ]
-
     dxy_series: list[dict[str, Any]] = []
     if is_demo and dxy_val is not None:
         start_val = dxy_val / (1.0 + (dxy_20d_pct or 0.0) / 100.0)
@@ -1491,9 +1620,12 @@ def build_market_risk_view(
         "calm" if (spx50 is not None and spx50 >= 55)
         else ("alert" if (spx50 is not None and spx50 < 35) else ("watch" if spx50 is not None else "muted"))
     )
-    # Never fabricate Gamma Flip without options data (demo displays proxy only when demo vix & spy exist)
-    gamma_dir: str | None = ("positive" if vix_val < 20.0 else "negative") if (is_demo and vix_val is not None) else None
-    gamma_flip_spx: float | None = round(spx_est * 0.985, 0) if (is_demo and vix_val is not None and spx_est is not None) else None
+    gamma_dir = snapshot.gamma_direction if snapshot else None
+    gamma_flip_spx = snapshot.gamma_flip_spx if snapshot else None
+    if is_demo and vix_val is not None:
+        gamma_dir = gamma_dir or ("positive" if vix_val < 20.0 else "negative")
+        if spx_est is not None and gamma_flip_spx is None:
+            gamma_flip_spx = round(spx_est * 0.985, 0)
 
     dgs10_val = _as_float(rates.get("DGS10", {}).get("value"))
     if dgs10_val is None:
@@ -1509,10 +1641,13 @@ def build_market_risk_view(
     sections_present = sum(
         1
         for flag in (
-            vix_val is not None,
+            any(x is not None for x in (vix_val, vix3m_val, ratio)),
             spy_last is not None,
-            spx50 is not None,
-            any(x is not None for x in (dxy_val, oil_val, copper_val, gold_val, dgs10_val)),
+            any(v is not None for k, v in breadth.items() if k.endswith("_pct"))
+            or gamma_dir is not None or gamma_flip_spx is not None,
+            any(x is not None for x in (dxy_val, oil_val, copper_val, gold_val, dgs10_val, dgs2_val, spread_2s10s)),
+            any(credit[k] is not None for k in ("hy_oas_bp", "ig_oas_bp", "move_index", "nfci")),
+            bool(sectors),
         )
         if flag
     )
@@ -1579,6 +1714,8 @@ def build_market_risk_view(
             "series": vix_series,
             "rules": _VIX_RULES,
         },
+        "credit": credit,
+        "sectors": sectors,
         "expected_moves": {
             "spx_ref": spx_est,
             "spx_proxy_source": "SPY×10" if spx_est is not None else None,
@@ -2173,6 +2310,7 @@ def build_onboarding_view(
     fund_st, fund_cnt, fund_dt, fund_rc, fund_err = _ds_state("fundamentals")
     calls_st, calls_cnt, calls_dt, calls_rc, calls_err = _ds_state("earnings_calls")
     macro_st, macro_cnt, macro_dt, macro_rc, macro_err = _ds_state("macro")
+    risk_st, _, _, risk_rc, risk_source = _ds_state("market_risk")
 
     # Detect optional local JSON extensions safely (non-symlink regular files inside data_dir)
     resolved_day = ctx.provider.latest_session()
@@ -2248,9 +2386,25 @@ def build_onboarding_view(
         "No local earnings call JSON files yet; follow the template below.",
     )
     macro_missing_zh, macro_missing_en = _err_hint(
-        macro_st, macro_rc, macro_err,
-        f"尚未同步本地 FRED 序列；可选扩展：liquidity.json {'✓' if has_liq else '未配置'} · macro_calendar.json {'✓' if has_cal else '未配置'} · live_sessions.json {'✓' if has_live else '未配置'}。",
-        f"No local FRED series yet; optional overlays: liquidity.json {'OK' if has_liq else 'none'} · macro_calendar.json {'OK' if has_cal else 'none'} · live_sessions.json {'OK' if has_live else 'none'}.",
+        macro_st, "" if macro_rc == "NO_LOCAL_MACRO" else macro_rc, macro_err,
+        "尚未同步本地 FRED 序列。",
+        "No local FRED series yet.",
+    )
+    if risk_rc == "VALIDATION_FAILED":
+        risk_zh, risk_en = "校验失败", "invalid"
+    elif risk_st == "ready" and risk_source == "market_risk.json":
+        risk_zh, risk_en = "✓", "OK"
+    elif risk_st == "ready" and risk_source == "VIXCLS fallback":
+        risk_zh, risk_en = "使用 VIXCLS", "using VIXCLS"
+    else:
+        risk_zh, risk_en = "未配置", "none"
+    overlays_zh = (
+        f"market_risk.json {risk_zh} · liquidity.json {'✓' if has_liq else '未配置'} · "
+        f"macro_calendar.json {'✓' if has_cal else '未配置'} · live_sessions.json {'✓' if has_live else '未配置'}"
+    )
+    overlays_en = (
+        f"market_risk.json {risk_en} · liquidity.json {'OK' if has_liq else 'none'} · "
+        f"macro_calendar.json {'OK' if has_cal else 'none'} · live_sessions.json {'OK' if has_live else 'none'}"
     )
 
     steps: list[dict[str, Any]] = [
@@ -2468,25 +2622,29 @@ def build_onboarding_view(
             "as_of": macro_dt,
             "title_zh": "5. 宏观指标、VIX 风险、流动性与联储直播",
             "title_en": "5. Macro Series (FRED), Market Risk, Liquidity & Fed Live",
-            "summary_zh": "通过 FRED 公开 CSV 免密钥同步美债利率、CPIAUCSL、UNRATE 和 VIXCLS。宏观页优先使用已有的 CPI_YOY，否则按 CPIAUCSL 与上年同月的指数计算同比。UNRATE 满 14 期后可计算萨姆指标。可另行导入流动性、宏观日历和联储直播 JSON。",
-            "summary_en": "Sync Treasury yields, CPIAUCSL, UNRATE and VIXCLS from FRED without a key. Macro uses CPI_YOY when available or compares CPIAUCSL with the same month a year earlier. The Sahm Rule needs 14 UNRATE observations. Optional files include liquidity.json, macro_calendar.json and live_sessions.json.",
+            "summary_zh": (
+                "免密钥同步 FRED 利率、CPIAUCSL、UNRATE 和 VIXCLS。宏观页优先使用 CPI_YOY，缺失时按 CPIAUCSL 计算同比。"
+                "萨姆指标需要 14 期 UNRATE。可选同步高收益债和投资级债利差（百分比转基点）、NFCI，以及 11 只板块 ETF 与 SPY。"
+                "可用 market_risk.json 补充 VIX3M、市场宽度和 MOVE。每条快照都需注明观测日 as_of 和带时区的实际获知时间 known_at。"
+            ),
+            "summary_en": (
+                "Sync Treasury yields, CPIAUCSL, UNRATE and VIXCLS from FRED without a key. Macro uses CPI_YOY when available "
+                "or calculates annual growth from CPIAUCSL. The Sahm Rule needs 14 UNRATE observations. "
+                "Optionally sync high-yield and investment-grade spreads (percent converted to bp), NFCI and 11 sector ETFs with SPY. "
+                "Add VIX3M, breadth and MOVE in market_risk.json. Each snapshot needs an observation date (as_of) "
+                "and the time it became available (known_at, with time zone)."
+            ),
             "status_detail_zh": (
                 f"当前展示演示宏观与流动性数据（{macro_cnt or 0} 条观测）；运行下方 FRED 命令即可同步真实序列。"
                 if macro_st == "demo"
-                else (
-                    f"FRED 序列已就绪（{macro_cnt or 0} 条）；可选扩展：liquidity.json {'✓' if has_liq else '未配置'} · macro_calendar.json {'✓' if has_cal else '未配置'} · live_sessions.json {'✓' if has_live else '未配置'}。"
-                    if macro_st == "ready"
-                    else macro_missing_zh
-                )
+                else (f"FRED 序列已就绪（{macro_cnt or 0} 条）。" if macro_st == "ready" else macro_missing_zh)
+                + overlays_zh
             ),
             "status_detail_en": (
-                f"Demo macro & liquidity active ({macro_cnt or 0} observations); run FRED sync below for live data."
+                f"Demo macro and liquidity data ({macro_cnt or 0} observations). Run FRED sync below for local data."
                 if macro_st == "demo"
-                else (
-                    f"FRED ready ({macro_cnt or 0} obs); optional overlays: liquidity.json {'OK' if has_liq else 'none'} · macro_calendar.json {'OK' if has_cal else 'none'} · live_sessions.json {'OK' if has_live else 'none'}."
-                    if macro_st == "ready"
-                    else macro_missing_en
-                )
+                else (f"FRED ready ({macro_cnt or 0} observations)." if macro_st == "ready" else macro_missing_en)
+                + " " + overlays_en
             ),
             "modules": [
                 {"route": "macro", "label_zh": "宏观监控", "label_en": "Macro"},
@@ -2494,13 +2652,53 @@ def build_onboarding_view(
                 {"route": "liquidity", "label_zh": "流动性监控", "label_en": "Liquidity"},
                 {"route": "live", "label_zh": "联储直播", "label_en": "Fed Live"},
             ],
-            "target_path": "./local/data/macro/<SERIES_ID>.json（+ 可选 liquidity.json / macro_calendar.json / live_sessions.json）",
-            "target_path_en": "./local/data/macro/<SERIES_ID>.json (+ optional liquidity.json / macro_calendar.json / live_sessions.json)",
+            "target_path": "./local/data/macro/<SERIES_ID>.json（可选 market_risk.json / liquidity.json / macro_calendar.json / live_sessions.json 放在 ./local/data/ 下）",
+            "target_path_en": "./local/data/macro/<SERIES_ID>.json (optional market_risk.json / liquidity.json / macro_calendar.json / live_sessions.json in ./local/data/)",
             "commands": [
                 {
-                    "label_zh": "一键免 Key 同步 FRED 原生宏观与 VIX 序列",
-                    "label_en": "Sync native FRED macro & VIX series (zero-key)",
-                    "code": "slopberg sync --data-dir ./local/data --macro DGS10,DGS2,DGS3MO,T10Y2Y,CPIAUCSL,UNRATE,VIXCLS",
+                    "label_zh": "同步 FRED 宏观与 VIX 序列（最后三项信用与金融条件指标可选）",
+                    "label_en": "Sync FRED macro and VIX series (the last three credit and conditions series are optional)",
+                    "code": "slopberg sync --data-dir ./local/data --macro DGS10,DGS2,DGS3MO,T10Y2Y,CPIAUCSL,UNRATE,VIXCLS,BAMLH0A0HYM2,BAMLC0A0CM,NFCI",
+                },
+                {
+                    "label_zh": "同步 11 只板块 ETF 与 SPY，比较 5、20、60 个交易日的超额收益",
+                    "label_en": "Sync 11 sector ETFs and SPY to compare excess returns over 5, 20 and 60 sessions",
+                    "code": "slopberg sync --data-dir ./local/data --symbols SPY,XLK,XLF,XLV,XLY,XLP,XLE,XLI,XLB,XLU,XLRE,XLC",
+                },
+                {
+                    "label_zh": "可选 market_risk.json 示例（请换成真实观测值，可在 snapshots 数组中追加历史快照）",
+                    "label_en": "Optional market_risk.json example (replace sample values with observations and append history to snapshots)",
+                    "code": json.dumps(
+                        {
+                            "snapshots": [
+                                {
+                                    "as_of": "2026-01-15",
+                                    "known_at": "2026-01-15T21:00:00Z",
+                                    "vix": 18.0,
+                                    "vix3m": 20.0,
+                                    "spx_above_sma50_pct": 61.5,
+                                    "hy_oas_bp": 325,
+                                    "ig_oas_bp": 94,
+                                    "move_index": 85.2,
+                                    "nfci": -0.35,
+                                    "gamma_direction": "positive",
+                                    "gamma_flip_spx": 5800,
+                                    "sector_strength": [
+                                        {
+                                            "symbol": "XLK",
+                                            "ret_5d_pct": 1.2,
+                                            "ret_20d_pct": 3.4,
+                                            "ret_60d_pct": 6.2,
+                                            "excess_5d_pct": 0.5,
+                                            "excess_20d_pct": 1.1,
+                                            "excess_60d_pct": -0.4,
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                        indent=2,
+                    ),
                 },
             ],
             "template": {
@@ -2682,6 +2880,7 @@ def build_onboarding_view(
             "├── valuations/<SYMBOL>.json       # 可选历史 PE 与合理估值区间",
             "├── earnings_calls/<SYMBOL>.json   # 可选季度财报电话会逐字稿",
             "├── macro/<SERIES_ID>.json         # slopberg sync --macro 自动生成（FRED）",
+            "├── market_risk.json               # 可选 VIX 期限结构、市场宽度、信用利差与板块强弱快照",
             "├── liquidity.json                 # 可选八周财政流动性前瞻与 H.4.1 快照",
             "├── macro_calendar.json            # 可选宏观事件日历与 FOMC 声明对比",
             "└── live_sessions.json             # 可选 FOMC 发布会鹰鸽信号与双语归档",
@@ -2699,6 +2898,7 @@ def build_onboarding_view(
             "├── valuations/<SYMBOL>.json       # Optional historical P/E & fair-value bands",
             "├── earnings_calls/<SYMBOL>.json   # Optional quarterly earnings call transcripts",
             "├── macro/<SERIES_ID>.json         # Generated by: slopberg sync --macro (FRED)",
+            "├── market_risk.json               # Optional VIX, breadth, credit and sector snapshots",
             "├── liquidity.json                 # Optional 8-week Treasury/TGA & H.4.1 snapshot",
             "├── macro_calendar.json            # Optional macro calendar & FOMC statement diff",
             "└── live_sessions.json             # Optional FOMC live hawk-dove archive",

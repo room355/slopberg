@@ -534,3 +534,97 @@ payload = { privacy_mode: "research", status: "permission_denied" };
 await openLedger("#trades/decisions");
 assert.equal(state.tradesTab, "decisions");
 assert.ok(!ledger.querySelector(".trade-tabs"));
+
+// Market-risk window changes must use the history already loaded by the router.
+const risk = byId("view-root");
+let riskRequests = 0;
+globalThis.fetch = async url => {
+  assert.equal(url, "/api/terminal/market-risk");
+  riskRequests++;
+  return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+};
+async function openRisk() {
+  window.location.hash = "#market-risk";
+  window.dispatchEvent(new Event("hashchange"));
+  await new Promise(resolve => setImmediate(resolve));
+}
+payload = {
+  vix: { series: bars.slice(-126).map(({ date }, i) => ({ date, vix: 15 + i / 25, ratio: i === 123 ? null : 0.85 + i / 700 })) },
+};
+await openRisk();
+const vixCard = risk.querySelector('[data-guide-target="mr-vix"]');
+assert.equal(vixCard.querySelector('[aria-pressed="true"]').textContent, "63D");
+for (const sessions of [21, 126, 63]) {
+  click(vixCard, `${sessions}D`);
+  assert.equal(state.mrVixWindow, sessions);
+  assert.equal(vixCard.querySelector('[aria-pressed="true"]').textContent, `${sessions}D`);
+  const chart = vixCard.querySelector("svg");
+  assert.ok(chart.textContent.includes(bars.at(-sessions).date) && chart.textContent.includes(bars.at(-1).date));
+  // Keep the two ratio segments separated across the missing observation.
+  assert.deepEqual(chart.querySelectorAll("polyline").map(line => line.getAttribute("points").split(" ").length),
+    [sessions, sessions - 3, 2]);
+}
+assert.equal(riskRequests, 1);
+
+const creditCard = () => risk.querySelector('[data-guide-target="mr-credit"]');
+assert.match(creditCard().textContent, /BAMLH0A0HYM2.*BAMLC0A0CM.*NFCI.*market_risk\.json/);
+assert.ok(creditCard().querySelector(".mr-tone-muted"));
+payload.credit = {
+  hy_oas_bp: 549.99, ig_oas_bp: 126, move_index: 109.8, nfci: -0.17,
+  tone: "watch", summary_en: "Watch", summary_zh: "观察",
+};
+await openRisk();
+assert.match(creditCard().textContent, /Credit Spreads & Financial Conditions.*HY OAS.*549\.99 bp.*IG OAS.*126 bp.*MOVE Index.*109\.8.*NFCI.*-0\.17/);
+assert.match(creditCard().querySelector(".mr-tone-watch").textContent, /Watch/);
+assert.doesNotMatch(creditCard().textContent, /market_risk\.json/);
+click(risk, "Guide");
+click(risk, "Credit");
+assert.ok(creditCard().classList.has("lg-highlight"));
+assert.match(risk.querySelector(".lg-reading").textContent, /HY OAS 549\.99 bp/);
+click(risk, "Close ×");
+
+const sectorCard = () => risk.querySelector('[data-guide-target="mr-sectors"]');
+assert.match(sectorCard().textContent, /SPY.*market_risk\.json/);
+assert.ok(!sectorCard().querySelector("rect"));
+payload.sectors = [
+  { symbol: "XLK", name_en: "Tech", name_zh: "科技", ret_5d_pct: 0.8, ret_20d_pct: 4.2, ret_60d_pct: 3,
+    excess_5d_pct: -0.5, excess_20d_pct: 2, excess_60d_pct: -1 },
+  { symbol: "XLF", name_en: "Financials", name_zh: "金融", ret_5d_pct: 2.3, ret_20d_pct: 1.2, ret_60d_pct: 4,
+    excess_5d_pct: 1, excess_20d_pct: -1, excess_60d_pct: 0 },
+  { symbol: "XLV", name_en: "Health Care", name_zh: "医疗", ret_5d_pct: 1.8, excess_5d_pct: 0.5, excess_20d_pct: null },
+];
+await openRisk();
+const sectorRequests = riskRequests;
+assert.equal(sectorCard().querySelector('[aria-pressed="true"]').textContent, "20D");
+const sectorPlot = sectorCard().querySelector("svg");
+assert.match(sectorPlot.textContent, /0%.*XLK.*Tech.*\+2\.00%.*XLF.*Financials.*-1\.00%.*XLV.*Health Care.*—/);
+assert.equal(risk.querySelectorAll("[style]").length, 0);
+const sectorBars = sectorPlot.querySelectorAll("rect");
+assert.deepEqual(sectorBars.map(bar => bar.getAttribute("fill")), ["#00d97e", "#ff6b6b"]);
+const center = Number(sectorPlot.querySelector("line").getAttribute("x1"));
+assert.equal(Number(sectorBars[0].getAttribute("x")), center);
+assert.equal(Number(sectorBars[1].getAttribute("x")) + Number(sectorBars[1].getAttribute("width")), center);
+assert.equal(Number(sectorBars[0].getAttribute("width")), 2 * Number(sectorBars[1].getAttribute("width")));
+for (const [horizon, symbols, leader] of [
+  ["5d", ["XLF", "XLV", "XLK"], "+1.00%"],
+  ["60d", ["XLF", "XLK", "XLV"], "0.00%"],
+  ["20d", ["XLK", "XLF", "XLV"], "+2.00%"],
+]) {
+  click(sectorCard(), horizon.toUpperCase());
+  assert.equal(state.mrSectorHorizon, horizon);
+  assert.equal(sectorCard().querySelector('[aria-pressed="true"]').textContent, horizon.toUpperCase());
+  const rows = sectorCard().querySelector("tbody").children;
+  assert.deepEqual(rows.map(row => row.children[0].textContent.slice(0, 3)), symbols);
+  assert.equal(rows[0].children.at(-1).textContent, leader);
+  assert.ok(sectorCard().querySelector("svg").textContent.includes(leader));
+}
+assert.equal(riskRequests, sectorRequests);
+assert.match(sectorCard().querySelector("tbody").textContent, /XLK.*\+0\.80%.*\+4\.20%.*\+3\.00%.*\+2\.00%/);
+risk.querySelector("[data-guide-start]").click();
+click(risk, "Next →");
+assert.ok(sectorCard().classList.has("lg-highlight"));
+click(risk, "Done");
+state.locale = "zh-CN";
+await openRisk();
+assert.match(creditCard().textContent, /信用利差与金融条件.*观察/);
+assert.match(sectorCard().textContent, /11 板块相对强弱（vs SPY）.*科技.*金融.*医疗.*相对 SPY 超额/);
