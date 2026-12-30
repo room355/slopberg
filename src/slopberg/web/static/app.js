@@ -89,8 +89,6 @@ function syncChromeLabels() {
   document.getElementById("lbl-nav-macro").textContent = tr("nav_macro");
   document.getElementById("lbl-nav-live").textContent = tr("nav_live");
   document.getElementById("lbl-nav-health").textContent = tr("nav_health");
-  document.getElementById("lbl-engine").textContent = tr("lbl_engine");
-  document.getElementById("lbl-shadow").textContent = tr("lbl_shadow");
   document.getElementById("lbl-mcp").textContent = tr("lbl_mcp");
   document.getElementById("btn-mcp-guide").textContent = tr("btn_mcp_guide");
 
@@ -245,21 +243,6 @@ async function bootstrap() {
   const watchCount = state.meta.watch_universe_count ?? instruments.length;
   document.getElementById("watch-count").textContent = String(watchCount || "");
   document.getElementById("mcp-count").textContent = String(state.tools.length || "");
-
-  const engSel = document.getElementById("engine-select");
-  engSel.replaceChildren(
-    ...(state.meta.engines || []).map((e) => el("option", { value: e.engine_id }, `${e.engine_id} (v${e.version})`)),
-  );
-  engSel.value = state.selectedEngine || "";
-  engSel.addEventListener("change", (e) => {
-    state.selectedEngine = e.target.value;
-    renderRoute();
-  });
-
-  document.getElementById("toggle-compare").addEventListener("change", (e) => {
-    state.includeCompare = e.target.checked;
-    renderRoute();
-  });
 
   for (const btn of document.querySelectorAll(".rail-seg button")) {
     btn.addEventListener("click", () => {

@@ -2955,3 +2955,37 @@ dialog>header h2 {
   white-space:nowrap;
   text-overflow:ellipsis;
 }
+.rail-foot .rail-seg {
+  margin-bottom:6px;
+}
+.oss-engine-drawer {
+  position:relative;
+}
+.oss-engine-drawer > summary {
+  list-style:none;
+  cursor:pointer;
+}
+.oss-engine-drawer > summary::-webkit-details-marker {
+  display:none;
+}
+.oss-engine-drawer > summary:hover .oss-pill {
+  border-color:var(--action);
+  background:#302207;
+}
+.oss-engine-body {
+  margin-top:8px;
+  padding:10px 12px;
+  background:var(--paper);
+  border:1px solid var(--frame);
+  border-radius:6px;
+}
+.oss-engine-field {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  font-size:12px;
+  color:var(--muted);
+}
+.oss-risk-hint {
+  margin:0 0 12px;
+}

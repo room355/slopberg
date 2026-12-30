@@ -12,6 +12,7 @@ import {
   labelCycle,
   pageBar,
   pick,
+  renderEngineDrawer,
   renderSignalCard,
   state,
   tr,
@@ -96,7 +97,7 @@ export async function renderWatchlistView(root, gen) {
         sideSel,
         el("label", { class: "rail-check" }, actChk, tr("filter_actionable")),
       ),
-      el("span", { class: "caption" }, pick("买卖信号完全由左侧所选 SignalEngine 插件驱动，支持热切换", "Signals driven dynamically by the active SignalEngine plugin")),
+      renderEngineDrawer({ showShadow: true }),
     ),
   );
 

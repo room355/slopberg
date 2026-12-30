@@ -318,6 +318,50 @@ export function privacyBanner(env) {
   );
 }
 
+export function renderEngineDrawer({ showShadow = false } = {}) {
+  const engines = state.meta?.engines || [];
+  const activeId = state.selectedEngine || state.meta?.primary_engine || "—";
+  const engSel = el(
+    "select",
+    {
+      "aria-label": tr("lbl_engine"),
+      onchange: (e) => {
+        state.selectedEngine = e.target.value;
+        if (state.onRefresh) state.onRefresh();
+      },
+    },
+    ...engines.map((e) => el("option", { value: e.engine_id }, `${e.engine_id} (v${e.version})`)),
+  );
+  engSel.value = activeId;
+
+  const controls = [
+    el("label", { class: "oss-engine-field" }, el("span", {}, tr("lbl_engine")), engSel),
+  ];
+
+  if (showShadow) {
+    const cmpChk = el("input", {
+      type: "checkbox",
+      onchange: (e) => {
+        state.includeCompare = e.target.checked;
+        if (state.onRefresh) state.onRefresh();
+      },
+    });
+    cmpChk.checked = state.includeCompare;
+    controls.push(el("label", { class: "rail-check" }, cmpChk, tr("lbl_shadow")));
+  }
+
+  return el(
+    "details",
+    { class: "oss-engine-drawer" },
+    el(
+      "summary",
+      {},
+      el("span", { class: "oss-pill" }, `${pick("信号引擎", "Engine")}: ${activeId} ▾`),
+    ),
+    el("div", { class: "oss-engine-body oss-search-row" }, ...controls),
+  );
+}
+
 export function renderSignalCard(ev) {
   const hasVeto = Array.isArray(ev.vetoes) && ev.vetoes.some((v) => v.blocks_action);
   const cls = hasVeto

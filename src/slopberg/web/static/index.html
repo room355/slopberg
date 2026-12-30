@@ -88,21 +88,6 @@
       </section>
     </nav>
 
-    <section class="rail-controls">
-      <div>
-        <label for="engine-select" id="lbl-engine">买卖信号引擎</label>
-        <select id="engine-select" class="rail-select" aria-label="主信号引擎"></select>
-      </div>
-      <label class="rail-check">
-        <input type="checkbox" id="toggle-compare" checked>
-        <span id="lbl-shadow">显示影子对比引擎</span>
-      </label>
-      <div class="rail-seg" role="group" aria-label="语言切换">
-        <button type="button" id="loc-zh" data-locale="zh-CN" class="active">中文</button>
-        <button type="button" id="loc-en" data-locale="en">EN</button>
-      </div>
-    </section>
-
     <section class="rail-list" id="mcp-rail" aria-labelledby="rail-mcp-heading">
       <div class="rail-heading">
         <h2 id="rail-mcp-heading"><span id="lbl-mcp">MCP 工具</span> <span class="rail-count" id="mcp-count"></span></h2>
@@ -112,6 +97,10 @@
     </section>
 
     <div class="rail-foot">
+      <div class="rail-seg" role="group" aria-label="语言切换">
+        <button type="button" id="loc-zh" data-locale="zh-CN" class="active">中文</button>
+        <button type="button" id="loc-en" data-locale="en">EN</button>
+      </div>
       <button id="nav-health" type="button" data-route="health"><span id="lbl-nav-health">数据与引擎状态</span></button>
     </div>
   </aside>

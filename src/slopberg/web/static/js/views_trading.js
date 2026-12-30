@@ -16,6 +16,7 @@ import {
   pageBar,
   pick,
   privacyBanner,
+  renderEngineDrawer,
   renderSignalCard,
   state,
   svgEl,
@@ -112,9 +113,10 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
         el(
           "div",
           { class: "co-card-title" },
-          el("h2", {}, `${tr("tab_pf_risk")} · ${riskRev.engine_id || state.selectedEngine}`),
-          el("span", { class: "caption" }, pick("对当前持仓标的执行可插拔 SignalEngine 的减仓/风控侧复核", "Evaluates held positions via the active SignalEngine (trim/risk side)")),
+          el("h2", {}, tr("tab_pf_risk")),
+          renderEngineDrawer({ showShadow: false }),
         ),
+        el("p", { class: "caption oss-risk-hint" }, pick("对当前持仓标的执行可插拔 SignalEngine 的减仓/风控侧复核；点右上角可切换已安装的信号引擎插件。", "Evaluates held positions via the active SignalEngine (trim/risk side); click the engine pill to switch plugins.")),
         evals.length
           ? el("div", { class: "oss-signal-grid" }, ...evals.map(renderSignalCard))
           : el("p", { class: "risk-empty" }, pick("当前持仓暂无风险复核评估。", "No risk evaluations for current holdings.")),
