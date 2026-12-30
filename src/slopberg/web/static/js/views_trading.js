@@ -22,6 +22,7 @@ import {
   svgEl,
   tr,
 } from "./core.js";
+import { createGuideTrigger, wrapWithGuide } from "./guide.js";
 
 export async function renderPortfolioView(root, gen, activeTab = "overview") {
   document.title = `${activeTab === "risk" ? tr("tab_pf_risk") : tr("nav_portfolio")} · ${tr("brand")}`;
@@ -53,6 +54,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
   const riskRev = doc.risk_review || {};
   const attn = riskRev.attention_count || 0;
 
+  const pfGuideCardId = activeTab === "risk" ? "guide-portfolio-risk" : "guide-portfolio";
   const page = el("div", { class: "portfolio-page" });
   page.appendChild(
     el(
@@ -68,6 +70,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
           `${pick("截止交易日", "As of")} ${doc.as_of || "—"} · ${pick("隐私级别", "Privacy")} ${doc.privacy_mode} · ${pick("风险复核引擎", "Risk Engine")} ${doc.engine_id}`,
         ),
       ),
+      createGuideTrigger(pfGuideCardId),
     ),
   );
 
@@ -109,10 +112,10 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     page.appendChild(
       el(
         "section",
-        { class: "card holding-risk" },
+        { class: "card holding-risk", "data-guide-target": "pf-risk-cards" },
         el(
           "div",
-          { class: "co-card-title" },
+          { class: "co-card-title", "data-guide-target": "pf-risk-engine" },
           el("h2", {}, tr("tab_pf_risk")),
           renderEngineDrawer({ showShadow: false }),
         ),
@@ -122,7 +125,41 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
           : el("p", { class: "risk-empty" }, pick("当前持仓暂无风险复核评估。", "No risk evaluations for current holdings.")),
       ),
     );
-    nodes.push(page);
+    const guidedRisk = wrapWithGuide(page, {
+      storageKey: "portfolio-risk",
+      cardId: pfGuideCardId,
+      labelZh: "持仓风险引导",
+      labelEn: "Risk Review Guide",
+      steps: [
+        {
+          nameZh: "切换引擎",
+          nameEn: "Engine",
+          target: "pf-risk-engine",
+          titleZh: "点击右上角胶囊按需切换风控信号引擎",
+          titleEn: "Switch SignalEngine plugins via the top-right pill",
+          lookZh: "风险复核完全由当前选中的 SignalEngine 减仓/风控（trim）侧驱动，点右上角胶囊可热切其他内置或自定义插件。",
+          lookEn: "Post-close risk review runs the trim/risk side of the selected SignalEngine plugin; open the pill to swap plugins anytime.",
+          readZh: `当前引擎：${riskRev.engine_id || state.selectedEngine || "—"}，发现 ${attn} 项需关注标的。`,
+          readEn: `Active engine: ${riskRev.engine_id || state.selectedEngine || "—"} with ${attn} holding(s) flagged.`,
+          whyZh: "把风控逻辑做成可插拔引擎，避免把单一策略写死在持仓页面里。",
+          whyEn: "Pluggable engines let you compare different risk frameworks against your exact current holdings.",
+        },
+        {
+          nameZh: "复核卡片",
+          nameEn: "Cards",
+          target: "pf-risk-cards",
+          titleZh: "优先处理高严重度「可执行」与「观察」持仓",
+          titleEn: "Triage actionable and watch holdings first",
+          lookZh: "绿框为可执行减仓/风控信号，琥珀框为观察预警；点击标的代码可直接跳去公司研究复核 K 线与财报。",
+          lookEn: "Green borders indicate actionable trim/risk triggers and amber borders indicate watch alerts; click any symbol to review K-line & filings.",
+          readZh: `共复核 ${evals.length} 只当前持仓标的，其中需重点关注 ${attn} 只。`,
+          readEn: `Evaluated ${evals.length} held positions; ${attn} require attention.`,
+          whyZh: "收盘后按严重度自上而下复核，把注意力集中在真正出现趋势破位、过热或基本面转弱的仓位上。",
+          whyEn: "Triaging by severity post-close keeps focus on actual breakdowns, overheating, or fundamental deterioration.",
+        },
+      ],
+    });
+    nodes.push(guidedRisk);
     root.replaceChildren(...nodes);
     return;
   }
@@ -132,7 +169,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
   page.appendChild(
     el(
       "section",
-      { class: "card cost-summary-card" },
+      { class: "card cost-summary-card", "data-guide-target": "pf-kpi" },
       el(
         "div",
         { class: "cost-summary-head" },
@@ -196,14 +233,14 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
       ),
     ),
   );
-  page.appendChild(el("div", { class: "portfolio-grid" }, betaCard, allocCard));
+  page.appendChild(el("div", { class: "portfolio-grid", "data-guide-target": "pf-beta-alloc" }, betaCard, allocCard));
 
   // NAV vs SPY cumulative return chart
   if (history.length >= 2) {
     page.appendChild(
       el(
         "section",
-        { class: "card cost-summary-card" },
+        { class: "card cost-summary-card", "data-guide-target": "pf-nav" },
         el(
           "div",
           { class: "cost-summary-head" },
@@ -235,7 +272,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     page.appendChild(
       el(
         "section",
-        { class: "card cost-summary-card" },
+        { class: "card cost-summary-card", "data-guide-target": "pf-risk-quality" },
         el("div", { class: "cost-summary-head" }, el("h2", {}, pick("风险收益质量与最大回撤", "Risk-Adjusted Quality & Max Drawdown"))),
         el(
           "div",
@@ -291,7 +328,7 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
   page.appendChild(
     el(
       "section",
-      { class: "card holdings-card" },
+      { class: "card holdings-card", "data-guide-target": "pf-holdings" },
       el(
         "div",
         { class: "holdings-heading" },
@@ -365,7 +402,72 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     ),
   );
 
-  nodes.push(page);
+  const guidedPf = wrapWithGuide(page, {
+    storageKey: "portfolio",
+    cardId: pfGuideCardId,
+    labelZh: "持仓总览引导",
+    labelEn: "Portfolio Guide",
+    steps: [
+      {
+        nameZh: "收益总览",
+        nameEn: "KPIs",
+        target: "pf-kpi",
+        titleZh: "先看组合市值、现金流 NAV 与基准对比",
+        titleEn: "Check total value, cash-flow NAV & SPY benchmark",
+        lookZh: "顶部汇总当前持仓市值、未实现浮盈以及扣除出入金干扰后的累计净值收益，并与同期 SPY 基准对照。",
+        lookEn: "Summarizes market value, unrealized P&L, and cash-flow-adjusted cumulative return against SPY.",
+        readZh: `共 ${positions.length} 只持仓，NAV 收益 ${latestPt ? fmtSigned(latestPt.cumulative_return_pct, 2, "%") : "—"} vs SPY ${latestPt?.benchmark_cumulative_return_pct != null ? fmtSigned(latestPt.benchmark_cumulative_return_pct, 2, "%") : "—"}。`,
+        readEn: `${positions.length} holdings; NAV return ${latestPt ? fmtSigned(latestPt.cumulative_return_pct, 2, "%") : "—"} vs SPY ${latestPt?.benchmark_cumulative_return_pct != null ? fmtSigned(latestPt.benchmark_cumulative_return_pct, 2, "%") : "—"}.`,
+        whyZh: "用现金流调整后的 NAV 对比 SPY，才能判断选股与择时本身有没有跑赢大盘，而不被加仓金额误导。",
+        whyEn: "Cash-flow-adjusted NAV isolates true investment alpha from deposit/withdrawal timing.",
+      },
+      {
+        nameZh: "Beta配置",
+        nameEn: "Beta & Mix",
+        target: "pf-beta-alloc",
+        titleZh: "审视组合 Beta 弹性与大类资产结构",
+        titleEn: "Inspect portfolio Beta and asset-class mix",
+        lookZh: "左侧显示相对 SPY 的实际历史 Beta、夏普与最大回撤；右侧环图按有效日期目录拆出个股、债券、商品与现金权重。",
+        lookEn: "Left shows causal Beta, Sharpe, and max drawdown vs SPY; right donut breaks down equities, bonds, commodities, and cash.",
+        readZh: `组合 Beta ${rm.beta_vs_benchmark != null ? fmtNum(rm.beta_vs_benchmark, 2) : "—"}，最大回撤 ${rm.max_drawdown != null ? fmtPct(rm.max_drawdown, false, 2) : "—"}。`,
+        readEn: `Portfolio Beta ${rm.beta_vs_benchmark != null ? fmtNum(rm.beta_vs_benchmark, 2) : "—"}, max drawdown ${rm.max_drawdown != null ? fmtPct(rm.max_drawdown, false, 2) : "—"}.`,
+        whyZh: "Beta 过高且现金/美债缓冲偏低时，大盘回调会放大账户波动；先定结构再挑个股。",
+        whyEn: "High Beta with thin bond/cash cushion amplifies equity drawdowns; verify structure before sizing single names.",
+      },
+      {
+        nameZh: "回撤质量",
+        nameEn: "Risk Quality",
+        target: rm.status === "available" ? "pf-risk-quality" : "pf-nav",
+        titleZh: "结合美债无风险利率评估风险调整后收益",
+        titleEn: "Evaluate Treasury-anchored Sharpe, Sortino & drawdown recovery",
+        lookZh: "夏普与索提诺比率自动挂钩最近可观测的美债无风险收益率（非硬编码 0%），并标注最大回撤起止区间与是否已修复。",
+        lookEn: "Sharpe and Sortino anchor to the latest observable US Treasury yield rather than 0%, alongside peak-to-trough recovery status.",
+        readZh: rm.status === "available"
+          ? `夏普 ${fmtNum(rm.sharpe_ratio, 2)}，无风险利率 ${fmtPct(rm.risk_free_rate_used)}（${rm.risk_free_source}）。`
+          : "历史样本满 20 个交易日后自动解锁完整风险质量指标。",
+        readEn: rm.status === "available"
+          ? `Sharpe ${fmtNum(rm.sharpe_ratio, 2)} using risk-free rate ${fmtPct(rm.risk_free_rate_used)} (${rm.risk_free_source}).`
+          : "Full risk-quality metrics unlock after 20+ trading sessions.",
+        whyZh: "在高利率环境下拿无风险美债作基准，才能看清组合承担额外波动是否换来了足够超额收益。",
+        whyEn: "Benchmarking excess returns against live Treasury yields reveals whether volatility is genuinely compensated.",
+      },
+      {
+        nameZh: "持仓估值",
+        nameEn: "Holdings",
+        target: "pf-holdings",
+        titleZh: "逐只检查权重、盈亏与估值区间，点击直达研究",
+        titleEn: "Scan weights, P&L & valuation bands; click any ticker",
+        lookZh: "表格展示单只标的的权重、现价、市值与估值分位条；点击代码直接跳公司研究，或切上方「风险与盘后复核」做收盘风控扫描。",
+        lookEn: "Table lists weight, close, value, and valuation range bar; click any ticker for Company Research or open the Risk Review tab above.",
+        readZh: `当前展示 ${positions.length} 只持仓，盘后风控引擎有 ${attn} 项待关注提醒。`,
+        readEn: `${positions.length} positions listed; ${attn} item(s) flagged in Post-Close Risk Review.`,
+        whyZh: "把权重与估值分位放在同一行，能快速识别“仓位很重但估值已处高位”的隐性集中风险。",
+        whyEn: "Seeing weight next to valuation percentile immediately surfaces heavy positions trading near stretched multiples.",
+      },
+    ],
+  });
+
+  nodes.push(guidedPf);
   root.replaceChildren(...nodes);
 }
 
@@ -406,10 +508,11 @@ export async function renderTradesView(root, gen) {
         el("h1", { class: "page-title" }, tr("nav_trades")),
         el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("隐私级别", "Privacy")} ${doc.privacy_mode} · ${pick("只读安全台账", "Read-Only PIT Ledger")}`),
       ),
+      createGuideTrigger("guide-trades"),
     ),
     el(
       "div",
-      { class: "oss-kpis-4" },
+      { class: "oss-kpis-4", "data-guide-target": "tr-kpi" },
       el("div", { class: "oss-kpi" }, el("span", {}, pick("组合累计收益", "Portfolio Return")), el("strong", {}, sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—")),
       el("div", { class: "oss-kpi" }, el("span", {}, pick("基准 SPY 收益", "Benchmark SPY")), el("strong", {}, sum.benchmark_cumulative_return_pct != null ? fmtSigned(sum.benchmark_cumulative_return_pct, 2, "%") : "—")),
       el("div", { class: "oss-kpi" }, el("span", {}, pick("成交笔数（买 / 卖）", "Executed Trades")), el("strong", {}, sum.transaction_count != null ? `${sum.transaction_count} (${sum.buy_count}/${sum.sell_count})` : tr("redacted"))),
@@ -440,7 +543,7 @@ export async function renderTradesView(root, gen) {
     page.appendChild(
       el(
         "section",
-        { class: "trade-review" },
+        { class: "trade-review", "data-guide-target": "tr-ledger" },
         el("div", { class: "trade-review-head" }, el("h2", {}, pick("历史成交台账（FIFO 严格时序）", "Executed Trade Ledger (Strict PIT FIFO)")), el("span", {}, `${txs.length} ${pick("笔", "rows")}`)),
         txs.length
           ? el(
@@ -542,7 +645,7 @@ export async function renderTradesView(root, gen) {
   page.appendChild(
     el(
       "section",
-      { class: "card card-pad" },
+      { class: "card card-pad", "data-guide-target": "tr-csv" },
       el(
         "div",
         { class: "co-card-title" },
@@ -562,6 +665,58 @@ export async function renderTradesView(root, gen) {
     ),
   );
 
-  nodes.push(page);
+  const guidedTr = wrapWithGuide(page, {
+    storageKey: "trades",
+    cardId: "guide-trades",
+    labelZh: "交易台账引导",
+    labelEn: "Trade Ledger Guide",
+    steps: [
+      {
+        nameZh: "净值总览",
+        nameEn: "NAV",
+        target: "tr-kpi",
+        titleZh: "先核对区间累计收益、成交笔数与决策记录",
+        titleEn: "Check cumulative NAV return and execution totals",
+        lookZh: "顶部汇总全量成交后的组合收益、基准 SPY 收益、买卖总笔数与交易前决策记录条数。",
+        lookEn: "Top tiles summarize portfolio return vs SPY, total buy/sell executions, and pre-trade decision journal counts.",
+        readZh: `累计收益 ${sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—"}，成交 ${sum.transaction_count ?? tr("redacted")} 笔。`,
+        readEn: `Cumulative return ${sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—"}; ${sum.transaction_count ?? tr("redacted")} executed trades.`,
+        whyZh: "严格按时间顺序用 FIFO 重算每一笔持仓成本，避免手工记账漏算部分减仓后的真实成本基数。",
+        whyEn: "Strict chronological FIFO accounting prevents cost-basis drift after partial trims and re-entries.",
+      },
+      {
+        nameZh: "成交复盘",
+        nameEn: "Ledger",
+        target: doc.ledger_status === "redacted_analytics" ? "tr-csv" : "tr-ledger",
+        titleZh: "对照成交明细与交易前决策记录做复盘",
+        titleEn: "Audit FIFO fills alongside pre-trade decisions",
+        lookZh: "在 personal 模式下可按倒序浏览全部成交与交易前决策日志，点代码可跳回公司研究回看当时的 K 线与信号。",
+        lookEn: "In personal mode, review full FIFO executions and decision logs in reverse chronological order; click tickers to jump to Company Research.",
+        readZh: doc.ledger_status === "redacted_analytics"
+          ? "当前为 analytics 脱敏档位，单笔成交已隐藏。"
+          : `共加载 ${txs.length} 笔成交与 ${decisions.length} 条决策复盘记录。`,
+        readEn: doc.ledger_status === "redacted_analytics"
+          ? "Individual fills are hidden under analytics privacy mode."
+          : `${txs.length} executed trades and ${decisions.length} decision entries loaded.`,
+        whyZh: "记录买入/减仓前的初始逻辑，事后复盘才分得清是判断正确还是运气。",
+        whyEn: "Logging pre-trade reasoning separates repeatable thesis edge from luck during post-mortems.",
+      },
+      {
+        nameZh: "CSV 接入",
+        nameEn: "CSV Setup",
+        target: "tr-csv",
+        titleZh: "本地只读架构：把券商 CSV 放进 ./local/data/",
+        titleEn: "Local-first CSV import with zero web mutations",
+        lookZh: "终端本身严格只读（禁止网页写入修改账本）；更新仓位只需把券商导出的 CSV 写入 ./local/data/trades.csv，或让 AI 用 slopberg-onboard Skill 帮你转换。",
+        lookEn: "The web terminal is strictly read-only; update positions by placing ./local/data/trades.csv or letting an AI convert your broker CSV with the slopberg-onboard skill.",
+        readZh: "点卡片右上角「打开完整导入向导」可复制模板与 AI 提示词。",
+        readEn: "Click 'Open Import Guide' to copy the CSV template and AI onboarding prompts.",
+        whyZh: "把写权限完全留在你本地文件系统，避免浏览器或 MCP 误写财务账本。",
+        whyEn: "Keeping writes strictly on your local filesystem prevents accidental browser or MCP ledger corruption.",
+      },
+    ],
+  });
+
+  nodes.push(guidedTr);
   root.replaceChildren(...nodes);
 }

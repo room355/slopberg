@@ -156,6 +156,7 @@ export const state = {
   liveShowEn: true,
   onboardingFilter: "all",
   onboardingBannerDismissed: false,
+  lastPage: null,
   renderGeneration: 0,
   onNavigate: null,
   onRefresh: null,

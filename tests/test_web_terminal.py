@@ -54,6 +54,7 @@ class TestWebTerminal(unittest.TestCase):
             ("js/views_trading.js", "application/javascript"),
             ("js/views_market.js", "application/javascript"),
             ("js/views_onboarding.js", "application/javascript"),
+            ("js/guide.js", "application/javascript"),
             ("css/portfolio.css", "text/css"),
             ("css/macro.css", "text/css"),
             ("css/monitor.css", "text/css"),
@@ -513,6 +514,15 @@ class TestWebTerminal(unittest.TestCase):
         doc_r = json.loads(b_r)
         self.assertTrue(doc_r["summary"]["is_demo"])
         self.assertEqual(len(doc_r["steps"]), 7)
+        # Verify bundled AI onboarding skill metadata & file presence
+        ai_skill = doc_r["ai_skill"]
+        self.assertEqual(ai_skill["name"], "slopberg-onboard")
+        skill_file = Path(__file__).resolve().parents[1] / ai_skill["path"]
+        self.assertTrue(skill_file.is_file(), f"Missing skill file {skill_file}")
+        skill_text = skill_file.read_text(encoding="utf-8")
+        self.assertTrue(skill_text.startswith("---\nname: slopberg-onboard\n"))
+        self.assertIn("--sec-cik AAPL=0000320193", skill_text)
+        self.assertIn("CPIAUCSL", skill_text)
         pf_step_r = next(s for s in doc_r["steps"] if s["id"] == "portfolio")
         self.assertEqual(pf_step_r["status"], "redacted")
         self.assertIsNone(pf_step_r["record_count"])

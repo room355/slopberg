@@ -7,17 +7,17 @@
   font-variant-numeric:tabular-nums;
 }
 .co-switcher {
-  display:grid;
-  grid-template-columns:auto minmax(125px,210px) minmax(100px,220px) auto;
-  justify-content:start;
+  display:flex;
   align-items:center;
-  gap:8px;
+  flex-wrap:wrap;
+  gap:10px;
   margin-bottom:8px;
 }
-.co-switcher label { color:var(--action);font-weight:650;letter-spacing:.08em;margin-right:6px }
+.co-switcher label { color:var(--action);font-weight:650;letter-spacing:.08em;white-space:nowrap }
 .co-switcher input,.co-switcher select {
-  min-width:0;
-  width:100%;
+  min-width:220px;
+  max-width:360px;
+  flex:0 1 300px;
   height:34px;
   border:1px solid var(--frame);
   background:var(--card);
@@ -25,6 +25,7 @@
   padding:4px 9px;
   font:14px var(--num);
 }
+.co-switcher .lg-start { margin-left:auto }
 .co-switcher .btn { min-height:34px }
 .co-header {
   position:sticky;

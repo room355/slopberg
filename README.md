@@ -66,6 +66,10 @@ Expected local directory layout:
 - `valuations/<SYMBOL>.json`, `earnings_calls/<SYMBOL>.json`, `instruments.json`, `watchlist.json`, `decisions.json` (optional)
 - `trades.csv` — generic broker CSV (`trade_date,symbol,action,quantity,price[,fees,currency,known_at,note]`) for strictly PIT FIFO portfolio reconstruction
 
+### AI-Assisted Onboarding Skill (`skills/slopberg-onboard/SKILL.md`)
+
+Bundled with an Agent Skill at `skills/slopberg-onboard/SKILL.md` (compatible with Antigravity, Claude Code, Codex, and Cursor) that guides an AI assistant to convert broker CSV exports into `trades.csv`, sync Yahoo/FRED/SEC data, format earnings call JSON, and configure read-only MCP safely. You can also open the live interactive **Setup Guide (`#onboarding`)** directly inside `slopberg serve`.
+
 ## Read-Only MCP Server (8 Core Tools)
 
 Slopberg ships a zero-dependency **MCP 2025-06-18** stdio server with `inputSchema`, `outputSchema`, strict point-in-time cutoffs (`as_of` / `cutoff_instant`), tamper-evident cursor pagination, `fields` projection, and server-enforced privacy tiers (`research` / `analytics` / `personal`):

@@ -195,6 +195,41 @@ export async function renderOnboardingView(root, gen, focusStepId = null) {
       ),
     );
 
+    // AI Onboarding Skill highlight card
+    const aiSkill = doc.ai_skill;
+    if (aiSkill) {
+      const prompts = pick(aiSkill.prompts_zh, aiSkill.prompts_en) || [];
+      page.appendChild(
+        el(
+          "section",
+          { class: "card card-pad onb-card onb-skill-card", id: "onb-step-ai-skill" },
+          el(
+            "div",
+            { class: "onb-card-head" },
+            el("h2", {}, pick(aiSkill.title_zh, aiSkill.title_en)),
+            el("div", { class: "onb-pills" }, el("span", { class: "oss-pill oss-pill-ok" }, "AGENT SKILL"), el("code", { class: "onb-path" }, aiSkill.path)),
+          ),
+          el("p", { class: "onb-summary" }, pick(aiSkill.summary_zh, aiSkill.summary_en)),
+          ...(aiSkill.install_commands || []).map((cmd) => codeBlockWithCopy(pick(cmd.label_zh, cmd.label_en), cmd.code)),
+          prompts.length
+            ? el(
+                "div",
+                { class: "onb-code-block" },
+                el("div", { class: "onb-code-head" }, el("span", {}, pick("安装后直接这样对 AI 说（点右侧一键复制）", "Sample prompts once installed (click Copy)"))),
+                ...prompts.map((pText) =>
+                  el(
+                    "div",
+                    { class: "mcp-prompt" },
+                    el("p", {}, pText),
+                    el("button", { type: "button", class: "btn btn-small", onclick: () => copyText(pText) }, pick("复制", "Copy")),
+                  ),
+                ),
+              )
+            : null,
+        ),
+      );
+    }
+
     // Filter toolbar
     const filterDefs = [
       ["all", pick("全部步骤", "All Steps")],

@@ -13,6 +13,7 @@ import {
 import { renderCompanyView, renderWatchlistView } from "./js/views_research.js";
 import { renderPortfolioView, renderTradesView } from "./js/views_trading.js";
 import { renderOnboardingView } from "./js/views_onboarding.js";
+import { destroyActiveTour } from "./js/guide.js";
 import {
   renderHealthView,
   renderLiquidityView,
@@ -175,6 +176,10 @@ async function renderRoute() {
   }
   const gen = ++state.renderGeneration;
   const page = ROUTE_NAV_MAP[parts[0]] ? parts[0] : "portfolio";
+  if (state.lastPage && state.lastPage !== page) {
+    destroyActiveTour({ resetOpen: true });
+  }
+  state.lastPage = page;
   highlightNav(page);
   const bannerSlot = document.getElementById("onb-banner-slot");
   const viewRoot = document.getElementById("view-root") || document.getElementById("main");

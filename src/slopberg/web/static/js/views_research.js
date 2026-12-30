@@ -17,6 +17,7 @@ import {
   state,
   tr,
 } from "./core.js";
+import { createGuideTrigger, wrapWithGuide } from "./guide.js";
 
 export async function renderWatchlistView(root, gen) {
   document.title = `${tr("nav_watch")} · ${tr("brand")}`;
@@ -38,8 +39,11 @@ export async function renderWatchlistView(root, gen) {
 
   const payload = env.data || {};
   const sum = payload.summary || {};
+  const rows = payload.primary || [];
+  const activeEng = payload.primary_engine_id || state.selectedEngine || "—";
 
-  nodes.push(
+  const board = el("div", { class: "stack" });
+  board.appendChild(
     el(
       "header",
       { class: "heading" },
@@ -50,13 +54,17 @@ export async function renderWatchlistView(root, gen) {
         el(
           "p",
           { class: "name-line" },
-          `${pick("截止交易日", "As of")} ${env.as_of || "—"} · ${pick("主引擎", "Engine")} ${payload.primary_engine_id || state.selectedEngine || "—"} · ${pick("隐私级别", "Privacy")} ${env.privacy_mode}`,
+          `${pick("截止交易日", "As of")} ${env.as_of || "—"} · ${pick("主引擎", "Engine")} ${activeEng} · ${pick("隐私级别", "Privacy")} ${env.privacy_mode}`,
         ),
       ),
+      createGuideTrigger("guide-watch"),
     ),
+  );
+
+  board.appendChild(
     el(
       "div",
-      { class: "oss-kpis-4" },
+      { class: "oss-kpis-4", "data-guide-target": "watch-kpi" },
       el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_actionable")), el("strong", {}, sum.actionable_count ?? 0)),
       el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_vetoed")), el("strong", {}, sum.vetoed_actionable_count ?? 0)),
       el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_watch")), el("strong", {}, sum.watch_count ?? 0)),
@@ -87,10 +95,10 @@ export async function renderWatchlistView(root, gen) {
   });
   actChk.checked = state.actionableOnly;
 
-  nodes.push(
+  board.appendChild(
     el(
       "div",
-      { class: "oss-toolbar" },
+      { class: "oss-toolbar", "data-guide-target": "watch-toolbar" },
       el(
         "div",
         { class: "oss-search-row" },
@@ -101,11 +109,10 @@ export async function renderWatchlistView(root, gen) {
     ),
   );
 
-  const rows = payload.primary || [];
   if (rows.length === 0) {
-    nodes.push(el("section", { class: "card card-pad" }, el("p", { class: "caption" }, pick("当前筛选条件下暂无信号。", "No matching signal evaluations."))));
+    board.appendChild(el("section", { class: "card card-pad", "data-guide-target": "watch-cards" }, el("p", { class: "caption" }, pick("当前筛选条件下暂无信号。", "No matching signal evaluations."))));
   } else {
-    nodes.push(el("div", { class: "oss-signal-grid" }, ...rows.map(renderSignalCard)));
+    board.appendChild(el("div", { class: "oss-signal-grid", "data-guide-target": "watch-cards" }, ...rows.map(renderSignalCard)));
   }
 
   const comps = payload.comparisons || {};
@@ -114,7 +121,7 @@ export async function renderWatchlistView(root, gen) {
     for (const cid of compIds) {
       const cRows = comps[cid] || [];
       if (!cRows.length) continue;
-      nodes.push(
+      board.appendChild(
         el(
           "section",
           { class: "card card-pad" },
@@ -125,7 +132,55 @@ export async function renderWatchlistView(root, gen) {
     }
   }
 
-  root.replaceChildren(...nodes);
+  const guided = wrapWithGuide(board, {
+    storageKey: "watch",
+    cardId: "guide-watch",
+    labelZh: "观察名单引导",
+    labelEn: "Watchlist Guide",
+    steps: [
+      {
+        nameZh: "信号总览",
+        nameEn: "KPIs",
+        target: "watch-kpi",
+        titleZh: "先看四格信号分布",
+        titleEn: "Start with the 4-tier signal count",
+        lookZh: "顶部四格统计当前全部标的在收盘时点触发的「可执行」「熔断拦截」「观察」与「静默」数量。",
+        lookEn: "Top tiles count actionable, veto-blocked, watch, and quiet evaluations at the latest session.",
+        readZh: `当前引擎 ${activeEng}：可执行 ${sum.actionable_count ?? 0}、熔断 ${sum.vetoed_actionable_count ?? 0}、观察 ${sum.watch_count ?? 0}。`,
+        readEn: `Active engine ${activeEng}: ${sum.actionable_count ?? 0} actionable, ${sum.vetoed_actionable_count ?? 0} vetoed, ${sum.watch_count ?? 0} watch.`,
+        whyZh: "熔断拦截说明技术面或估值达标，但被基本面护栏（如负自由现金流）拦下，避免掉入价值陷阱。",
+        whyEn: "Veto-blocked signals met price/valuation triggers but were stopped by fundamental guardrails (e.g. negative FCF).",
+      },
+      {
+        nameZh: "切换引擎",
+        nameEn: "Engine",
+        target: "watch-toolbar",
+        titleZh: "筛选方向并热切买卖信号引擎",
+        titleEn: "Filter side and hot-swap SignalEngine plugins",
+        lookZh: "左侧按买入/减仓或仅看可执行筛选；点右侧「信号引擎」胶囊可随时切换内置或自定义插件，并决定是否展开影子对比引擎。",
+        lookEn: "Filter buy/trim or actionable-only on the left; open the Engine pill on the right to switch plugins or toggle shadow comparisons.",
+        readZh: `当前筛选：方向=${state.sideFilter}，仅可执行=${state.actionableOnly ? "是" : "否"}，影子对比=${state.includeCompare ? "开" : "关"}。`,
+        readEn: `Active filter: side=${state.sideFilter}, actionableOnly=${state.actionableOnly}, shadow=${state.includeCompare}.`,
+        whyZh: "策略逻辑与终端完全解耦，影子对比引擎只展示不发通知，方便你并行验证新策略。",
+        whyEn: "Signal logic is decoupled from the terminal; shadow engines evaluate in parallel without firing alerts.",
+      },
+      {
+        nameZh: "卡片解读",
+        nameEn: "Cards",
+        target: "watch-cards",
+        titleZh: "看因子状态与强度阶梯，点击代码进公司研究",
+        titleEn: "Read factor chips and ladder, click ticker for deep dive",
+        lookZh: "每张卡片按严重度排序，底部标签展示各因子实时读数，展开「信号强度阶梯」可核对触发门槛；点击标的代码直接进入公司研究。",
+        lookEn: "Cards rank by severity. Chips show live factor values; expand the ladder to inspect thresholds or click any symbol to open Company Research.",
+        readZh: `当前共渲染 ${rows.length} 张主引擎评估卡片。`,
+        readEn: `Currently displaying ${rows.length} primary engine evaluation cards.`,
+        whyZh: "所有输入在进入引擎前已做严格 PIT 过滤，确保卡片里的结论绝不含未来数据。",
+        whyEn: "Every input is strictly PIT-filtered before reaching the engine, guaranteeing zero look-ahead bias.",
+      },
+    ],
+  });
+
+  root.replaceChildren(pageBar(tr("nav_watch")), guided);
 }
 
 export async function renderCompanyView(root, gen, symbolFromRoute = null, callQuery = "") {
@@ -200,13 +255,14 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
         { class: "co-switcher" },
         el("label", {}, pick("切换标的", "Symbol")),
         symSel,
+        createGuideTrigger("guide-company"),
       ),
     );
 
     // Sticky company summary header + tabs
     const headerCard = el(
       "div",
-      { class: "co-header" },
+      { class: "co-header", "data-guide-target": "co-header" },
       el(
         "div",
         { class: "co-summary" },
@@ -275,7 +331,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       wrap.appendChild(
         el(
           "section",
-          { class: "card card-pad" },
+          { class: "card card-pad", "data-guide-target": "co-kline" },
           el(
             "div",
             { class: "co-card-title" },
@@ -294,7 +350,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
     if (state.companyTab === "overview") {
       const sigSection = el(
         "section",
-        { class: "card card-pad" },
+        { class: "card card-pad", "data-guide-target": "co-signals" },
         el(
           "div",
           { class: "co-card-title" },
@@ -344,7 +400,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       wrap.appendChild(
         el(
           "section",
-          { class: "card card-pad" },
+          { class: "card card-pad", "data-guide-target": "co-fundamentals" },
           el("div", { class: "co-card-title" }, el("h2", {}, pick("历史时点财务（严格按申报日 PIT 过滤）", "Point-in-Time Fundamentals (Filing-Date Causal)"))),
           fundamentals.length
             ? el(
@@ -441,7 +497,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       wrap.appendChild(
         el(
           "section",
-          { class: "card card-pad" },
+          { class: "card card-pad", "data-guide-target": "co-calls" },
           el(
             "div",
             { class: "co-card-title" },
@@ -480,7 +536,68 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
       );
     }
 
-    root.replaceChildren(pageBar(tr("nav_company")), wrap);
+    const guidedCo = wrapWithGuide(wrap, {
+      storageKey: "company",
+      cardId: "guide-company",
+      labelZh: "公司研究引导",
+      labelEn: "Company Guide",
+      steps: [
+        {
+          nameZh: "标的概览",
+          nameEn: "Header",
+          target: "co-header",
+          titleZh: "核对标的分类、最新收盘与当前持仓",
+          titleEn: "Check asset classification, close price & position",
+          lookZh: "顶部聚合资产类别、板块、周期暴露、最新收盘价与个人持仓权重；下方标签可在概览、K 线、财务估值和财报会议之间秒切。",
+          lookEn: "The sticky summary combines asset class, sector, cycle bucket, latest close, and your holding weight, with instant sub-tabs below.",
+          readZh: `${inst.symbol || sym} 最新收盘 ${latestBar.available ? fmtNum(latestBar.close, 2) : "—"}，Wilder RSI(14) ${fmtNum(ind.rsi14, 1)}。`,
+          readEn: `${inst.symbol || sym} latest close ${latestBar.available ? fmtNum(latestBar.close, 2) : "—"}, Wilder RSI(14) ${fmtNum(ind.rsi14, 1)}.`,
+          whyZh: "先确认资产类型（个股 / ETF / 现金等价物），避免把权益估值或财报逻辑误用到债券或现金 ETF 上。",
+          whyEn: "Confirming asset class first prevents applying equity valuation or filing rules to bond or cash ETFs.",
+        },
+        {
+          nameZh: "K 线结构",
+          nameEn: "K-Line",
+          target: "co-kline",
+          titleZh: "观察日线 K 线与 SMA20/50/200 均线排列",
+          titleEn: "Inspect OHLCV candlesticks and SMA20/50/200",
+          lookZh: "K 线图叠加 20/50/200 日均线与成交量柱；上方实时读出均线位置与与默认引擎同口径的 Wilder RSI(14)。",
+          lookEn: "Candlesticks overlay 20/50/200-day moving averages and volume; indicators match the default engine's Wilder RSI(14).",
+          readZh: `SMA20 ${fmtNum(ind.sma20, 2)} · SMA50 ${fmtNum(ind.sma50, 2)} · SMA200 ${fmtNum(ind.sma200, 2)}。`,
+          readEn: `SMA20 ${fmtNum(ind.sma20, 2)} · SMA50 ${fmtNum(ind.sma50, 2)} · SMA200 ${fmtNum(ind.sma200, 2)}.`,
+          whyZh: "200 日均线决定长期趋势方向，Wilder RSI(14) 帮助识别短期超买（≥70）或超卖（≤30）区间。",
+          whyEn: "SMA200 anchors the primary trend while Wilder RSI(14) flags short-term overbought (≥70) or oversold (≤30) stretches.",
+        },
+        {
+          nameZh: "动态信号",
+          nameEn: "Signals",
+          target: "co-signals",
+          titleZh: "交叉核对主引擎与影子引擎的买卖评估",
+          titleEn: "Review primary and shadow buy/trim signal evaluations",
+          lookZh: "展示当前活跃 SignalEngine 对该标的买入与减仓两侧的因子拆解与熔断状态。",
+          lookEn: "Shows buy and trim factor breakdowns plus veto status from the active SignalEngine and any shadow engines.",
+          readZh: `当前已输出 ${evals.length} 条主引擎（${sigs.primary_engine_id || state.selectedEngine || "—"}）评估。`,
+          readEn: `${evals.length} primary evaluations from ${sigs.primary_engine_id || state.selectedEngine || "—"}.`,
+          whyZh: "把规则信号与价格结构、基本面并列阅读，比单看涨跌更容易避免情绪化追高或杀跌。",
+          whyEn: "Reading deterministic signals alongside price structure and fundamentals prevents emotional chasing.",
+        },
+        {
+          nameZh: "财报会议",
+          nameEn: "Filings",
+          target: state.companyTab === "calls" ? "co-calls" : "co-fundamentals",
+          titleZh: "用申报日 PIT 财务与电话会关键词检索验证论点",
+          titleEn: "Verify thesis via PIT filings and transcript keyword search",
+          lookZh: "财务表按 SEC 实际申报日过滤；电话会检索支持对过去 4 季逐字稿直接搜关键词（如 margin / guidance / capex）。",
+          lookEn: "Fundamentals are strictly filing-date causal; search earnings call transcripts across 4 quarters for keywords like margin or guidance.",
+          readZh: `已加载 ${fundamentals.length} 期财务快照，覆盖 ${(calls.quarters || []).length} 季财报会议。`,
+          readEn: `${fundamentals.length} filing periods loaded across ${(calls.quarters || []).length} call quarters.`,
+          whyZh: "营收与自由现金流增速决定护城河是否完好，管理层原话能帮你识别指引变化与隐性风险。",
+          whyEn: "Revenue and FCF growth test moat durability, while verbatim management quotes catch guidance shifts early.",
+        },
+      ],
+    });
+
+    root.replaceChildren(pageBar(tr("nav_company")), guidedCo);
   };
 
   drawCompany();

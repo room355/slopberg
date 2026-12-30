@@ -2406,6 +2406,32 @@ def build_onboarding_view(
         ]
     )
 
+    ai_skill = {
+        "name": "slopberg-onboard",
+        "path": "skills/slopberg-onboard/SKILL.md",
+        "title_zh": "让 AI 助手帮你一键完成导入与接入（slopberg-onboard Skill）",
+        "title_en": "Let Your AI Assistant Onboard For You (slopberg-onboard Skill)",
+        "summary_zh": "仓库内置了标准 Agent Skill（兼容 Antigravity / Claude Code / Codex / Cursor）。安装后直接把券商 CSV 或财报电话会原文丢给 AI，它会自动转换格式、拉取行情/SEC/FRED 数据、校验插件并生成本地 MCP 配置。",
+        "summary_en": "Drop the bundled Agent Skill (compatible with Antigravity, Claude Code, Codex, and Cursor) into your agent, then hand it any broker CSV or earnings transcript to automate conversion, syncing, verification, and MCP setup.",
+        "install_commands": [
+            {
+                "label_zh": "复制到当前 Agent 的全局 Skills 目录（通用标准路径）",
+                "label_en": "Copy into your agent's skills folder",
+                "code": "mkdir -p ~/.agents/skills/slopberg-onboard && cp skills/slopberg-onboard/SKILL.md ~/.agents/skills/slopberg-onboard/SKILL.md",
+            },
+        ],
+        "prompts_zh": [
+            "用 slopberg-onboard 帮我把这份券商成交 CSV 转成 ./local/data/trades.csv，并同步持仓标的的日线行情和 SPY。",
+            "用 slopberg-onboard 帮我给 AAPL、MSFT、NVDA 同步 SEC EDGAR 财报和 FRED 宏观序列，并检查 slopberg doctor 状态。",
+            "用 slopberg-onboard 帮我把这段财报电话会纪要整理成 ./local/data/earnings_calls/AAPL.json，并配好只读 MCP。",
+        ],
+        "prompts_en": [
+            "Use slopberg-onboard to convert this broker CSV export into ./local/data/trades.csv and sync daily bars plus SPY.",
+            "Use slopberg-onboard to sync SEC EDGAR filings for AAPL, MSFT, NVDA and core FRED macro series, then run slopberg doctor.",
+            "Use slopberg-onboard to format this earnings call transcript into ./local/data/earnings_calls/AAPL.json and configure read-only MCP.",
+        ],
+    }
+
     return 200, {
         "status": "ok",
         "reason_code": "OK",
@@ -2420,6 +2446,7 @@ def build_onboarding_view(
             "redacted_count": redacted_count,
             "banner_needed": is_demo or missing_count > 0,
         },
+        "ai_skill": ai_skill,
         "steps": steps,
         "env_vars": env_vars,
         "data_layout": data_layout_zh,

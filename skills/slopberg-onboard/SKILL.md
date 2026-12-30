@@ -1,0 +1,183 @@
+---
+name: slopberg-onboard
+description: >-
+  Guide and automate local-first Slopberg onboarding: inspect current dataset
+  readiness (`slopberg doctor`), convert any broker CSV export into Slopberg's
+  strict PIT `trades.csv`, sync market prices (Yahoo Finance), SEC EDGAR filings,
+  and FRED macro series, format earnings call transcripts and valuation bands
+  into local JSON files, generate `slopberg.toml`, verify custom signal engines,
+  and configure read-only MCP clients. Use whenever a user asks to onboard,
+  import broker positions/trades, fetch fundamentals or transcripts, or wire up
+  Slopberg with real local data.
+---
+
+# Slopberg Data Onboarding & Import Skill
+
+Use this workflow when helping a user transition Slopberg from built-in `demo` data to real local data (`--provider local --data-dir ./local/data`), import a broker ledger, or add new companies, earnings calls, and macro datasets.
+
+## Hard Safety & Privacy Rules
+
+1. **Local-First & Zero Exfiltration**: Keep all private files (`trades.csv`, `watchlist.json`, `decisions.json`, `slopberg.toml`) inside gitignored `./local/` or the user's chosen local data directory. Never commit private ledgers, API keys, or emails to Git.
+2. **Never Fabricate Missing Financial Data**: Never invent share counts, fill prices, dates, EPS, or transcript quotes. When a broker export lacks a required column (`trade_date`, `symbol`, `action`, `quantity`, `price`), ask the user to confirm before writing.
+3. **Strict Point-in-Time (PIT) Timestamps**: Every imported fundamental, valuation, earnings call, or optional overlay (`liquidity.json`, `macro_calendar.json`, `live_sessions.json`) must carry honest observation/filing timestamps (`as_of`, `event_time`, `known_at`). Never backdate future information.
+4. **Safe Privacy Defaults**:
+   - Start verification with `--privacy-mode research` (public market data only).
+   - Recommend `--privacy-mode analytics` (weights & NAV without dollar amounts or trade rows) for AI MCP clients.
+   - Use `--privacy-mode personal` only on loopback (`127.0.0.1` / `localhost`) when the user explicitly wants full dollar values and trade history.
+
+---
+
+## Step 1 — Run Readiness Audit First
+
+Before editing or fetching anything, inspect what is already configured:
+
+```bash
+slopberg doctor --json
+```
+
+If the user already has a local directory, pass `--provider local --data-dir ./local/data`. Summarize clearly:
+- Active provider (`demo` vs `local`) and privacy tier (`research` / `analytics` / `personal`)
+- Which datasets are `ready` vs `missing` (`prices`, `portfolio`, `fundamentals`, `earnings_calls`, `macro`)
+- Which environment variables are set (check presence only — never echo secret token values!)
+
+---
+
+## Step 2 — Convert Broker Exports to `./local/data/trades.csv`
+
+Slopberg reconstructs FIFO holdings, realized/unrealized P&L, and cash-flow-adjusted NAV directly from a single standard CSV:
+
+**Required columns** (first 5):
+```csv
+trade_date,symbol,action,quantity,price,fees,currency,note
+2026-01-05,AAPL,buy,20,224.50,0,USD,Core entry
+2026-03-18,AAPL,sell,5,242.00,0,USD,Partial trim
+```
+
+### Broker Column Mapping Checklist
+When the user provides a raw CSV (Schwab, IBKR, Fidelity, Robinhood, Vanguard, Futu, or custom):
+1. Map date -> `trade_date` in ISO `YYYY-MM-DD` format.
+2. Normalize ticker -> uppercase `symbol` (e.g., `BRK.B`, `AAPL`, `SPY`).
+3. Normalize side -> strictly lowercase `buy` or `sell` (`Bought`/`BOT`/`Purchase` -> `buy`; `Sold`/`SLD` -> `sell`). Skip non-execution rows (dividends, interest, cash transfers, journal adjustments) and explicitly report skipped row counts to the user.
+4. Ensure `quantity` and `price` are strictly positive numbers (`abs(...)`), and `fees` is non-negative (`0` if absent).
+5. Default `currency` to `USD` unless another ISO currency code is present.
+6. Write atomically to `./local/data/trades.csv`, then verify every held symbol has price bars synced (Step 3) so positions can be priced cleanly.
+
+Optional companion files in `./local/data/`:
+- `watchlist.json`: `{"symbols": ["AAPL", "MSFT", "NVDA", "SPY"]}`
+- `decisions.json`: `{"decisions": [{"decision_id": "dec-1", "event_id": "evt-1", "symbol": "AAPL", "side": "buy", "session": "2026-01-05", "known_at": "2026-01-05T21:00:00Z", "decision": "executed", "engine_id": "value-momentum-v1", "note": "Entry thesis"}]}`
+
+---
+
+## Step 3 — Sync Market Prices, SEC Filings & FRED Macro Series
+
+1. **Daily OHLCV Bars (Yahoo Finance — Free, No API Key)**:
+   Include `SPY` alongside all held and watched tickers so portfolio Beta and Market Risk index trend work automatically:
+   ```bash
+   slopberg sync --data-dir ./local/data --symbols AAPL,MSFT,NVDA,SPY,TLT,GLD
+   ```
+
+2. **SEC EDGAR Fundamentals (Free, Contact User-Agent Only)**:
+   Ask the user for their contact email (required by SEC fair-access policy) if `SLOPBERG_SEC_USER_AGENT` is not set. Pass each equity as `--sec-cik SYMBOL=CIK` (repeat flag per ticker; ETFs do not have 10-K/10-Q company facts):
+   ```bash
+   export SLOPBERG_SEC_USER_AGENT="SlopbergResearch/0.1 (you@example.com)"
+   slopberg sync --data-dir ./local/data \
+     --sec-cik AAPL=0000320193 \
+     --sec-cik MSFT=0000789019 \
+     --sec-cik NVDA=0001045810
+   ```
+
+3. **Macro & Volatility Series (FRED Public CSV — Free, No API Key)**:
+   Use native FRED series IDs (`CPIAUCSL` for CPI index, `UNRATE` for unemployment & Sahm Rule, `DGS10`/`DGS2`/`DGS3MO`/`T10Y2Y` for yields, `VIXCLS` for VIX):
+   ```bash
+   slopberg sync --data-dir ./local/data \
+     --macro DGS10,DGS2,DGS3MO,T10Y2Y,CPIAUCSL,UNRATE,VIXCLS
+   ```
+
+---
+
+## Step 4 — Import Earnings Call Transcripts & Optional Valuations / Overlays
+
+1. **Earnings Call Transcripts (`./local/data/earnings_calls/<SYMBOL>.json`)**:
+   When the user shares an IR transcript, PDF, or text notes, segment it into ordered turns (`prepared_remarks` / `qa`) with the real call UTC timestamp (`event_time`):
+   ```json
+   {
+     "turns": [
+       {
+         "period": "2026Q1",
+         "event_time": "2026-01-30T22:00:00Z",
+         "section": "prepared_remarks",
+         "turn_index": 1,
+         "speaker": "CEO",
+         "role": "executive",
+         "text": "Verbatim or faithfully summarized remark..."
+       }
+     ]
+   }
+   ```
+
+2. **Optional Valuation Bands (`./local/data/valuations/<SYMBOL>.json`)**:
+   ```json
+   {
+     "valuations": [
+       {
+         "as_of": "2026-01-15",
+         "pe_ttm": 28.5,
+         "pe_percentile_3y": 42.0,
+         "fair_value_low": 190.0,
+         "fair_value_base": 225.0,
+         "fair_value_high": 260.0,
+         "method": "composite"
+       }
+     ]
+   }
+   ```
+
+3. **Optional Macro/Liquidity/Live Overlays** (regular non-symlink JSON files inside `./local/data/`, always including PIT `as_of` / `started_at` dates):
+   - `liquidity.json` (8-week reserve forward model & H.4.1 balance sheet)
+   - `macro_calendar.json` (upcoming/released macro events & FOMC statement diff)
+   - `live_sessions.json` (FOMC press conference hawk-dove signals & bilingual segments)
+
+---
+
+## Step 5 — Generate `slopberg.toml`, Verify & Wire MCP
+
+1. **Create `slopberg.toml`** (do not overwrite an existing config without asking):
+   ```toml
+   [general]
+   locale = "zh-CN"
+   privacy_mode = "personal"
+
+   [data]
+   provider = "local"
+   data_dir = "./local/data"
+
+   [signals]
+   primary = "value-momentum-v1"
+   compare = ["ma-trend-v1"]
+   plugin_dirs = []
+   ```
+
+2. **Run End-to-End Local Checks**:
+   ```bash
+   slopberg doctor --provider local --data-dir ./local/data --privacy-mode research
+   slopberg verify --engine value-momentum-v1
+   slopberg notify --dry-run
+   slopberg serve --provider local --data-dir ./local/data --privacy-mode personal --port 8780
+   ```
+
+3. **Configure Read-Only MCP Client** (always use an **absolute path** for `--data-dir` and default to `--privacy-mode analytics` unless the user asks for `personal`):
+   ```json
+   {
+     "mcpServers": {
+       "slopberg": {
+         "command": "slopberg",
+         "args": [
+           "mcp",
+           "--provider", "local",
+           "--data-dir", "/absolute/path/to/slopberg/local/data",
+           "--privacy-mode", "analytics"
+         ]
+       }
+     }
+   }
+   ```

@@ -16,6 +16,7 @@ import {
   state,
   tr,
 } from "./core.js";
+import { createGuideTrigger, wrapWithGuide } from "./guide.js";
 
 export async function renderMarketRiskView(root, gen) {
   document.title = `${tr("nav_market_risk")} · ${tr("brand")}`;
@@ -42,6 +43,7 @@ export async function renderMarketRiskView(root, gen) {
       "header",
       { class: "heading" },
       el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_market_risk")), el("p", { class: "name-line" }, `${pick("截止收盘", "As of")} ${doc.as_of || "—"}`)),
+      createGuideTrigger("guide-market-risk"),
     ),
   );
 
@@ -49,7 +51,7 @@ export async function renderMarketRiskView(root, gen) {
   stack.appendChild(
     el(
       "section",
-      { class: "card card-pad mr-overview" },
+      { class: "card card-pad mr-overview", "data-guide-target": "mr-overview" },
       el(
         "header",
         {},
@@ -76,7 +78,7 @@ export async function renderMarketRiskView(root, gen) {
   stack.appendChild(
     el(
       "section",
-      { class: "card mr-summary" },
+      { class: "card mr-summary", "data-guide-target": "mr-vix" },
       el("header", {}, el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")), el("span", {}, `${pick("状态", "Regime")}: ${pick(vix.regime, vix.regime_en || vix.regime) || "—"}`)),
       el(
         "div",
@@ -101,7 +103,7 @@ export async function renderMarketRiskView(root, gen) {
   stack.appendChild(
     el(
       "section",
-      { class: "card card-pad" },
+      { class: "card card-pad", "data-guide-target": "mr-moves" },
       el("h2", {}, pick("标普 500 隐含预期波幅（±1σ / ~68%）", "Implied SPX Expected Move (±1σ)")),
       el(
         "p",
@@ -133,7 +135,7 @@ export async function renderMarketRiskView(root, gen) {
   stack.appendChild(
     el(
       "section",
-      { class: "card card-pad mr-context" },
+      { class: "card card-pad mr-context", "data-guide-target": "mr-breadth" },
       el("h2", {}, pick("市场宽度与期权 Gamma 环境", "Market Breadth & Options Gamma")),
       el(
         "div",
@@ -168,7 +170,7 @@ export async function renderMarketRiskView(root, gen) {
   stack.appendChild(
     el(
       "section",
-      { class: "card card-pad mr-context" },
+      { class: "card card-pad mr-context", "data-guide-target": "mr-cross" },
       el("h2", {}, metalIsGold ? pick("原油、美元、黄金与美债利率", "Crude Oil, DXY, Gold & Rates") : pick("原油、美元、铜与美债利率", "Crude Oil, DXY, Copper & Rates")),
       el(
         "div",
@@ -247,7 +249,85 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  nodes.push(stack);
+  const guidedMr = wrapWithGuide(stack, {
+    storageKey: "market-risk",
+    cardId: "guide-market-risk",
+    labelZh: "市场风险引导",
+    labelEn: "Market Risk Guide",
+    steps: [
+      {
+        nameZh: "四维姿态",
+        nameEn: "Posture",
+        target: "mr-overview",
+        titleZh: "10 秒定调当日大盘风险环境",
+        titleEn: "Read the 4-pillar market risk posture first",
+        lookZh: "顶部四格综合波动率期限结构、SPY 均线趋势、成分股宽度与跨市场因子，先决定今天该进攻、中性还是防守。",
+        lookEn: "Top tiles synthesize VIX term structure, index trend, market breadth, and cross-market drivers into one overall posture.",
+        readZh: `当前姿态：${ov.posture_zh || "—"}（VIX/VIX3M=${fmtNum(vix.ratio, 2)}，大盘 ${trend.regime_label || "—"}）。`,
+        readEn: `Posture: ${ov.posture_en || "—"} (VIX/VIX3M=${fmtNum(vix.ratio, 2)}, trend ${trend.regime_label_en || "—"}).`,
+        whyZh: "先看天气再出门——逆大盘系统性波动加杠杆，个股逻辑再好也容易被无差别杀估值。",
+        whyEn: "Checking macro weather first prevents adding leverage into broad systemic drawdowns.",
+      },
+      {
+        nameZh: "VIX 期限",
+        nameEn: "VIX",
+        target: "mr-vix",
+        titleZh: "盯紧 VIX / VIX3M 比值是否突破 1.00 倒挂",
+        titleEn: "Watch whether VIX / VIX3M inverts above 1.00",
+        lookZh: "平静期远端 VIX3M 高于近端 VIX（R < 0.90 升水）；当 R ≥ 1.00 倒挂说明近端恐慌正在定价，可展开五档规则核对操作纪律。",
+        lookEn: "Calm markets trade in contango (R < 0.90); inversion (R ≥ 1.00) signals acute front-end stress. Expand the 5 regimes below.",
+        readZh: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}，比值 R=${fmtNum(vix.ratio, 3)}（${vix.regime || "—"}）。`,
+        readEn: `VIX ${fmtNum(vix.vix, 2)} / VIX3M ${fmtNum(vix.vix3m, 2)}, R=${fmtNum(vix.ratio, 3)} (${vix.regime_en || "—"}).`,
+        whyZh: "期限倒挂比单一 VIX 绝对值更能区分“常规回调”和“流动性冲击”。",
+        whyEn: "Term-structure inversion separates routine pullbacks from true front-end stress shocks.",
+      },
+      {
+        nameZh: "预期波幅",
+        nameEn: "Moves",
+        target: "mr-moves",
+        titleZh: "用 VIX 反推标普 1 日 / 1 周 / 1 月 ±1σ 波动区间",
+        titleEn: "Translate VIX into ±1σ expected SPX move bands",
+        lookZh: "按 252 个交易日年化口径换算 1 日、5 日与 21 日隐含正常波幅，用来判断盘中涨跌是在噪音区间内还是超预期异动。",
+        lookEn: "Scales VIX by √(days/252) to frame normal 1d/5d/21d noise bands versus genuine tail moves.",
+        readZh: moves.horizons?.[1]
+          ? `未来 1 周隐含 ±1σ 波幅约 ±${fmtNum(moves.horizons[1].pct, 2)}%（±${fmtNum(moves.horizons[1].points, 1)} 点）。`
+          : "当前数据集缺少 VIX 或 SPY 代理价。",
+        readEn: moves.horizons?.[1]
+          ? `Implied 1-week ±1σ move: ±${fmtNum(moves.horizons[1].pct, 2)}% (±${fmtNum(moves.horizons[1].points, 1)} pts).`
+          : "VIX or SPY proxy unavailable in active dataset.",
+        whyZh: "在 VIX=20 时大盘单日波动 ±1.2% 仍属统计常态，提前算好区间能显著减少盘中误判。",
+        whyEn: "Knowing the implied 1-sigma band prevents overreacting to statistically routine daily swings.",
+      },
+      {
+        nameZh: "宽度Gamma",
+        nameEn: "Breadth",
+        target: "mr-breadth",
+        titleZh: "核对指数上涨是普涨还是少数权重股硬撑",
+        titleEn: "Verify broad participation and dealer Gamma regime",
+        lookZh: "观察 SPX 与 NDX 站上 50/200 日均线的成分股比例；正 Gamma 往往收敛波动，负 Gamma 会放大单日趋势延伸。",
+        lookEn: "Compare SPX/NDX % above SMA50 & SMA200; positive Gamma dampens swings while negative Gamma amplifies directional moves.",
+        readZh: `SPX>50D ${fmtNum(breadth.spx_above_sma50_pct, 1)}%，NDX>50D ${fmtNum(breadth.ndx_above_sma50_pct, 1)}%。`,
+        readEn: `SPX>50D ${fmtNum(breadth.spx_above_sma50_pct, 1)}%, NDX>50D ${fmtNum(breadth.ndx_above_sma50_pct, 1)}%.`,
+        whyZh: "指数创新高但宽度跌破 40% 往往预示内部已经分化，需要收紧高贝塔持仓。",
+        whyEn: "Index highs paired with narrow breadth (<40%) often precede broader drawdowns.",
+      },
+      {
+        nameZh: "跨市场",
+        nameEn: "Cross-Mkt",
+        target: "mr-cross",
+        titleZh: "跟踪原油、美元（5D/20D）、商品与长端美债利率",
+        titleEn: "Monitor crude, DXY 5D/20D, commodities & Treasury yields",
+        lookZh: "美元急升叠加 10Y 美债利率上行通常会收紧全球金融条件，重点看 DXY 的 5 日与 20 日动量变化及下方 SPY 均线偏离度。",
+        lookEn: "Rapid DXY surges paired with rising 10Y yields tighten financial conditions; pair this with SPY moving-average distances below.",
+        readZh: `DXY ${fmtNum(cross.dxy, 2)}（5D ${fmtSigned(cross.dxy_5d_pct, 2, "%")} / 20D ${fmtSigned(cross.dxy_20d_pct, 2, "%")}），10Y ${fmtNum(cross.dgs10, 2)}%。`,
+        readEn: `DXY ${fmtNum(cross.dxy, 2)} (5D ${fmtSigned(cross.dxy_5d_pct, 2, "%")} / 20D ${fmtSigned(cross.dxy_20d_pct, 2, "%")}), 10Y ${fmtNum(cross.dgs10, 2)}%.`,
+        whyZh: "跨市场因子往往比股票指数本身更早反映通胀再抬头或金融条件收紧。",
+        whyEn: "Rates, oil, and the dollar frequently signal tightening conditions before equities react.",
+      },
+    ],
+  });
+
+  nodes.push(guidedMr);
   root.replaceChildren(...nodes);
 }
 
@@ -294,6 +374,7 @@ export async function renderLiquidityView(root, gen) {
           ),
           el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("数据源", "Source")}: ${doc.source}`),
         ),
+        createGuideTrigger("guide-liquidity"),
       ),
     );
 
@@ -303,7 +384,7 @@ export async function renderLiquidityView(root, gen) {
     panel.appendChild(
       el(
         "section",
-        { class: "lq-assessment" },
+        { class: "lq-assessment", "data-guide-target": "lq-overview" },
         el("h2", {}, pick("近期流动性综述", "Liquidity Assessment")),
         el("p", {}, pick(sum.headline_zh, sum.headline_en)),
         el(
@@ -332,7 +413,7 @@ export async function renderLiquidityView(root, gen) {
     panel.appendChild(
       el(
         "div",
-        { class: "lq-tabs" },
+        { class: "lq-tabs", "data-guide-target": "lq-tabs" },
         ...lqTabs.map(([k, lbl]) =>
           el(
             "button",
@@ -375,7 +456,7 @@ export async function renderLiquidityView(root, gen) {
       panel.appendChild(
         el(
           "section",
-          { class: "lq-panel lw-panel" },
+          { class: "lq-panel lw-panel", "data-guide-target": "lq-forward" },
           el("h2", {}, pick("未来八周 · 财政对准备金的影响", "8-Week Treasury Impact on Bank Reserves")),
           el(
             "div",
@@ -471,7 +552,7 @@ export async function renderLiquidityView(root, gen) {
         panel.appendChild(
           el(
             "section",
-            { class: "lq-panel lf-case" },
+            { class: "lq-panel lf-case", "data-guide-target": "lq-calc" },
             el("h2", {}, pick("准备金情景试算器", "Interactive Reserve Scenario Calculator")),
             el("p", { class: "lq-muted" }, `${pick("以当前 TGA", "Starting TGA")} $${fmtNum(anchors.tga_start_b, 1)}B ${pick("为起点，测算余额变化对银行准备金的净影响。", "as baseline.")}`),
             el(
@@ -531,7 +612,72 @@ export async function renderLiquidityView(root, gen) {
       );
     }
 
-    root.replaceChildren(pageBar(tr("nav_liquidity")), panel);
+    const guidedLq = wrapWithGuide(panel, {
+      storageKey: "liquidity",
+      cardId: "guide-liquidity",
+      labelZh: "流动性引导",
+      labelEn: "Liquidity Guide",
+      steps: [
+        {
+          nameZh: "核心缓冲",
+          nameEn: "Buffers",
+          target: "lq-overview",
+          titleZh: "先看 ON RRP 缓冲垫、TGA 与回购利差",
+          titleEn: "Check ON RRP buffer, TGA & SOFR−EFFR spread",
+          lookZh: "当 ON RRP 低于 $50B 后，财政发债与缴税不再由逆回购吸收，会更直接抽走银行准备金并推高 SOFR−EFFR 回购利差。",
+          lookEn: "Once ON RRP falls under $50B, Treasury issuance and tax receipts drain bank reserves directly and lift SOFR−EFFR.",
+          readZh: `ON RRP $${fmtNum(sum.on_rrp_b, 1)}B · TGA $${fmtNum(sum.tga_b, 1)}B · 准备金 $${fmtNum(sum.reserves_b, 1)}B · SOFR−EFFR ${fmtSigned(sum.sofr_effr_bp, 1)}bp。`,
+          readEn: `ON RRP $${fmtNum(sum.on_rrp_b, 1)}B · TGA $${fmtNum(sum.tga_b, 1)}B · Reserves $${fmtNum(sum.reserves_b, 1)}B · SOFR−EFFR ${fmtSigned(sum.sofr_effr_bp, 1)}bp.`,
+          whyZh: "银行准备金是风险资产估值的底层美元水龙头，缓冲垫变薄时日历上的缴税周更容易引发短线抽水。",
+          whyEn: "Bank reserves underpin market liquidity; thin RRP cushions make tax and auction weeks bite harder.",
+        },
+        {
+          nameZh: "八周前瞻",
+          nameEn: "8W Chart",
+          target: "lq-forward",
+          titleZh: "点选 W1–W8 柱子与情景，定位最强抽水与释放周",
+          titleEn: "Click W1–W8 bars & scenarios to spot drain vs release weeks",
+          lookZh: "绿色柱为财政净释放（准备金增加），红色柱为回笼（抽水），竖须为偏紧至偏松区间，琥珀折线为累计净影响；点击任意一周查看税支与债务拆解。",
+          lookEn: "Green bars = reserve release, red = drain, whiskers = tight-to-loose range, amber line = cumulative impact. Click any week for details.",
+          readZh: weeks.length
+            ? `已载入未来 ${weeks.length} 周路径，当前选中 ${weeks[Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx))]?.week || "W1"}。`
+            : "暂无前瞻周序列。",
+          readEn: weeks.length
+            ? `${weeks.length}-week forward path loaded; selected ${weeks[Math.max(0, Math.min(weeks.length - 1, state.liquidityWeekIdx))]?.week || "W1"}.`
+            : "No forward weekly schedule loaded.",
+          whyZh: "提前 2–6 周看到税期回笼或月初大额支出释放，有助于安排加减仓节奏。",
+          whyEn: "Seeing tax drains and start-of-month disbursements weeks ahead helps pace entries and risk trims.",
+        },
+        {
+          nameZh: "试算器",
+          nameEn: "Calculator",
+          target: state.liquidityTab === "forward" ? "lq-calc" : "lq-tabs",
+          titleZh: "用准备金试算器测算 TGA 目标变化冲击",
+          titleEn: "Stress-test reserve shifts with the TGA calculator",
+          lookZh: "基于联储资产负债表恒等式 Δ准备金 = Δ联储总资产 − ΔTGA − Δ其他负债，自由调整 TGA 目标与缩表幅度即时测算净变化。",
+          lookEn: "Uses ΔReserves = ΔFedAssets − ΔTGA − ΔOtherLiabilities to test custom TGA targets and runoff assumptions live.",
+          readZh: anchors.tga_start_b != null ? `当前试算起点 TGA 为 $${fmtNum(anchors.tga_start_b, 1)}B。` : "可在「资金前瞻」标签使用试算器。",
+          readEn: anchors.tga_start_b != null ? `Calculator baseline TGA is $${fmtNum(anchors.tga_start_b, 1)}B.` : "Open the 8W Forward tab to use the calculator.",
+          whyZh: "把宏观叙事落到可复算的恒等式上，避免凭感觉猜流动性松紧。",
+          whyEn: "Grounding liquidity narratives in the accounting identity replaces guesswork with verifiable math.",
+        },
+        {
+          nameZh: "账表规则",
+          nameEn: "H.4.1 & Rules",
+          target: "lq-tabs",
+          titleZh: "切换「资金面与准备金」和「规则提醒」核对底层科目",
+          titleEn: "Switch tabs for Fed H.4.1 balance sheet & rule alerts",
+          lookZh: "上方三个标签分别对应八周前瞻、美联储 H.4.1 周度科目变动表以及流动性阈值预警规则。",
+          lookEn: "Use the sticky tabs to switch between the 8-week chart, Fed H.4.1 weekly balance sheet deltas, and threshold alerts.",
+          readZh: `H.4.1 科目 ${balance.length} 项，预警规则 ${rules.length} 条。`,
+          readEn: `${balance.length} H.4.1 items and ${rules.length} monitoring rules loaded.`,
+          whyZh: "周度 H.4.1 能验证前瞻模型是否兑现，并及时发现准备金超预期下滑。",
+          whyEn: "Weekly H.4.1 releases verify whether projected drains materialized into bank reserves.",
+        },
+      ],
+    });
+
+    root.replaceChildren(pageBar(tr("nav_liquidity")), guidedLq);
   };
 
   drawPanel();
@@ -554,6 +700,7 @@ export async function renderMacroView(root, gen) {
         "header",
         { class: "heading" },
         el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_macro")), el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"}`)),
+        createGuideTrigger("guide-macro"),
       ),
     );
 
@@ -561,7 +708,7 @@ export async function renderMacroView(root, gen) {
     stack.appendChild(
       el(
         "section",
-        { class: "card macro-overview" },
+        { class: "card macro-overview", "data-guide-target": "mc-pulse" },
         el("h2", {}, pick("宏观核心脉搏", "Macro Pulse")),
         el(
           "div",
@@ -580,7 +727,7 @@ export async function renderMacroView(root, gen) {
       stack.appendChild(
         el(
           "div",
-          { class: "macro-hero" },
+          { class: "macro-hero", "data-guide-target": "mc-hero" },
           el(
             "section",
             { class: "card macro-section" },
@@ -603,11 +750,11 @@ export async function renderMacroView(root, gen) {
 
     // Grouped indicators with click-to-chart sheet
     const histMap = doc.series_history || {};
-    for (const grp of doc.groups || []) {
+    (doc.groups || []).forEach((grp, gIdx) => {
       stack.appendChild(
         el(
           "section",
-          { class: "card macro-section" },
+          { class: "card macro-section", "data-guide-target": gIdx === 0 ? "mc-groups" : null },
           el("h2", {}, pick(grp.title_zh, grp.title_en)),
           el(
             "div",
@@ -640,7 +787,7 @@ export async function renderMacroView(root, gen) {
           ),
         ),
       );
-    }
+    });
 
     // Macro Calendar with Tier & Status filters
     const allCal = doc.calendar || [];
@@ -653,7 +800,7 @@ export async function renderMacroView(root, gen) {
     stack.appendChild(
       el(
         "section",
-        { class: "card macro-section" },
+        { class: "card macro-section", "data-guide-target": "mc-calendar" },
         el("h2", {}, pick("宏观日历", "Macro Calendar")),
         el(
           "div",
@@ -706,7 +853,73 @@ export async function renderMacroView(root, gen) {
       );
     }
 
-    root.replaceChildren(pageBar(tr("nav_macro")), stack);
+    const sahm = doc.sahm_rule || {};
+    const guidedMc = wrapWithGuide(stack, {
+      storageKey: "macro",
+      cardId: "guide-macro",
+      labelZh: "宏观监控引导",
+      labelEn: "Macro Guide",
+      steps: [
+        {
+          nameZh: "核心脉搏",
+          nameEn: "Pulse",
+          target: "mc-pulse",
+          titleZh: "四格速览美债曲线、通胀、就业与萨姆法则",
+          titleEn: "Scan rates, inflation, labor & causal Sahm Rule",
+          lookZh: "把利率（10Y/2Y/2s10s）、通胀（CPI）、就业（失业率与因果计算的萨姆法则）及下一场重磅事件浓缩成一屏。",
+          lookEn: "Condenses Treasury curve, CPI, unemployment with causal Sahm Rule, and the next Tier-1 catalyst into 4 tiles.",
+          readZh: sahm.status === "available"
+            ? `萨姆指标实算为 ${fmtSigned(sahm.value_pp, 2, "pp")}（阈值 0.50pp）。`
+            : `失业率观测 ${sahm.observations || 0} 期（满 14 个月自动计算萨姆指标）。`,
+          readEn: sahm.status === "available"
+            ? `Causal Sahm Rule reads ${fmtSigned(sahm.value_pp, 2, "pp")} (threshold 0.50pp).`
+            : `${sahm.observations || 0} UNRATE months loaded (Sahm Rule unlocks at 14+ months).`,
+          whyZh: "萨姆法则在 3 个月平均失业率较过去 12 个月低点抬升 ≥0.50pp 时历史上高度预警衰退。",
+          whyEn: "Historically, a ≥0.50pp rise in the 3-month unemployment average above its 12-month low signals recession risk.",
+        },
+        {
+          nameZh: "重磅事件",
+          nameEn: "Tier-1",
+          target: nextT1 || latestT1 ? "mc-hero" : "mc-calendar",
+          titleZh: "紧盯下一场与最近一场 Tier-1 催化",
+          titleEn: "Track the next and latest Tier-1 macro catalysts",
+          lookZh: "按时间先后自动选出最近一场待公布的 CPI / 非农 / FOMC 决议，避免在大事件前夜盲目重仓赌方向。",
+          lookEn: "Chronologically surfaces the nearest upcoming and most recently released CPI, NFP, or FOMC decision.",
+          readZh: nextT1 ? `下一场：${nextT1.name_zh}（${nextT1.scheduled_date_et} ${nextT1.time_et}）。` : "当前暂无即将公布的 Tier-1 排期。",
+          readEn: nextT1 ? `Next: ${nextT1.name_en} (${nextT1.scheduled_date_et} ${nextT1.time_et}).` : "No upcoming Tier-1 release scheduled.",
+          whyZh: "Tier-1 数据公布常伴随长端美债和隐含波动率跳空，先看日历再定交易窗口。",
+          whyEn: "Tier-1 prints routinely gap Treasury yields and implied volatility; align trade timing accordingly.",
+        },
+        {
+          nameZh: "走势弹窗",
+          nameEn: "Charts",
+          target: "mc-groups",
+          titleZh: "点击任意宏观卡片弹出历史走势图",
+          titleEn: "Click any indicator card to open its history chart",
+          lookZh: "按美债利率、通胀、就业与附加序列分组；点开卡片可看严格 PIT 截断的历史曲线，避免只看单月读数失真。",
+          lookEn: "Grouped by rates, inflation, labor, and extra series; click any card to inspect its causal historical trend.",
+          readZh: `当前共加载 ${Object.keys(histMap).length} 条可绘制历史序列。`,
+          readEn: `${Object.keys(histMap).length} plottable historical macro series loaded.`,
+          whyZh: "宏观交易重在边际拐点与趋势斜率，而不仅是单个绝对值。",
+          whyEn: "Markets price rate-of-change inflections and slopes far more than static levels.",
+        },
+        {
+          nameZh: "日历Diff",
+          nameEn: "Calendar",
+          target: "mc-calendar",
+          titleZh: "筛选宏观日历并逐段核对 FOMC 声明措辞变化",
+          titleEn: "Filter the calendar & inspect FOMC statement diffs",
+          lookZh: "支持按「仅 Tier-1」与「即将公布 / 近期已公布」筛选；最下方以红删绿增展示两次 FOMC 声明的措辞微调。",
+          lookEn: "Filter by Tier-1 or release status, and inspect red/green paragraph diffs between consecutive FOMC statements below.",
+          readZh: `日历共 ${allCal.length} 条事件${doc.fomc_diff ? `，含 FOMC ${doc.fomc_diff.prev_meeting} → ${doc.fomc_diff.curr_meeting} 声明对比` : ""}。`,
+          readEn: `${allCal.length} calendar events${doc.fomc_diff ? `, plus FOMC ${doc.fomc_diff.prev_meeting} → ${doc.fomc_diff.curr_meeting} diff` : ""}.`,
+          whyZh: "联储政策转向往往先从一两个形容词的删改开始，段落对比能一眼抓出措辞增量。",
+          whyEn: "Fed pivots almost always appear first as subtle wording edits inside the written statement.",
+        },
+      ],
+    });
+
+    root.replaceChildren(pageBar(tr("nav_macro")), guidedMc);
   };
 
   drawMacro();
@@ -769,6 +982,7 @@ export async function renderLiveView(root, gen) {
         "header",
         { class: "heading" },
         el("div", { class: "headcopy" }, el("h1", { class: "page-title" }, tr("nav_live")), el("p", { class: "name-line" }, pick(sess.title_zh, sess.title_en))),
+        createGuideTrigger("guide-live"),
       ),
     );
 
@@ -800,7 +1014,7 @@ export async function renderLiveView(root, gen) {
     page.appendChild(
       el(
         "section",
-        { class: "card live-status-card" },
+        { class: "card live-status-card", "data-guide-target": "lv-meter" },
         el(
           "div",
           { class: "live-status-top" },
@@ -822,7 +1036,7 @@ export async function renderLiveView(root, gen) {
     page.appendChild(
       el(
         "section",
-        { class: "card card-pad" },
+        { class: "card card-pad", "data-guide-target": "lv-signals" },
         el(
           "div",
           { class: "oss-toolbar" },
@@ -871,7 +1085,7 @@ export async function renderLiveView(root, gen) {
     page.appendChild(
       el(
         "section",
-        { class: "card card-pad" },
+        { class: "card card-pad", "data-guide-target": "lv-transcript" },
         el(
           "div",
           { class: "oss-toolbar" },
@@ -892,7 +1106,55 @@ export async function renderLiveView(root, gen) {
       ),
     );
 
-    root.replaceChildren(pageBar(tr("nav_live")), page);
+    const guidedLv = wrapWithGuide(page, {
+      storageKey: "live",
+      cardId: "guide-live",
+      labelZh: "联储直播引导",
+      labelEn: "Fed Live Guide",
+      steps: [
+        {
+          nameZh: "鹰鸽温度",
+          nameEn: "Meter",
+          target: "lv-meter",
+          titleZh: "实时看主讲人鹰鸽净分，过滤记者提问噪音",
+          titleEn: "Track speaker-only Hawk-Dove net score",
+          lookZh: "温度计区间从 -10（强偏鸽）到 +10（强偏鹰），只计入联储主席/官员表态，不把记者诱导性问题算进得分。",
+          lookEn: "Thermometer runs from -10 (Dovish) to +10 (Hawkish) counting only policymaker remarks, never reporter questions.",
+          readZh: `当前场次净分 ${hasNetScore ? fmtSigned(stats.net_score, 0) : "—"}（偏鹰 ${stats.hawkish ?? 0} / 偏鸽 ${stats.dovish ?? 0} / 双向 ${stats.two_sided ?? 0}）。`,
+          readEn: `Session net score ${hasNetScore ? fmtSigned(stats.net_score, 0) : "—"} (${stats.hawkish ?? 0} hawkish / ${stats.dovish ?? 0} dovish / ${stats.two_sided ?? 0} two-sided).`,
+          whyZh: "发布会常因记者连续追问显得情绪化，只给主讲人打分能还原真实政策倾向。",
+          whyEn: "Scoring only the speaker removes leading-question bias during volatile Q&A.",
+        },
+        {
+          nameZh: "政策信号",
+          nameEn: "Signals",
+          target: "lv-signals",
+          titleZh: "按利率、通胀、就业与缩表主题拆看增量表态",
+          titleEn: "Filter policy signals by rates, inflation, labor & balance sheet",
+          lookZh: "每条卡片标出立场分值、相对书面声明的 Δ 变化以及英文原话引用，点击主题标签可只看你最关心的一条线。",
+          lookEn: "Each card highlights stance score, Δ versus the written statement, and exact English quote; filter by topic above.",
+          readZh: `当前主题下共 ${signals.length} 条政策信号卡片。`,
+          readEn: `${signals.length} policy signal cards shown under active topic filter.`,
+          whyZh: "市场真正在意的是问答环节相对 14:00 书面声明的“增量变化（Δ）”。",
+          whyEn: "Markets reprice on incremental deltas between Q&A remarks and the 2:00 PM written statement.",
+        },
+        {
+          nameZh: "双语原稿",
+          nameEn: "Transcript",
+          target: "lv-transcript",
+          titleZh: "对照中英文逐字稿核实每一句关键措辞",
+          titleEn: "Cross-check bilingual transcript turns verbatim",
+          lookZh: "蓝色左侧边为联储主席发言，灰色为记者提问；勾选右上角「显示英文原文」可随时对照英文原句。",
+          lookEn: "Chair turns and reporter Q&A are visually separated; toggle 'Show English original' to verify exact phrasing.",
+          readZh: `本场共归档 ${segments.length} 段双语逐字稿。`,
+          readEn: `${segments.length} bilingual transcript segments archived in this session.`,
+          whyZh: "归档后的双语原稿方便会后复盘，避免被二手快讯断章取义。",
+          whyEn: "Reviewing verbatim turns avoids misleading second-hand headline summaries.",
+        },
+      ],
+    });
+
+    root.replaceChildren(pageBar(tr("nav_live")), guidedLv);
   };
 
   drawLive();
