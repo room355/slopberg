@@ -31,7 +31,39 @@ slopberg replay --engine value-momentum-v1 --symbols AAPL,MSFT,SPY
 slopberg mcp --list-tools
 slopberg mcp --call get_data_status --args '{}'
 slopberg mcp --call get_research --args '{"view":"market","fields":["vix","macro_rates"]}'
+
+# Launch the strategy-agnostic local Web Terminal (EN / zh-CN, live engine switcher, MCP sidebar)
+slopberg serve --host 127.0.0.1 --port 8780
+
+# Preview or idempotently deliver a strategy-agnostic signal digest (stdout / webhook / Telegram)
+slopberg notify --dry-run
 ```
+
+## Real-World Local Data (`provider = "local"`)
+
+Switch from the synthetic offline dataset to your own local files without changing any signal or MCP code:
+
+```bash
+# Sync public Yahoo Finance prices, FRED macro series, and SEC EDGAR XBRL fundamentals
+# (./local/data and /data/ are gitignored so private trades.csv cannot be committed accidentally)
+slopberg sync \
+  --data-dir ./local/data \
+  --symbols AAPL,MSFT,SPY,TLT \
+  --macro DGS10,UNRATE \
+  --sec-cik AAPL=0000320193 \
+  --sec-user-agent "Slopberg research@example.com"
+
+# Inspect and serve your local dataset (add ./local/data/trades.csv for FIFO portfolio tracking)
+slopberg doctor --provider local --data-dir ./local/data --privacy-mode analytics
+slopberg serve --provider local --data-dir ./local/data --privacy-mode analytics
+```
+
+Expected local directory layout:
+- `prices/<SYMBOL>.json` — daily OHLCV bars (`slopberg sync --symbols`)
+- `macro/<SERIES_ID>.json` — FRED macro observations (`slopberg sync --macro`)
+- `fundamentals/<SYMBOL>.json` — SEC EDGAR filing-dated fundamentals (`slopberg sync --sec-cik`)
+- `valuations/<SYMBOL>.json`, `earnings_calls/<SYMBOL>.json`, `instruments.json`, `watchlist.json`, `decisions.json` (optional)
+- `trades.csv` — generic broker CSV (`trade_date,symbol,action,quantity,price[,fees,currency,known_at,note]`) for strictly PIT FIFO portfolio reconstruction
 
 ## Read-Only MCP Server (8 Core Tools)
 
@@ -111,7 +143,7 @@ Or drop a `.py` file exporting `create_engine()` into a directory listed under `
 | --- | --- | --- |
 | **M1** | Clean-room core package, PIT contracts, effective-dated instrument catalog, 3-tier privacy enforcement, `SignalEngine` plugin SDK, 2 heterogeneous built-ins, causal replay SDK, CLI, and CI hygiene gate | **Implemented** |
 | **M2** | Read-only 8-tool MCP server (`outputSchema`, `fields` projection, cursor pagination, `get_data_status`, privacy tiers) | **Implemented** |
-| **M3** | Pluggable real-world data providers (Yahoo, FRED, SEC EDGAR, CSV FIFO ledger), strategy-agnostic web terminal (EN / zh-CN), and notification sinks | Planned |
+| **M3** | Pluggable real-world data providers (Yahoo, FRED, SEC EDGAR, CSV FIFO ledger), strategy-agnostic web terminal (EN / zh-CN), and idempotent notification sinks | **Implemented** |
 | **M4** | Official end-to-end examples (60/40 allocation skill, custom signal plugin template, PIT validation notebook) & `v0.1.0` release | Planned |
 
 ## License

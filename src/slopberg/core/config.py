@@ -19,6 +19,7 @@ DEFAULT_COMPARE_ENGINES = ("ma-trend-v1",)
 class DataConfig:
     provider: str = "demo"
     instruments_file: Path | None = None
+    data_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -36,12 +37,20 @@ class SignalsConfig:
 
 
 @dataclass(frozen=True)
+class NotifyConfig:
+    channel: str = "stdout"
+    state_db: Path | None = None
+    max_watch_inline: int = 12
+
+
+@dataclass(frozen=True)
 class SlopbergConfig:
     locale: str = "en"
     privacy_mode: PrivacyMode = PrivacyMode.RESEARCH
     data: DataConfig = field(default_factory=DataConfig)
     signals: SignalsConfig = field(default_factory=SignalsConfig)
     config_path: Path | None = None
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
 
 
 def _freeze_settings(raw: Mapping[str, Any] | None) -> tuple[tuple[str, tuple[tuple[str, Any], ...]], ...]:
@@ -121,6 +130,7 @@ def load_config(
     general = doc.get("general") or {}
     data_sec = doc.get("data") or {}
     sig_sec = doc.get("signals") or {}
+    notify_sec = doc.get("notify") or {}
 
     locale_raw = overrides.get("locale") or environ.get("SLOPBERG_LOCALE") or general.get("locale") or "en"
     privacy_raw = (
@@ -130,6 +140,8 @@ def load_config(
         or PrivacyMode.RESEARCH
     )
     provider_raw = overrides.get("provider") or environ.get("SLOPBERG_DATA_PROVIDER") or data_sec.get("provider") or "demo"
+    data_dir_raw = overrides.get("data_dir") or environ.get("SLOPBERG_DATA_DIR") or data_sec.get("data_dir")
+    data_dir_path = _resolve_relative(base_dir, str(data_dir_raw)) if data_dir_raw else None
 
     instruments_raw = (
         overrides.get("instruments_file")
@@ -169,15 +181,36 @@ def load_config(
         raw_dirs = _require_string_list("signals.plugin_dirs", sig_sec.get("plugin_dirs"))
     plugin_dirs = tuple(_resolve_relative(base_dir, p) for p in raw_dirs)
 
+    notify_channel = str(
+        overrides.get("notify_channel")
+        or environ.get("SLOPBERG_NOTIFY_CHANNEL")
+        or notify_sec.get("channel")
+        or "stdout"
+    ).strip().lower()
+    notify_state_raw = (
+        overrides.get("notify_state_db")
+        or environ.get("SLOPBERG_NOTIFY_STATE_DB")
+        or notify_sec.get("state_db")
+    )
+    notify_state_path = _resolve_relative(base_dir, str(notify_state_raw)) if notify_state_raw else None
+    raw_max_watch = notify_sec.get("max_watch_inline", 12)
+    if type(raw_max_watch) is not int or raw_max_watch < 0:
+        raise ValueError(f"notify.max_watch_inline must be a non-negative integer, got {raw_max_watch!r}")
+
     return SlopbergConfig(
         locale=normalize_locale(str(locale_raw)),
         privacy_mode=parse_privacy_mode(privacy_raw),
-        data=DataConfig(provider=str(provider_raw).strip(), instruments_file=instruments_path),
+        data=DataConfig(provider=str(provider_raw).strip(), data_dir=data_dir_path, instruments_file=instruments_path),
         signals=SignalsConfig(
             primary=primary,
             compare=compare,
             plugin_dirs=plugin_dirs,
             settings=_freeze_settings(sig_sec.get("settings")),
+        ),
+        notify=NotifyConfig(
+            channel=notify_channel,
+            state_db=notify_state_path,
+            max_watch_inline=raw_max_watch,
         ),
         config_path=resolved_file,
     )

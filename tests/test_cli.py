@@ -5,9 +5,11 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from slopberg.cli import main
 from slopberg.core.config import load_config
@@ -17,9 +19,17 @@ EXAMPLE_PLUGIN_DIR = Path(__file__).resolve().parents[1] / "examples/custom_sign
 
 
 def _run_cli(*argv: str) -> tuple[int, str]:
+    """Run CLI in a clean isolated environment/cwd so user config or external sinks can never interfere."""
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SLOPBERG_")}
     buf = StringIO()
-    with redirect_stdout(buf):
-        code = main(argv)
+    with tempfile.TemporaryDirectory() as isolated_cwd:
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(isolated_cwd)
+            with patch.dict(os.environ, clean_env, clear=True), redirect_stdout(buf):
+                code = main(argv)
+        finally:
+            os.chdir(old_cwd)
     return code, buf.getvalue()
 
 
@@ -102,6 +112,33 @@ class CliAndConfigTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["engine_id"], "ma-trend-v1")
         self.assertGreater(payload["sessions_checked"], 100)
+
+    def test_notify_cli_idempotent_json_and_zh_locale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "deliveries.sqlite3"
+            code1, out1 = _run_cli("notify", "--provider", "demo", "--channel", "stdout", "--state-db", str(db), "--json")
+            self.assertEqual(code1, 0)
+            p1 = json.loads(out1)
+            self.assertEqual(p1["receipt"]["status"], "sent")
+            self.assertEqual(p1["digest"]["engine_id"], "value-momentum-v1")
+
+            code2, out2 = _run_cli("notify", "--provider", "demo", "--channel", "stdout", "--state-db", str(db), "--json")
+            self.assertEqual(code2, 0)
+            p2 = json.loads(out2)
+            self.assertEqual(p2["receipt"]["status"], "skipped_duplicate")
+
+            code3, out3 = _run_cli("notify", "--provider", "demo", "--channel", "stdout", "--locale", "zh-CN", "--dry-run", "--json")
+            self.assertEqual(code3, 0)
+            p3 = json.loads(out3)
+            self.assertEqual(p3["receipt"]["status"], "dry_run")
+            self.assertEqual(p3["digest"]["locale"], "zh-CN")
+
+    def test_sync_cli_requires_data_dir_and_targets(self) -> None:
+        code, _ = _run_cli("sync")
+        self.assertEqual(code, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            code2, _ = _run_cli("sync", "--data-dir", tmp)
+            self.assertEqual(code2, 2)
 
 
 if __name__ == "__main__":

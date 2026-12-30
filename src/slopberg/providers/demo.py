@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import math
+from pathlib import Path
 from typing import Iterable
 
 from slopberg.core.instruments import AssetClass, CycleBucket, Instrument, InstrumentCatalog, normalize_symbol
@@ -1020,7 +1021,18 @@ class DemoProvider:
         return DataStatusReport(provider_id=self.provider_id, privacy_mode=mode, datasets=tuple(datasets))
 
 
-def create_provider(provider_id: str, *, catalog: InstrumentCatalog | None = None) -> DemoProvider:
+def create_provider(
+    provider_id: str,
+    *,
+    catalog: InstrumentCatalog | None = None,
+    data_dir: Path | str | None = None,
+):
     if provider_id == "demo":
         return DemoProvider(catalog=catalog)
-    raise ValueError(f"Unsupported data provider {provider_id!r}; built-in providers in M1: demo")
+    if provider_id == "local":
+        if data_dir is None:
+            raise ValueError("provider='local' requires data_dir to be configured")
+        from .local import LocalCompositeProvider
+
+        return LocalCompositeProvider(data_dir, catalog=catalog)
+    raise ValueError(f"Unsupported data provider {provider_id!r}; built-in providers: demo, local")

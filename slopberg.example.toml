@@ -12,12 +12,28 @@ locale = "en"
 privacy_mode = "research"
 
 [data]
-# Built-in offline synthetic provider: "demo"
+# Data provider:
+# - "demo":  built-in deterministic offline multi-asset dataset
+# - "local": local directory backed by JSON/CSV files (populated via `slopberg sync` or custom scripts)
 provider = "demo"
+
+# Directory for `provider = "local"` (keep under gitignored `./local/data` so private ledgers stay out of Git)
+# data_dir = "./local/data"
 
 # Optional path to an effective-dated instrument classification JSON file.
 # Overrides or extends built-in demo metadata without modifying core code.
 # instruments_file = "./instruments.json"
+
+[notify]
+# Default notification sink ("stdout", "webhook", or "telegram").
+# Keep webhook/Telegram secrets strictly in environment variables:
+#   SLOPBERG_WEBHOOK_URL, SLOPBERG_WEBHOOK_TOKEN
+#   SLOPBERG_TELEGRAM_BOT_TOKEN, SLOPBERG_TELEGRAM_CHAT_ID
+channel = "stdout"
+
+# Optional SQLite path for idempotent delivery deduplication across scheduled runs.
+# state_db = "./state/deliveries.sqlite3"
+max_watch_inline = 12
 
 [signals]
 # Primary signal engine drives actionable alerts, default rankings, and primary badges.

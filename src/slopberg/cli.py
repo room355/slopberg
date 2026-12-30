@@ -1,4 +1,4 @@
-"""Slopberg command-line interface (`slopberg demo | engines | replay | doctor`)."""
+"""Slopberg command-line interface (`slopberg demo | engines | replay | mcp | serve | notify | sync | doctor`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Sequence
@@ -13,7 +14,7 @@ from typing import Any, Sequence
 from slopberg import __version__
 from slopberg.core.config import SlopbergConfig, load_config
 from slopberg.core.i18n import t
-from slopberg.core.instruments import InstrumentCatalog
+from slopberg.core.instruments import InstrumentCatalog, normalize_symbol
 from slopberg.core.pit import close_cutoff, parse_iso_date
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import (
@@ -25,11 +26,28 @@ from slopberg.mcp import (
     parse_json_args,
     serve_stdio,
 )
-from slopberg.providers.demo import create_provider
+from slopberg.notify import (
+    NotificationSink,
+    StdoutSink,
+    TelegramSink,
+    WebhookSink,
+    deliver_digest,
+    format_signal_digest,
+)
+from slopberg.providers import (
+    FredMacroClient,
+    SecEdgarClient,
+    YahooPriceClient,
+    create_provider,
+    save_bars_json,
+    save_fundamentals_json,
+    save_macro_json,
+)
 from slopberg.sdk.replay import format_replay_markdown, replay_engine
 from slopberg.signals.contracts import SignalSide
 from slopberg.signals.registry import EngineRegistry
 from slopberg.signals.runner import SignalRunner
+from slopberg.web import create_server, is_loopback_host
 
 
 def _load_runtime(args: argparse.Namespace) -> tuple[SlopbergConfig, Any, EngineRegistry]:
@@ -38,6 +56,10 @@ def _load_runtime(args: argparse.Namespace) -> tuple[SlopbergConfig, Any, Engine
         overrides["privacy_mode"] = args.privacy_mode
     if getattr(args, "locale", None):
         overrides["locale"] = args.locale
+    if getattr(args, "provider", None):
+        overrides["provider"] = args.provider
+    if getattr(args, "data_dir", None):
+        overrides["data_dir"] = args.data_dir
     if getattr(args, "primary", None):
         overrides["primary_engine"] = args.primary
     if getattr(args, "compare", None) is not None:
@@ -51,7 +73,11 @@ def _load_runtime(args: argparse.Namespace) -> tuple[SlopbergConfig, Any, Engine
         if config.data.instruments_file is not None
         else None
     )
-    provider = create_provider(config.data.provider, catalog=custom_catalog)
+    provider = create_provider(
+        config.data.provider,
+        catalog=custom_catalog,
+        data_dir=config.data.data_dir,
+    )
     registry = EngineRegistry.discover(plugin_dirs=config.signals.plugin_dirs)
     return config, provider, registry
 
@@ -239,6 +265,194 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    if not (0 <= args.port <= 65535):
+        print(f"Invalid port: {args.port}", file=sys.stderr)
+        return 2
+    config, provider, registry = _load_runtime(args)
+    ctx = McpContext.build(config=config, provider=provider, registry=registry)
+    try:
+        server = create_server(ctx, host=args.host, port=args.port)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    bound_host, bound_port = server.server_address[:2]
+    print(f"Slopberg Web Terminal v{__version__} listening on http://{bound_host}:{bound_port}")
+    print(f"  Provider: {provider.provider_id} | Privacy: {ctx.privacy_mode.value} | Primary: {config.signals.primary}")
+    if not is_loopback_host(args.host):
+        print(
+            f"  NOTE: Serving public research mode on non-loopback host {args.host!r}.",
+            file=sys.stderr,
+        )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _cmd_notify(args: argparse.Namespace) -> int:
+    # Protect stdout from noisy third-party plugins during discovery and evaluation when --json is used.
+    if args.json:
+        with redirect_stdout(StringIO()):
+            config, provider, registry = _load_runtime(args)
+            runner = SignalRunner(provider, registry, config=config)
+            symbols = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+            session = parse_iso_date(args.as_of) if args.as_of else provider.latest_session()
+            cutoff = close_cutoff(session)
+            primary_id = config.signals.primary
+            primary_engine = registry.get(primary_id)
+            board = runner.run_board(
+                symbols=symbols,
+                as_of=session,
+                cutoff_instant=cutoff,
+                privacy_mode=config.privacy_mode,
+                primary_engine_id=primary_id,
+                compare_engine_ids=(),
+            )
+    else:
+        config, provider, registry = _load_runtime(args)
+        runner = SignalRunner(provider, registry, config=config)
+        symbols = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+        session = parse_iso_date(args.as_of) if args.as_of else provider.latest_session()
+        cutoff = close_cutoff(session)
+        primary_id = config.signals.primary
+        primary_engine = registry.get(primary_id)
+        board = runner.run_board(
+            symbols=symbols,
+            as_of=session,
+            cutoff_instant=cutoff,
+            privacy_mode=config.privacy_mode,
+            primary_engine_id=primary_id,
+            compare_engine_ids=(),
+        )
+
+    digest = format_signal_digest(
+        board,
+        engine_version=primary_engine.manifest.version,
+        locale=config.locale,
+        max_watch_inline=config.notify.max_watch_inline,
+    )
+
+    channel = (args.channel or config.notify.channel or "stdout").strip().lower()
+    sink: NotificationSink
+    try:
+        if channel == "stdout":
+            sink = StdoutSink(stream=StringIO() if args.json else sys.stdout)
+        elif channel == "webhook":
+            url = (args.webhook_url or os.environ.get("SLOPBERG_WEBHOOK_URL") or "").strip()
+            if not url:
+                print("Webhook channel requires --webhook-url or SLOPBERG_WEBHOOK_URL.", file=sys.stderr)
+                return 2
+            sink = WebhookSink(url, bearer_token=os.environ.get("SLOPBERG_WEBHOOK_TOKEN"))
+        elif channel == "telegram":
+            bot_token = (os.environ.get("SLOPBERG_TELEGRAM_BOT_TOKEN") or "").strip()
+            chat_id = (args.telegram_chat_id or os.environ.get("SLOPBERG_TELEGRAM_CHAT_ID") or "").strip()
+            if not bot_token or not chat_id:
+                print(
+                    "Telegram channel requires SLOPBERG_TELEGRAM_BOT_TOKEN and --telegram-chat-id (or SLOPBERG_TELEGRAM_CHAT_ID).",
+                    file=sys.stderr,
+                )
+                return 2
+            sink = TelegramSink(bot_token=bot_token, chat_id=chat_id)
+        else:
+            print(f"Unsupported notification channel: {channel!r}", file=sys.stderr)
+            return 2
+
+        state_db = args.state_db if args.state_db is not None else config.notify.state_db
+        receipt = deliver_digest(digest, sink, state_db=state_db, dry_run=args.dry_run)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Notification delivery failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(
+            json.dumps(
+                {"digest": digest.to_dict(), "receipt": receipt.to_dict()},
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
+    elif args.dry_run or channel != "stdout":
+        print(digest.text)
+        print(f"[{receipt.status.value}] {receipt.detail}", file=sys.stderr)
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    overrides: dict[str, Any] = {}
+    if getattr(args, "data_dir", None):
+        overrides["data_dir"] = args.data_dir
+    config = load_config(getattr(args, "config", None), cli_overrides=overrides)
+    target_dir = config.data.data_dir
+    if target_dir is None:
+        print("slopberg sync requires --data-dir (or data.data_dir in slopberg.toml).", file=sys.stderr)
+        return 2
+
+    symbols = [normalize_symbol(s) for s in (args.symbols or "").split(",") if s.strip()]
+    macro_ids = [normalize_symbol(s) for s in (args.macro or "").split(",") if s.strip()]
+    sec_pairs: list[tuple[str, str]] = []
+    for raw in args.sec_cik or ():
+        if "=" not in raw:
+            print(f"Invalid --sec-cik {raw!r}; expected SYMBOL=CIK.", file=sys.stderr)
+            return 2
+        sym_part, cik_part = raw.split("=", 1)
+        sec_pairs.append((normalize_symbol(sym_part), cik_part.strip()))
+
+    if not symbols and not macro_ids and not sec_pairs:
+        print("Specify at least one of --symbols, --macro, or --sec-cik.", file=sys.stderr)
+        return 2
+
+    summary: dict[str, Any] = {"data_dir": str(target_dir), "prices": {}, "macro": {}, "fundamentals": {}}
+    try:
+        if symbols:
+            yahoo = YahooPriceClient()
+            for sym in symbols:
+                bars = yahoo.fetch_daily_bars(sym, range_str=args.range)
+                if not bars:
+                    raise RuntimeError(f"Empty price response for {sym}; existing dataset left untouched.")
+                save_bars_json(target_dir / "prices" / f"{sym}.json", bars)
+                summary["prices"][sym] = len(bars)
+
+        if macro_ids:
+            fred = FredMacroClient()
+            for sid in macro_ids:
+                pts = fred.fetch_series(sid)
+                if not pts:
+                    raise RuntimeError(f"Empty macro response for {sid}; existing dataset left untouched.")
+                save_macro_json(target_dir / "macro" / f"{sid}.json", pts)
+                summary["macro"][sid] = len(pts)
+
+        if sec_pairs:
+            ua = (args.sec_user_agent or os.environ.get("SLOPBERG_SEC_USER_AGENT") or "").strip()
+            if not ua:
+                print("SEC EDGAR sync requires --sec-user-agent or SLOPBERG_SEC_USER_AGENT.", file=sys.stderr)
+                return 2
+            sec = SecEdgarClient(user_agent=ua)
+            for sym, cik in sec_pairs:
+                records = sec.fetch_fundamentals(sym, cik)
+                if not records:
+                    raise RuntimeError(f"Empty SEC EDGAR response for {sym}; existing dataset left untouched.")
+                save_fundamentals_json(target_dir / "fundamentals" / f"{sym}.json", records)
+                summary["fundamentals"][sym] = len(records)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Sync failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(f"Synced datasets into {target_dir}:")
+        for kind in ("prices", "macro", "fundamentals"):
+            if summary[kind]:
+                parts = ", ".join(f"{k}={v}" for k, v in summary[kind].items())
+                print(f"  {kind:13s}: {parts}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slopberg", description="Slopberg open-source investment research CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -247,6 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--config", type=Path, help="Path to slopberg.toml")
     common.add_argument("--privacy-mode", choices=[m.value for m in PrivacyMode], help="Override privacy mode")
     common.add_argument("--locale", choices=["en", "zh-CN"], help="Output locale")
+    common.add_argument("--provider", choices=["demo", "local"], help="Override data provider ('demo' or 'local')")
+    common.add_argument("--data-dir", type=Path, help="Local dataset directory when using --provider local")
     common.add_argument("--plugin-dir", action="append", default=None, help="Trusted local directory of signal plugins")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -283,6 +499,36 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_mode.add_argument("--call", metavar="TOOL", help="Invoke a single MCP tool and exit")
     p_mcp.add_argument("--args", default="{}", metavar="JSON", help="JSON arguments object for --call")
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_serve = sub.add_parser("serve", parents=[common], help="Start the local read-only Web Terminal")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8780, help="Bind port (default: 8780)")
+    p_serve.add_argument("--primary", help="Primary signal engine ID")
+    p_serve.add_argument("--compare", help="Comma-separated shadow comparison engine IDs")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_notify = sub.add_parser("notify", parents=[common], help="Format and idempotently deliver a signal digest")
+    p_notify.add_argument("--primary", help="Primary signal engine ID")
+    p_notify.add_argument("--symbols", help="Comma-separated symbols to evaluate")
+    p_notify.add_argument("--as-of", help="Evaluation session date (YYYY-MM-DD)")
+    p_notify.add_argument("--channel", choices=["stdout", "webhook", "telegram"], help="Delivery channel")
+    p_notify.add_argument("--state-db", type=Path, help="SQLite file for idempotent delivery tracking")
+    p_notify.add_argument("--webhook-url", help="Webhook URL (or set SLOPBERG_WEBHOOK_URL)")
+    p_notify.add_argument("--telegram-chat-id", help="Telegram chat ID (bot token via SLOPBERG_TELEGRAM_BOT_TOKEN)")
+    p_notify.add_argument("--dry-run", action="store_true", help="Render digest without sending or writing state")
+    p_notify.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_notify.set_defaults(func=_cmd_notify)
+
+    p_sync = sub.add_parser("sync", help="Fetch public Yahoo/FRED/SEC EDGAR data into a local data_dir")
+    p_sync.add_argument("--config", type=Path, help="Path to slopberg.toml")
+    p_sync.add_argument("--data-dir", type=Path, help="Destination local data directory")
+    p_sync.add_argument("--symbols", help="Comma-separated Yahoo Finance symbols (e.g. AAPL,MSFT,SPY)")
+    p_sync.add_argument("--range", default="2y", help="Yahoo chart history range (default: 2y)")
+    p_sync.add_argument("--macro", help="Comma-separated FRED series IDs (e.g. DGS10,UNRATE)")
+    p_sync.add_argument("--sec-cik", action="append", help="Repeatable SYMBOL=CIK pair for SEC EDGAR fundamentals")
+    p_sync.add_argument("--sec-user-agent", help="Contact User-Agent for SEC EDGAR (or SLOPBERG_SEC_USER_AGENT)")
+    p_sync.add_argument("--json", action="store_true", help="Emit JSON sync summary")
+    p_sync.set_defaults(func=_cmd_sync)
 
     return parser
 

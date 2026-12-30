@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slopberg Terminal</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">SLOPBERG</div>
+        <div class="brand-meta">
+          <span id="meta-version" class="pill pill-muted">v0.1</span>
+          <span id="meta-privacy" class="pill pill-amber">RESEARCH</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Primary navigation">
+        <button class="nav-btn active" data-view="signals" id="nav-signals">Signals</button>
+        <button class="nav-btn" data-view="portfolio" id="nav-portfolio">Portfolio</button>
+        <button class="nav-btn" data-view="company" id="nav-company">Company</button>
+        <button class="nav-btn" data-view="market" id="nav-market">Market &amp; Macro</button>
+        <button class="nav-btn" data-view="health" id="nav-health">Data Health</button>
+      </nav>
+
+      <section class="sidebar-block">
+        <div class="sidebar-label" id="lbl-engine">Signal Engine</div>
+        <select id="engine-select" class="select-input" aria-label="Primary signal engine"></select>
+        <label class="toggle-row">
+          <input type="checkbox" id="toggle-compare" checked>
+          <span id="lbl-shadow">Show shadow comparisons</span>
+        </label>
+      </section>
+
+      <section class="sidebar-block">
+        <div class="sidebar-label" id="lbl-locale">Language</div>
+        <div class="seg-group" role="group" aria-label="Language switch">
+          <button class="seg-btn active" data-locale="en" id="loc-en">EN</button>
+          <button class="seg-btn" data-locale="zh-CN" id="loc-zh">中文</button>
+        </div>
+      </section>
+
+      <section class="sidebar-block mcp-block">
+        <div class="sidebar-label" id="lbl-mcp">MCP Tools (Read-Only)</div>
+        <div id="mcp-tool-list" class="mcp-tool-list"></div>
+      </section>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="view-title" class="page-title">Signal Board</h1>
+          <div id="view-subtitle" class="page-subtitle">Point-in-time evaluation · Loading…</div>
+        </div>
+        <div class="topbar-actions">
+          <span id="provider-badge" class="pill pill-muted">provider: demo</span>
+          <button id="btn-refresh" class="action-btn">Refresh</button>
+        </div>
+      </header>
+
+      <div id="content" class="content" aria-live="polite"></div>
+    </main>
+  </div>
+
+  <div id="mcp-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
+    <div class="modal-backdrop" id="mcp-modal-backdrop"></div>
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <div class="sidebar-label">MCP TOOL SPEC</div>
+          <h2 id="mcp-modal-title" class="modal-title">tool</h2>
+        </div>
+        <button id="mcp-modal-close" class="action-btn">Close</button>
+      </div>
+      <div id="mcp-modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
