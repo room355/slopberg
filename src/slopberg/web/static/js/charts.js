@@ -1,4 +1,4 @@
-import { pick, svgEl } from "./core.js";
+import { fmtSigned, pick, svgEl } from "./core.js";
 
 const PALETTE = [
   "#ffb000", "#38bdf8", "#00d97e", "#ff6b6b", "#ffd166", "#2dd4bf",
@@ -9,8 +9,11 @@ const PALETTE = [
  * Interactive OHLCV candlestick K-line chart with SMA20/50/200 overlays & volume histogram.
  * Pure SVG — zero inline CSS style attributes (100% CSP style-src 'self' safe).
  */
-export function svgCandlestickKline(bars) {
-  const W = 820;
+export function svgCandlestickKline(bars, {
+  windowDays = 140, showSma20 = true, showSma50 = true, showSma200 = true,
+  avgCost = null, showAvgCost = false, onHoverBar, width = 820,
+} = {}) {
+  const W = Math.max(280, width);
   const H = 310;
   const padL = 56;
   const padR = 16;
@@ -18,19 +21,29 @@ export function svgCandlestickKline(bars) {
   const priceH = 205;
   const volTop = padT + priceH + 12;
   const volH = 52;
-  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "K-Line OHLCV Chart" });
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": pick("日线 K 线图", "K-Line OHLCV Chart") });
 
   if (!bars || bars.length < 2) {
     svg.appendChild(svgEl("text", { x: 24, y: 120, fill: "#a69e8e", "font-size": 13 }, pick("暂无足够 K 线数据", "Insufficient OHLCV bars")));
     return svg;
   }
 
-  const slice = bars.slice(-140);
+  const slice = windowDays === 0 ? bars : bars.slice(-windowDays);
+  const overlays = [
+    ["sma20", "#ffb000", showSma20],
+    ["sma50", "#38bdf8", showSma50],
+    ["sma200", "#c084fc", showSma200],
+  ].filter(([, , visible]) => visible);
+  const hasCost = showAvgCost && Number.isFinite(avgCost) && avgCost > 0;
   const lows = slice.map((b) => Number(b.low));
   const highs = slice.map((b) => Number(b.high));
+  if (hasCost) {
+    lows.push(avgCost);
+    highs.push(avgCost);
+  }
   for (const b of slice) {
-    for (const k of ["sma20", "sma50", "sma200"]) {
-      if (typeof b[k] === "number") {
+    for (const [k] of overlays) {
+      if (Number.isFinite(b[k])) {
         lows.push(b[k]);
         highs.push(b[k]);
       }
@@ -42,7 +55,8 @@ export function svgCandlestickKline(bars) {
   const maxV = Math.max(...slice.map((b) => Number(b.volume) || 0), 1);
   const plotW = W - padL - padR;
   const stepX = plotW / slice.length;
-  const candleW = Math.max(2, Math.min(8, stepX * 0.64));
+  const candleW = Math.min(8, stepX * 0.68);
+  const xAt = (i) => padL + (i + 0.5) * stepX;
   const yP = (p) => padT + (1 - (p - minP) / spanP) * priceH;
 
   // Grid & price labels
@@ -56,10 +70,10 @@ export function svgCandlestickKline(bars) {
 
   // Candlesticks + Volume bars
   slice.forEach((b, i) => {
-    const cx = padL + (i + 0.5) * stepX;
+    const cx = xAt(i);
     const up = Number(b.close) >= Number(b.open);
     const color = up ? "#00d97e" : "#ff6b6b";
-    svg.appendChild(svgEl("line", { x1: cx, x2: cx, y1: yP(b.high), y2: yP(b.low), stroke: color, "stroke-width": 1.1 }));
+    svg.appendChild(svgEl("line", { x1: cx, x2: cx, y1: yP(b.high), y2: yP(b.low), stroke: color, "stroke-width": Math.min(1.1, candleW) }));
     const yOpen = yP(b.open);
     const yClose = yP(b.close);
     const bodyTop = Math.min(yOpen, yClose);
@@ -74,11 +88,11 @@ export function svgCandlestickKline(bars) {
   });
 
   // Moving average lines
-  for (const [key, stroke] of [["sma20", "#ffb000"], ["sma50", "#38bdf8"], ["sma200", "#c084fc"]]) {
+  for (const [key, stroke] of overlays) {
     const pts = [];
     slice.forEach((b, i) => {
-      if (typeof b[key] === "number") {
-        pts.push(`${(padL + (i + 0.5) * stepX).toFixed(1)},${yP(b[key]).toFixed(1)}`);
+      if (Number.isFinite(b[key])) {
+        pts.push(`${xAt(i).toFixed(1)},${yP(b[key]).toFixed(1)}`);
       }
     });
     if (pts.length >= 2) {
@@ -86,15 +100,88 @@ export function svgCandlestickKline(bars) {
     }
   }
 
+  if (hasCost) {
+    const y = yP(avgCost);
+    const label = `Avg ${avgCost.toFixed(2)}`;
+    const width = label.length * 7 + 12;
+    svg.append(
+      svgEl("line", { x1: padL, x2: W - padR, y1: y, y2: y, stroke: "#ffd166", "stroke-dasharray": "6 4" }),
+      svgEl("rect", { x: padL, y: y - 9, width, height: 18, rx: 9, fill: "#ffd166" }),
+      svgEl("text", { x: padL + width / 2, y: y + 4, "text-anchor": "middle", "font-size": 11, "font-family": "monospace", fill: "#0c0e12" }, label),
+    );
+  }
+
   // Date axis labels
-  const labelIndices = [0, Math.floor(slice.length / 2), slice.length - 1];
+  const labelIndices = W < 400 || slice.length < 4
+    ? [0, slice.length - 1]
+    : [0, Math.floor(slice.length / 2), slice.length - 1];
   for (const idx of labelIndices) {
-    const cx = padL + (idx + 0.5) * stepX;
+    const cx = xAt(idx);
     const anchor = idx === 0 ? "start" : idx === slice.length - 1 ? "end" : "middle";
     svg.appendChild(
       svgEl("text", { x: cx, y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, slice[idx].date || ""),
     );
   }
+
+  // Use one focus stop for the plot. Arrow keys select adjacent sessions.
+  const bottom = volTop + volH;
+  const guide = { stroke: "#e7e2d5", "stroke-dasharray": "4 4", opacity: 0.65 };
+  const column = svgEl("rect", { y: padT, width: stepX, height: bottom - padT, fill: "#ffd166", opacity: 0.11 });
+  const vertical = svgEl("line", { ...guide, y1: padT, y2: bottom });
+  const horizontal = svgEl("line", { ...guide, x1: padL, x2: W - padR });
+  const dot = svgEl("circle", { r: 3.6, fill: "#ffd166", stroke: "#0c0e12" });
+  const crosshair = svgEl("g", { visibility: "hidden", "pointer-events": "none", "aria-hidden": true },
+    column, vertical, horizontal, dot);
+  const last = slice.length - 1;
+  const describe = (bar) => `${bar.date} · ${pick("收盘", "Close")} ${bar.close}`;
+  const hit = svgEl("rect", {
+    x: padL, y: padT, width: plotW, height: bottom - padT, fill: "transparent",
+    class: "kline-hit", tabindex: 0, role: "slider", "aria-label": pick("交易日", "Trading day"),
+    "aria-valuemin": 1, "aria-valuemax": slice.length, "aria-valuenow": slice.length,
+    "aria-valuetext": describe(slice[last]),
+  });
+  let active = null;
+  function select(index) {
+    if (index === active) return;
+    active = index;
+    const i = index ?? last;
+    const bar = slice[i];
+    const x = xAt(i);
+    const y = yP(bar.close);
+    crosshair.setAttribute("visibility", index === null ? "hidden" : "visible");
+    column.setAttribute("x", x - stepX / 2);
+    vertical.setAttribute("x1", x);
+    vertical.setAttribute("x2", x);
+    horizontal.setAttribute("y1", y);
+    horizontal.setAttribute("y2", y);
+    dot.setAttribute("cx", x);
+    dot.setAttribute("cy", y);
+    hit.setAttribute("aria-valuenow", i + 1);
+    hit.setAttribute("aria-valuetext", describe(bar));
+    // The prior close can fall just outside the selected window.
+    onHoverBar?.(bar, bars[bars.length - slice.length + i - 1]);
+  }
+  function track(event) {
+    const x = event.touches?.[0]?.clientX ?? event.clientX;
+    if (!Number.isFinite(x)) return;
+    const { left, width } = hit.getBoundingClientRect();
+    if (width > 0) select(Math.max(0, Math.min(last, Math.floor((x - left) / width * slice.length))));
+  }
+  for (const type of ["pointermove", "mousemove", "click", "touchmove"]) {
+    hit.addEventListener(type, track, { passive: true });
+  }
+  for (const type of ["mouseleave", "blur", "pointercancel"]) {
+    hit.addEventListener(type, () => select(null));
+  }
+  hit.addEventListener("focus", () => select(active ?? last));
+  hit.addEventListener("keydown", (event) => {
+    const i = active ?? last;
+    const next = { ArrowLeft: i - 1, ArrowRight: i + 1, ArrowDown: i - 1, ArrowUp: i + 1, Home: 0, End: last }[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    select(Math.max(0, Math.min(last, next)));
+  });
+  svg.append(crosshair, hit);
   return svg;
 }
 
@@ -245,18 +332,18 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
   const padT = 14;
   const padB = 26;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
-  const valid = (points || []).filter((p) => typeof p[keyA] === "number");
+  const valid = (points || []).filter((p) => Number.isFinite(p[keyA]));
   if (valid.length < 2) {
     svg.appendChild(svgEl("text", { x: 20, y: 100, fill: "#a69e8e", "font-size": 12 }, pick("暂无足够历史曲线点", "Insufficient history points")));
     return svg;
   }
-  const allVals = [];
+  let minV = Infinity;
+  let maxV = -Infinity;
   for (const p of valid) {
-    allVals.push(p[keyA]);
-    if (keyB && typeof p[keyB] === "number") allVals.push(p[keyB]);
+    const b = keyB && Number.isFinite(p[keyB]) ? p[keyB] : p[keyA];
+    minV = Math.min(minV, p[keyA], b);
+    maxV = Math.max(maxV, p[keyA], b);
   }
-  const minV = Math.min(...allVals);
-  const maxV = Math.max(...allVals);
   const span = maxV - minV || 1;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -278,13 +365,18 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
   svg.appendChild(svgEl("polyline", { fill: "none", stroke: colorA, "stroke-width": 2.2, points: ptsA }));
 
   if (keyB) {
-    const ptsB = valid
-      .map((p, i) => (typeof p[keyB] === "number" ? `${xAt(i).toFixed(1)},${yAt(p[keyB]).toFixed(1)}` : null))
-      .filter(Boolean)
-      .join(" ");
-    if (ptsB) {
-      svg.appendChild(svgEl("polyline", { fill: "none", stroke: colorB, "stroke-width": 1.7, "stroke-dasharray": "5 3", points: ptsB }));
-    }
+    // Never connect benchmark observations through a missing interval.
+    const segment = [];
+    valid.forEach((p, i) => {
+      if (!Number.isFinite(p[keyB])) return;
+      const x = xAt(i), y = yAt(p[keyB]);
+      segment.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+      if (Number.isFinite(valid[i + 1]?.[keyB])) return;
+      svg.appendChild(segment.length === 1
+        ? svgEl("circle", { cx: x, cy: y, r: 2, fill: colorB })
+        : svgEl("polyline", { fill: "none", stroke: colorB, "stroke-width": 1.7, "stroke-dasharray": "5 3", points: segment.join(" ") }));
+      segment.length = 0;
+    });
   }
 
   for (const [idx, anchor] of [[0, "start"], [valid.length - 1, "end"]]) {
@@ -292,6 +384,54 @@ export function svgDualLineChart(points, { keyA, keyB, dateKey, colorA = "#ffb00
       svgEl("text", { x: xAt(idx), y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, valid[idx][dateKey] || ""),
     );
   }
+  return svg;
+}
+
+/** Group annual time-weighted returns against the same year's SPY return. */
+export function svgAnnualReturnsChart(rows) {
+  const portfolio = pick("组合", "Portfolio");
+  const width = Math.max(460, (rows?.length || 0) * 132 + 40);
+  const svg = svgEl("svg", {
+    class: "annual-returns", width, viewBox: `0 0 ${width} 220`, role: "img",
+    "aria-label": pick("组合与 SPY 年度收益率", "Annual returns, portfolio vs SPY"),
+    "font-size": 12, "font-family": "monospace", "text-anchor": "middle",
+  });
+  if (!rows?.length) {
+    svg.append(svgEl("text", { x: width / 2, y: 110, fill: "#a69e8e" }, pick("暂无年度收益", "No annual returns")));
+    return svg;
+  }
+
+  const values = rows.flatMap(row => [row.portfolio_return_pct, row.benchmark_return_pct]).filter(Number.isFinite);
+  const low = Math.min(0, ...values);
+  const high = Math.max(0, ...values);
+  const yAt = value => high === low ? 110 : 48 + (high - value) / (high - low) * 124;
+  const zero = yAt(0);
+  svg.append(
+    svgEl("text", { x: 20, y: 18, fill: "#ffb000", "text-anchor": "start" },
+      svgEl("tspan", { fill: "#00d97e" }, "▲"), svgEl("tspan", { fill: "#ff6b6b" }, "▼"), ` ${portfolio}`),
+    svgEl("text", { x: 126, y: 18, fill: "#38bdf8", "text-anchor": "start" }, "▮ SPY"),
+    svgEl("line", { x1: 24, x2: width - 8, y1: zero, y2: zero, stroke: "#787164" }),
+    svgEl("text", { x: 12, y: zero + 4, fill: "#a69e8e" }, "0%"),
+  );
+
+  const step = (width - 40) / rows.length;
+  rows.forEach(({ year, portfolio_return_pct: own, benchmark_return_pct: spy }, index) => {
+    const center = 32 + (index + 0.5) * step;
+    const color = own > 0 ? "#00d97e" : own < 0 ? "#ff6b6b" : "#ffb000";
+    for (const [value, series, fill, x] of [[own, portfolio, color, center - 30], [spy, "SPY", "#38bdf8", center + 30]]) {
+      if (!Number.isFinite(value)) {
+        svg.append(svgEl("text", { x, y: zero - 8, fill: "#a69e8e" }, "—"));
+        continue;
+      }
+      const y = yAt(value);
+      svg.append(
+        svgEl("rect", { x: x - 23, y: Math.min(y, zero), width: 46, height: Math.abs(y - zero), fill },
+          svgEl("title", {}, `${year} · ${series} ${fmtSigned(value, 2, "%")}`)),
+        svgEl("text", { x, y: y + (value < 0 ? 16 : -8), fill }, fmtSigned(value, 1, "%")),
+      );
+    }
+    svg.append(svgEl("text", { x: center, y: 212, fill: "#e7e2d5" }, year));
+  });
   return svg;
 }
 

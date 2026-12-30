@@ -174,6 +174,14 @@ export const ASSET_LABELS = {
   other: { "zh-CN": "其他", en: "Other" },
 };
 
+const KLINE_DEFAULTS = {
+  klineWindow: 140,
+  klineSma20: true,
+  klineSma50: true,
+  klineSma200: true,
+  klineShowCost: true,
+};
+
 export const state = {
   locale: "zh-CN",
   meta: null,
@@ -186,6 +194,8 @@ export const state = {
   selectedSymbol: null,
   companyTab: "overview",
   companyCallQuery: "",
+  ...KLINE_DEFAULTS,
+  tradesTab: "pnl",
   liquidityScenario: "base",
   liquidityShowCum: true,
   liquidityWeekIdx: 0,
@@ -206,6 +216,30 @@ export const state = {
   onNavigate: null,
   onRefresh: null,
 };
+
+export function loadKlinePreferences() {
+  try {
+    const saved = JSON.parse(window.localStorage?.getItem("slopberg.kline") || "null");
+    if (!saved) return;
+    for (const key of Object.keys(KLINE_DEFAULTS)) {
+      const valid = key === "klineWindow"
+        ? [0, 30, 90, 140, 252].includes(saved[key])
+        : typeof saved[key] === "boolean";
+      if (valid) state[key] = saved[key];
+    }
+  } catch {
+    // Missing or malformed preferences leave the in-memory defaults intact.
+  }
+}
+
+export function saveKlinePreferences() {
+  try {
+    const fields = Object.keys(KLINE_DEFAULTS);
+    window.localStorage?.setItem("slopberg.kline", JSON.stringify(state, fields));
+  } catch {
+    // Storage may be disabled. The controls still work for this session.
+  }
+}
 
 export function isZh() {
   return state.locale === "zh-CN";

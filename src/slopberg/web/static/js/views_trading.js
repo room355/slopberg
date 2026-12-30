@@ -1,6 +1,7 @@
 import {
   allocationColor,
   svgAllocationDonut,
+  svgAnnualReturnsChart,
   svgDualLineChart,
   svgValuationRangeBar,
 } from "./charts.js";
@@ -482,10 +483,305 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
   root.replaceChildren(...nodes);
 }
 
-export async function renderTradesView(root, gen) {
+function symbolLink(row) {
+  return el("a", { class: "trade-ticker-btn", href: `#company/${encodeURIComponent(row.symbol)}` }, row.symbol);
+}
+
+function signedValue(value, suffix = "%") {
+  const color = value > 0 ? "pnl-pos" : value < 0 ? "pnl-neg" : "";
+  return el("span", { class: color }, fmtSigned(value, 2, suffix));
+}
+
+// Keep the compact table labels in sync with the full-width column headings.
+function reviewTable(columns, rows, emptyText) {
+  if (!rows.length) return el("p", { class: "trade-empty" }, emptyText);
+  return el("div", { class: "trade-review-scroll", tabindex: "0" },
+    el("table", { class: "review-table trade-executions" },
+      el("thead", {}, el("tr", {},
+        ...columns.map(([label, , cls]) => el("th", { class: cls, scope: "col" }, label)),
+      )),
+      el("tbody", {}, ...rows.map(row => el("tr", {},
+        ...columns.map(([label, render, cls], i) => el(i ? "td" : "th", {
+          class: cls, "data-label": label, scope: i ? null : "row",
+        }, render(row))),
+      ))),
+    ),
+  );
+}
+
+function renderTradePnl(doc, personal) {
+  const summary = doc.summary || {};
+  const history = doc.history || [];
+  const annual = doc.annual_returns || [];
+  const portfolio = summary.cumulative_return_pct;
+  const benchmark = summary.benchmark_cumulative_return_pct;
+  const excess = Number.isFinite(portfolio) && Number.isFinite(benchmark) ? portfolio - benchmark : null;
+  const kpis = [
+    [pick("组合累计收益", "Portfolio Return"), fmtSigned(portfolio, 2, "%")],
+    [pick("基准 SPY 收益", "Benchmark SPY"), fmtSigned(benchmark, 2, "%")],
+    ...(personal ? [
+      [pick("成交笔数（买 / 卖）", "Trades (Buy/Sell)"), `${summary.transaction_count ?? 0} (${summary.buy_count ?? 0}/${summary.sell_count ?? 0})`],
+      [pick("决策记录", "Decisions"), summary.decision_count ?? 0],
+    ] : [
+      [pick("超额收益", "Excess vs SPY"), fmtSigned(excess, 2, "%")],
+      [pick("交易日", "Trading Days"), history.length],
+    ]),
+  ];
+  return el("div", {},
+    el("div", { class: "oss-kpis-4", "data-guide-target": "tr-kpi" },
+      ...kpis.map(([label, value]) => el("div", { class: "oss-kpi" }, el("span", {}, label), el("strong", {}, value))),
+    ),
+    el("section", { class: "card cost-summary-card" },
+      el("div", { class: "cost-summary-head" },
+        el("h2", {}, pick("现金流调整净值收益 vs SPY", "Cash-Flow-Adjusted NAV vs SPY")),
+        el("span", {}, pick("组合为琥珀色实线，SPY 为蓝色虚线", "Portfolio in amber, SPY in dashed blue")),
+      ),
+      el("div", { class: "portfolio-research oss-svg-box" }, svgDualLineChart(history, {
+        keyA: "cumulative_return_pct", keyB: "benchmark_cumulative_return_pct", dateKey: "as_of", unit: "%",
+      })),
+    ),
+    el("section", { class: "trade-review", "data-guide-target": "tr-annual" },
+      el("div", { class: "trade-review-head" }, el("h2", {}, pick("年度时间加权收益 vs SPY", "Annual Return vs SPY"))),
+      annual.length > 0 && el("div", { class: "portfolio-research oss-svg-box" }, svgAnnualReturnsChart(annual)),
+      reviewTable([
+        [pick("年份", "Year"), row => row.year],
+        [pick("组合", "Portfolio TWR"), row => signedValue(row.portfolio_return_pct), "trade-number"],
+        ["SPY", row => signedValue(row.benchmark_return_pct), "trade-number"],
+        [pick("超额收益", "Excess"), row => signedValue(row.excess_pct), "trade-number"],
+        [pick("交易日", "Trading Days"), row => row.trading_days, "trade-number"],
+      ], annual, pick("暂无年度收益记录。", "No annual returns available.")),
+    ),
+    personal && el("section", { class: "trade-review" },
+      el("div", { class: "trade-review-head" }, el("h2", {}, pick("分标的已实现盈亏（FIFO）", "Realized P&L by Symbol (FIFO)"))),
+      reviewTable([
+        [pick("标的", "Symbol"), symbolLink],
+        [pick("买入 / 卖出笔数", "Buys / Sells"), row => `${row.buy_count} / ${row.sell_count}`, "trade-number"],
+        [pick("买入量", "Bought"), row => fmtNum(row.buy_qty, 4), "trade-number"],
+        [pick("卖出量", "Sold"), row => fmtNum(row.sell_qty, 4), "trade-number"],
+        [pick("剩余量", "Remaining"), row => fmtNum(row.remaining_qty, 4), "trade-number"],
+        [pick("已售成本", "Cost Basis"), row => fmtNum(row.realized_cost), "trade-number"],
+        [pick("净收入", "Net Proceeds"), row => fmtNum(row.realized_proceeds), "trade-number"],
+        [pick("总费用", "Total Fees"), row => fmtNum(row.total_fees), "trade-number"],
+        [pick("已实现盈亏", "Realized P&L"), row => signedValue(row.realized_pnl, ""), "trade-number"],
+        [pick("收益率", "Return"), row => signedValue(row.realized_pnl_pct), "trade-number"],
+        [pick("状态", "Status"), row => row.status === "open" ? pick("持仓", "Open") : pick("已清仓", "Closed")],
+      ], doc.realized_by_symbol || [], pick("暂无成交记录。", "No executed transactions.")),
+    ),
+  );
+}
+
+function sideLabel(side) {
+  return {
+    all: pick("全部", "All"),
+    buy: pick("买入", "Buy"),
+    sell: pick("卖出", "Sell"),
+    trim: pick("减仓", "Trim"),
+    dividend: pick("分红", "Dividend"),
+    deposit: pick("入金", "Deposit"),
+    withdrawal: pick("出金", "Withdrawal"),
+  }[side] || side;
+}
+
+function sideBadge(side) {
+  const color = side === "buy" ? "buy" : side === "sell" || side === "trim" ? "sell" : "";
+  return el("span", { class: `trade-side ${color}` }, sideLabel(side));
+}
+
+function sideFilters(exitSide, onChange) {
+  const buttons = ["all", "buy", exitSide].map(side => el("button", {
+    type: "button", class: "btn btn-small", "aria-pressed": String(side === "all"),
+    onclick: event => {
+      for (const button of buttons) button.setAttribute("aria-pressed", String(button === event.currentTarget));
+      onChange(side);
+    },
+  }, sideLabel(side)));
+  return el("div", { class: "trade-filters", role: "group", "aria-label": pick("方向", "Side") }, ...buttons);
+}
+
+function timingColumn(days, showExcess) {
+  const key = `d${days}`;
+  return [`+${days}D`, row => [
+    signedValue(row.forward?.[`${key}_pct`]),
+    showExcess && el("small", {}, "vs SPY ", signedValue(row.forward?.[`${key}_excess_pct`])),
+  ], "trade-number"];
+}
+
+function renderDecisions(decisions) {
+  const columns = [
+    [pick("日期", "Date"), row => row.as_of],
+    [pick("标的", "Symbol"), symbolLink],
+    [pick("方向", "Side"), row => sideBadge(row.side)],
+    [pick("引擎", "Engine"), row => row.engine_id || "—"],
+    [pick("决策", "Decision"), row => el("span", { class: "oss-pill" }, row.decision)],
+    timingColumn(5, false), timingColumn(20, true), timingColumn(60, false),
+    [pick("说明", "Note"), row => row.note || "—", "trade-note"],
+  ];
+  const results = el("div");
+  const count = el("span", { role: "status" });
+  function update(side) {
+    const rows = side === "all" ? decisions : decisions.filter(row => row.side === side);
+    count.textContent = `${rows.length} ${pick("条记录", "entries")}`;
+    results.replaceChildren(reviewTable(columns, rows, pick("暂无匹配的决策记录。", "No matching decisions.")));
+  }
+  update("all");
+  return el("section", { class: "trade-review", "data-guide-target": "tr-decisions" },
+    el("div", { class: "trade-review-head" }, el("h2", {}, pick("决策日志", "Decision Journal")), count),
+    sideFilters("trim", update),
+    el("p", { class: "trade-review-help" },
+      pick("以决策日或之后首个交易日的收盘价为起点。减仓后下跌记为正收益，缺少后续行情时显示 —。",
+        "Returns start at the first close on or after the decision. A drop after a trim counts as a gain. A dash means data is unavailable."),
+    ),
+    results,
+  );
+}
+
+function renderAttribution(summary) {
+  return el("section", { class: "oss-kpis-4 trade-attribution", "data-guide-target": "tr-attribution" },
+    ...[5, 20, 60].map(days => {
+      const stats = summary?.[`d${days}`];
+      return el("div", { class: "oss-kpi" },
+        el("span", {}, `+${days}D ${pick("胜率", "Win Rate")} · n=${stats?.sample_count ?? 0}`),
+        el("strong", {}, fmtPct(stats?.win_rate_pct, true)),
+        el("small", {}, pick("平均超额收益 vs SPY ", "Avg Excess vs SPY "), signedValue(stats?.avg_excess_pct)),
+      );
+    }),
+  );
+}
+
+function renderRecords(transactions) {
+  const columns = [
+    [pick("交易日", "Date"), row => row.trade_date],
+    [pick("标的", "Symbol"), symbolLink],
+    [pick("方向", "Side"), row => sideBadge(row.action)],
+    [pick("数量", "Qty"), row => fmtNum(row.quantity, 4), "trade-number"],
+    [pick("成交价", "Price"), row => fmtMoney(row.price, row.currency), "trade-number"],
+    [pick("费用", "Fees"), row => fmtMoney(row.fees, row.currency), "trade-number"],
+    ...[5, 20, 60].map(days => timingColumn(days, true)),
+    [pick("备注", "Note"), row => row.note || "—", "trade-note"],
+  ];
+  const pageSize = 25;
+  let page = 1;
+  let side = "all";
+  let filtered = transactions;
+  const results = el("div");
+  const count = el("span", { role: "status" });
+  const counter = el("span", { "aria-live": "polite" });
+  const prev = el("button", { type: "button", class: "btn btn-small", onclick: () => showPage(page - 1) }, pick("上一页", "Previous"));
+  const next = el("button", { type: "button", class: "btn btn-small", onclick: () => showPage(page + 1) }, pick("下一页", "Next"));
+
+  function showPage(number) {
+    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    page = Math.max(1, Math.min(number, pages));
+    const offset = (page - 1) * pageSize;
+    results.replaceChildren(reviewTable(columns, filtered.slice(offset, offset + pageSize),
+      pick("暂无匹配的成交记录。", "No matching records.")));
+    counter.textContent = `${page} / ${pages}`;
+    prev.disabled = page === 1;
+    next.disabled = page === pages;
+  }
+
+  function filterRecords() {
+    const query = (search.value || "").trim().toLowerCase();
+    filtered = transactions.filter(tx =>
+      (side === "all" || tx.action === side)
+      && (!query || tx.symbol.toLowerCase().includes(query) || tx.note?.toLowerCase().includes(query)));
+    count.textContent = `${filtered.length} / ${transactions.length} ${pick("笔成交", "records")}`;
+    showPage(1);
+  }
+
+  const filters = sideFilters("sell", value => { side = value; filterRecords(); });
+  const prompt = pick("搜索标的或备注", "Search symbol or note");
+  const search = el("input", { type: "search", placeholder: prompt, "aria-label": prompt, oninput: filterRecords });
+  filters.appendChild(search);
+  filterRecords();
+
+  return el("section", { class: "trade-review", "data-guide-target": "tr-ledger" },
+    el("div", { class: "trade-review-head" }, el("h2", {}, pick("成交明细（FIFO）", "Execution Ledger (FIFO)")), count),
+    filters,
+    el("p", { class: "trade-review-help" },
+      pick("筛选只影响下表。各列依次显示成交后的择时收益和相对 SPY 的超额收益。卖出后下跌记为正收益，缺少行情时显示 —。",
+        "Filters apply to the table only. Each horizon shows the timing return and excess vs SPY. A drop after a sale counts as a gain. A dash means data is unavailable."),
+    ),
+    results,
+    el("div", { class: "trade-pagination" }, prev, counter, next),
+  );
+}
+
+function csvSetup() {
+  return el("details", { class: "trade-review trade-setup", "data-guide-target": "tr-csv" },
+    el("summary", {}, pick("接入本地券商 CSV 账本", "Connect a Local Broker CSV")),
+    el("p", { class: "caption" },
+      pick("将成交记录整理为以下格式，保存到 ./local/data/trades.csv。用 --provider local --data-dir ./local/data --privacy-mode personal 启动终端。",
+        "Save your executions in this format at ./local/data/trades.csv and start the terminal with --provider local --data-dir ./local/data --privacy-mode personal."),
+    ),
+    el("pre", { class: "oss-code" }, "trade_date,symbol,action,quantity,price,fees,currency,note\n2026-01-05,AAPL,buy,10,192.50,0,USD,Initial entry"),
+    el("a", { class: "btn btn-small", href: "#onboarding/portfolio" }, pick("打开完整接入向导 →", "Open Import Guide →")),
+  );
+}
+
+function tradeGuideSteps(doc, personal) {
+  const steps = [{
+    nameZh: "盈亏", nameEn: "P&L", tab: "pnl", target: "tr-kpi",
+    titleZh: "对比组合和 SPY 的累计收益",
+    titleEn: "Compare cumulative returns with SPY",
+    lookZh: "净值曲线扣除了出入金影响。下方年度表按年复合每日收益，交易日数显示各年覆盖的时间范围。",
+    lookEn: "The NAV curve adjusts for cash flows. Annual returns compound the daily returns in each year. Check the trading-day count for partial years.",
+    readZh: `组合累计收益 ${fmtSigned(doc.summary?.cumulative_return_pct, 2, "%")}。`,
+    readEn: `Portfolio return ${fmtSigned(doc.summary?.cumulative_return_pct, 2, "%")}.`,
+  }];
+  if (!personal) {
+    steps.push({
+      nameZh: "年度", nameEn: "Annual", tab: "pnl", target: "tr-annual",
+      titleZh: "核对每年的超额收益",
+      titleEn: "Review annual excess returns",
+      lookZh: "超额收益等于组合收益减去 SPY 收益。缺少基准行情时显示 —。分标的盈亏、决策和成交明细仅供 personal 模式查看。",
+      lookEn: "Excess is the portfolio return minus SPY. A dash indicates missing data. Per-symbol results, decisions and fills require personal mode.",
+    });
+    return steps;
+  }
+  return steps.concat([
+    {
+      nameZh: "决策", nameEn: "Decisions", tab: "decisions", target: "tr-decisions",
+      titleZh: "对照当时的决策说明与后续表现",
+      titleEn: "Compare your reasoning with later returns",
+      lookZh: "按买入或减仓筛选决策。点击标的可查看公司研究。减仓后股价下跌时，择时收益为正。",
+      lookEn: "Filter by Buy or Trim. Open a ticker for Company Research. A price drop after a trim gives a positive timing return.",
+    },
+    {
+      nameZh: "择时", nameEn: "Timing", tab: "records", target: "tr-attribution",
+      titleZh: "查看成交后各时段的胜率与平均超额收益",
+      titleEn: "Check win rates and excess vs SPY",
+      lookZh: "每个时段只计入已有后续行情的成交。n 为该时段的样本数，胜率为择时收益为正的比例。",
+      lookEn: "Each horizon counts only fills with an observed return. The sample size is n. The win rate is the share of positive timing returns.",
+    },
+    {
+      nameZh: "明细", nameEn: "Records", tab: "records", target: "tr-ledger",
+      titleZh: "按标的或备注查找成交",
+      titleEn: "Search for an execution",
+      lookZh: "搜索可结合买卖方向筛选。卖出后股价下跌记为正收益。按先进先出法计算的实际盈亏见组合盈亏页。",
+      lookEn: "Combine a symbol or note with a side filter. A drop after a sale gives a positive timing return. See Portfolio P&L for realized gains using FIFO.",
+    },
+    {
+      nameZh: "接入", nameEn: "CSV", tab: "records", target: "tr-csv",
+      titleZh: "接入本地成交记录",
+      titleEn: "Connect a local ledger",
+      lookZh: "展开下方说明查看 CSV 模板和完整接入向导。终端只读，本地更新 trades.csv 后即可重新加载。",
+      lookEn: "Expand the CSV instructions for a template and the import guide. The terminal reads your local trades.csv file.",
+    },
+  ]);
+}
+
+export async function renderTradesView(root, gen, tabFromRoute = "pnl") {
   document.title = `${tr("nav_trades")} · ${tr("brand")}`;
   const { ok, status, data: doc } = await fetchJson("/api/terminal/trades");
   if (gen !== state.renderGeneration) return;
+
+  const tabs = [
+    ["pnl", pick("组合盈亏", "Portfolio P&L")],
+    ["decisions", pick("我的决策", "Decisions")],
+    ["records", pick("成交记录", "Records")],
+  ];
+  state.tradesTab = tabs.some(([key]) => key === tabFromRoute) ? tabFromRoute : "pnl";
 
   const nodes = [pageBar(tr("nav_trades"))];
   if (status === 403 || doc?.status === "permission_denied") {
@@ -503,231 +799,59 @@ export async function renderTradesView(root, gen) {
     return;
   }
 
-  const sum = doc.summary || {};
-  const history = doc.history || [];
-  const txs = doc.transactions || [];
-  const decisions = doc.decisions || [];
-
-  const page = el("div", { class: "trades-page" });
-  page.appendChild(
-    el(
-      "header",
-      { class: "heading" },
-      el(
-        "div",
-        { class: "headcopy" },
-        el("h1", { class: "page-title" }, tr("nav_trades")),
-        el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("隐私级别", "Privacy")} ${doc.privacy_mode} · ${pick("只读安全台账", "Read-Only PIT Ledger")}`),
-      ),
-      createGuideTrigger("guide-trades"),
-    ),
-    el(
-      "div",
-      { class: "oss-kpis-4", "data-guide-target": "tr-kpi" },
-      el("div", { class: "oss-kpi" }, el("span", {}, pick("组合累计收益", "Portfolio Return")), el("strong", {}, sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—")),
-      el("div", { class: "oss-kpi" }, el("span", {}, pick("基准 SPY 收益", "Benchmark SPY")), el("strong", {}, sum.benchmark_cumulative_return_pct != null ? fmtSigned(sum.benchmark_cumulative_return_pct, 2, "%") : "—")),
-      el("div", { class: "oss-kpi" }, el("span", {}, pick("成交笔数（买 / 卖）", "Executed Trades")), el("strong", {}, sum.transaction_count != null ? `${sum.transaction_count} (${sum.buy_count}/${sum.sell_count})` : tr("redacted"))),
-      el("div", { class: "oss-kpi" }, el("span", {}, pick("信号决策记录", "Decision Journal")), el("strong", {}, sum.decision_count != null ? sum.decision_count : tr("redacted"))),
-    ),
-  );
-
-  if (history.length >= 2) {
-    page.appendChild(
-      el(
-        "section",
-        { class: "card cost-summary-card" },
-        el("div", { class: "cost-summary-head" }, el("h2", {}, pick("组合盈亏与净值曲线（现金流调整 NAV）", "Cash-Flow-Adjusted NAV & P&L Curve"))),
-        el("div", { class: "portfolio-research oss-svg-box" }, svgDualLineChart(history, { keyA: "cumulative_return_pct", keyB: "benchmark_cumulative_return_pct", dateKey: "as_of", unit: "%" })),
-      ),
-    );
+  const personal = doc.privacy_mode === "personal" && doc.ledger_status !== "redacted_analytics";
+  // The three panels share one response. A guide step replaces the current URL.
+  function activateTab(tab, fromGuide = true) {
+    if (tab === state.tradesTab) return;
+    state.tradesTab = tab;
+    const url = `#trades/${tab}`;
+    if (fromGuide) window.history?.replaceState?.(null, "", url);
+    else window.history?.pushState?.(null, "", url);
+    draw();
   }
 
-  if (doc.ledger_status === "redacted_analytics") {
-    page.appendChild(
-      el(
-        "div",
-        { class: "trade-banner" },
-        pick("当前为 analytics 隐私级别，已隐藏成交明细与决策记录；使用 --privacy-mode personal 可查看完整台账。", "Transactions and private decisions require --privacy-mode personal."),
-      ),
-    );
-  } else {
-    page.appendChild(
-      el(
-        "section",
-        { class: "trade-review", "data-guide-target": "tr-ledger" },
-        el("div", { class: "trade-review-head" }, el("h2", {}, pick("历史成交台账（FIFO 严格时序）", "Executed Trade Ledger (Strict PIT FIFO)")), el("span", {}, `${txs.length} ${pick("笔", "rows")}`)),
-        txs.length
-          ? el(
-              "div",
-              { class: "trade-review-scroll" },
-              el(
-                "table",
-                { class: "review-table" },
-                el(
-                  "thead",
-                  {},
-                  el(
-                    "tr",
-                    {},
-                    el("th", {}, pick("交易日", "Date")),
-                    el("th", {}, pick("标的", "Symbol")),
-                    el("th", {}, pick("方向", "Side")),
-                    el("th", { class: "trade-number" }, pick("数量", "Qty")),
-                    el("th", { class: "trade-number" }, pick("成交价", "Price")),
-                    el("th", { class: "trade-number" }, pick("费用", "Fees")),
-                    el("th", {}, pick("备注", "Note")),
-                  ),
-                ),
-                el(
-                  "tbody",
-                  {},
-                  ...txs.map((tx) =>
-                    el(
-                      "tr",
-                      {},
-                      el("td", { "data-label": pick("交易日", "Date") }, tx.trade_date),
-                      el(
-                        "th",
-                        { scope: "row", "data-label": pick("标的", "Symbol") },
-                        el(
-                          "button",
-                          {
-                            type: "button",
-                            class: "trade-ticker-btn",
-                            onclick: () => {
-                              state.selectedSymbol = tx.symbol;
-                              if (state.onNavigate) state.onNavigate(`company/${encodeURIComponent(tx.symbol)}`);
-                            },
-                          },
-                          tx.symbol,
-                        ),
-                      ),
-                      el("td", { "data-label": pick("方向", "Side") }, el("span", { class: `trade-side ${tx.action === "buy" ? "buy" : "sell"}` }, tx.action === "buy" ? pick("买入", "BUY") : pick("卖出", "SELL"))),
-                      el("td", { class: "trade-number", "data-label": pick("数量", "Qty") }, fmtNum(tx.quantity, 4)),
-                      el("td", { class: "trade-number", "data-label": pick("成交价", "Price") }, fmtMoney(tx.price, tx.currency)),
-                      el("td", { class: "trade-number", "data-label": pick("费用", "Fees") }, fmtMoney(tx.fees, tx.currency)),
-                      el("td", { "data-label": pick("备注", "Note") }, tx.note || "—"),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : el("p", { class: "trade-empty" }, pick("暂无成交记录。", "No executed transactions.")),
-      ),
-    );
-
-    if (decisions.length > 0) {
-      page.appendChild(
-        el(
-          "section",
-          { class: "trade-review" },
-          el("div", { class: "trade-review-head" }, el("h2", {}, pick("交易前决策复盘记录", "Signal Decision Journal")), el("span", {}, `${decisions.length} ${pick("条", "entries")}`)),
-          el(
-            "div",
-            { class: "trade-review-scroll" },
-            el(
-              "table",
-              { class: "review-table" },
-              el("thead", {}, el("tr", {}, el("th", {}, pick("日期", "Session")), el("th", {}, pick("标的", "Symbol")), el("th", {}, pick("方向", "Side")), el("th", {}, pick("引擎", "Engine")), el("th", {}, pick("决策", "Decision")), el("th", {}, pick("说明", "Note")))),
-              el(
-                "tbody",
-                {},
-                ...decisions.map((d) =>
-                  el(
-                    "tr",
-                    {},
-                    el("td", { "data-label": pick("日期", "Session") }, d.as_of),
-                    el("th", { scope: "row", "data-label": pick("标的", "Symbol") }, d.symbol),
-                    el("td", { "data-label": pick("方向", "Side") }, d.side),
-                    el("td", { "data-label": pick("引擎", "Engine") }, d.engine_id || "—"),
-                    el("td", { "data-label": pick("决策", "Decision") }, el("span", { class: "oss-pill" }, d.decision)),
-                    el("td", { "data-label": pick("说明", "Note") }, d.note || "—"),
-                  ),
-                ),
-              ),
-            ),
-          ),
+  function draw() {
+    const page = el("div", { class: "trades-page" },
+      el("header", { class: "heading" },
+        el("div", { class: "headcopy" },
+          el("h1", { class: "page-title" }, tr("nav_trades")),
+          el("p", { class: "name-line" }, `${pick("截止", "As of")} ${doc.as_of || "—"} · ${pick("隐私级别", "Privacy")} ${doc.privacy_mode}`),
         ),
-      );
-    }
-  }
-
-  // Local CSV ledger reference (replaces mutating web import with transparent local-first CSV guide)
-  page.appendChild(
-    el(
-      "section",
-      { class: "card card-pad", "data-guide-target": "tr-csv" },
-      el(
-        "div",
-        { class: "co-card-title" },
-        el("h2", {}, pick("接入本地券商 CSV 账本（只读安全架构）", "Connect Local Broker CSV Ledger")),
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn btn-small",
-            onclick: () => state.onNavigate && state.onNavigate("onboarding/portfolio"),
+        createGuideTrigger("guide-trades"),
+      ),
+      el("nav", { class: "pf-tabs trade-tabs", "aria-label": tr("nav_trades") },
+        ...tabs.map(([key, label]) => el("a", {
+          href: `#trades/${key}`,
+          "aria-current": state.tradesTab === key ? "page" : null,
+          onclick: event => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            activateTab(key, false);
           },
-          pick("打开完整导入向导 →", "Open Import Guide →"),
-        ),
+        }, label)),
       ),
-      el("p", { class: "caption" }, pick("将任意券商导出的成交 CSV 放入 gitignore 保护目录 ./local/data/trades.csv，并用 --provider local --data-dir ./local/data 启动即可自动重建 FIFO 持仓与现金流净值。", "Place your CSV at ./local/data/trades.csv and start with --provider local --data-dir ./local/data.")),
-      el("pre", { class: "oss-code" }, "trade_date,symbol,action,quantity,price,fees,currency,note\n2026-01-05,AAPL,buy,10,192.50,0,USD,Initial entry"),
-    ),
-  );
+      doc.truncated && el("p", { class: "trade-warning", role: "status" },
+        pick("部分记录未加载，汇总数据可能不完整。", "Incomplete data. Totals reflect only the records loaded.")),
+    );
 
-  const guidedTr = wrapWithGuide(page, {
-    storageKey: "trades",
-    cardId: "guide-trades",
-    labelZh: "交易台账引导",
-    labelEn: "Trade Ledger Guide",
-    steps: [
-      {
-        nameZh: "净值总览",
-        nameEn: "NAV",
-        target: "tr-kpi",
-        titleZh: "先核对区间累计收益、成交笔数与决策记录",
-        titleEn: "Check cumulative NAV return and execution totals",
-        lookZh: "顶部汇总全量成交后的组合收益、基准 SPY 收益、买卖总笔数与交易前决策记录条数。",
-        lookEn: "Top tiles summarize portfolio return vs SPY, total buy/sell executions, and pre-trade decision journal counts.",
-        readZh: `累计收益 ${sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—"}，成交 ${sum.transaction_count ?? tr("redacted")} 笔。`,
-        readEn: `Cumulative return ${sum.cumulative_return_pct != null ? fmtSigned(sum.cumulative_return_pct, 2, "%") : "—"}; ${sum.transaction_count ?? tr("redacted")} executed trades.`,
-        whyZh: "严格按时间顺序用 FIFO 重算每一笔持仓成本，避免手工记账漏算部分减仓后的真实成本基数。",
-        whyEn: "Strict chronological FIFO accounting prevents cost-basis drift after partial trims and re-entries.",
-      },
-      {
-        nameZh: "成交复盘",
-        nameEn: "Ledger",
-        target: doc.ledger_status === "redacted_analytics" ? "tr-csv" : "tr-ledger",
-        titleZh: "对照成交明细与交易前决策记录做复盘",
-        titleEn: "Audit FIFO fills alongside pre-trade decisions",
-        lookZh: "在 personal 模式下可按倒序浏览全部成交与交易前决策日志，点代码可跳回公司研究回看当时的 K 线与信号。",
-        lookEn: "In personal mode, review full FIFO executions and decision logs in reverse chronological order; click tickers to jump to Company Research.",
-        readZh: doc.ledger_status === "redacted_analytics"
-          ? "当前为 analytics 脱敏档位，单笔成交已隐藏。"
-          : `共加载 ${txs.length} 笔成交与 ${decisions.length} 条决策复盘记录。`,
-        readEn: doc.ledger_status === "redacted_analytics"
-          ? "Individual fills are hidden under analytics privacy mode."
-          : `${txs.length} executed trades and ${decisions.length} decision entries loaded.`,
-        whyZh: "记录买入/减仓前的初始逻辑，事后复盘才分得清是判断正确还是运气。",
-        whyEn: "Logging pre-trade reasoning separates repeatable thesis edge from luck during post-mortems.",
-      },
-      {
-        nameZh: "CSV 接入",
-        nameEn: "CSV Setup",
-        target: "tr-csv",
-        titleZh: "本地只读架构：把券商 CSV 放进 ./local/data/",
-        titleEn: "Local-first CSV import with zero web mutations",
-        lookZh: "终端本身严格只读（禁止网页写入修改账本）；更新仓位只需把券商导出的 CSV 写入 ./local/data/trades.csv，或让 AI 用 slopberg-onboard Skill 帮你转换。",
-        lookEn: "The web terminal is strictly read-only; update positions by placing ./local/data/trades.csv or letting an AI convert your broker CSV with the slopberg-onboard skill.",
-        readZh: "点卡片右上角「打开完整导入向导」可复制模板与 AI 提示词。",
-        readEn: "Click 'Open Import Guide' to copy the CSV template and AI onboarding prompts.",
-        whyZh: "把写权限完全留在你本地文件系统，避免浏览器或 MCP 误写财务账本。",
-        whyEn: "Keeping writes strictly on your local filesystem prevents accidental browser or MCP ledger corruption.",
-      },
-    ],
-  });
+    if (state.tradesTab === "pnl") page.appendChild(renderTradePnl(doc, personal));
+    if (!personal) {
+      page.appendChild(el("p", { class: "trade-banner", "data-guide-target": "tr-privacy" },
+        pick("分标的盈亏、决策和成交记录仅在本机 personal 模式下可见。", "Per-symbol P&L, decisions and records require --privacy-mode personal."),
+      ));
+    } else if (state.tradesTab === "decisions") {
+      page.appendChild(renderDecisions(doc.decisions || []));
+    } else if (state.tradesTab === "records") {
+      page.append(renderAttribution(doc.attribution_summary), renderRecords(doc.transactions || []), csvSetup());
+    }
 
-  nodes.push(guidedTr);
-  root.replaceChildren(...nodes);
+    const guided = wrapWithGuide(page, {
+      storageKey: "trades", cardId: "guide-trades",
+      labelZh: "交易台账引导", labelEn: "Trade Ledger Guide",
+      activeTab: state.tradesTab, activateTab, steps: tradeGuideSteps(doc, personal),
+    });
+    root.replaceChildren(...nodes, guided);
+  }
+
+  draw();
 }

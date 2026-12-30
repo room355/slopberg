@@ -5,6 +5,7 @@ import {
   copyText,
   el,
   fetchJson,
+  loadKlinePreferences,
   onboardingBanner,
   openSheet,
   pick,
@@ -217,7 +218,7 @@ async function renderRoute() {
     } else if (page === "portfolio") {
       await renderPortfolioView(viewRoot, gen, parts[1] === "risk" ? "risk" : "overview");
     } else if (page === "trades") {
-      await renderTradesView(viewRoot, gen);
+      await renderTradesView(viewRoot, gen, parts[1] || "pnl");
     } else if (page === "market-risk") {
       await renderMarketRiskView(viewRoot, gen);
     } else if (page === "liquidity") {
@@ -255,6 +256,7 @@ async function loadAllInstruments() {
 async function bootstrap() {
   state.onNavigate = navigate;
   state.onRefresh = renderRoute;
+  loadKlinePreferences();
 
   const [metaResp, toolsResp, instruments] = await Promise.all([
     fetchJson("/api/meta"),

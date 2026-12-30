@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
+from itertools import groupby
 import json
-from math import isfinite, sqrt
+from math import isfinite, prod, sqrt
 import os
 from pathlib import Path
 from statistics import fmean, stdev
 from typing import Any, Callable, Mapping, Sequence
 
 from slopberg.core.instruments import normalize_symbol
-from slopberg.core.pit import close_cutoff, is_visible, parse_instant, parse_iso_date
+from slopberg.core.pit import Bar, close_cutoff, filter_causal_bars, is_visible, parse_instant, parse_iso_date
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import McpContext
 from slopberg.signals.runner import evaluation_sort_key
@@ -19,6 +22,7 @@ from slopberg.signals.runner import evaluation_sort_key
 CallMcpFn = Callable[[str, dict[str, Any]], dict[str, Any]]
 CallMcpTrailingFn = Callable[..., dict[str, Any]]
 
+DEFAULT_COMPANY_BARS = 260
 _TRADING_DAYS_PER_YEAR = 252.0
 _SCAN_BATCH_SIZE = 25
 
@@ -945,6 +949,167 @@ def build_portfolio_view(
     }
 
 
+def _annual_returns(points: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Compound chronological NAV returns and compare adjacent SPY year ends."""
+    rows: list[dict[str, Any]] = []
+    benchmark_ends: dict[int, float | None] = {}
+    for year, group in groupby(points, key=lambda pt: int(pt["as_of"][:4])):
+        sessions = list(group)
+        daily = [pt["daily_return_pct"] for pt in sessions if _is_finite_number(pt.get("daily_return_pct"))]
+        portfolio = _as_float((prod(1 + r / 100 for r in daily) - 1) * 100) if daily else None
+        start = benchmark_ends.get(year - 1) if rows else 0.0
+        end = next((
+            pt["benchmark_cumulative_return_pct"] for pt in reversed(sessions)
+            if pt.get("benchmark_symbol", "SPY") == "SPY" and _is_finite_number(pt.get("benchmark_cumulative_return_pct"))
+        ), None)
+        benchmark_ends[year] = end
+        benchmark = None
+        if start is not None and start > -100 and end is not None:
+            benchmark = _as_float(((1 + end / 100) / (1 + start / 100) - 1) * 100)
+        rows.append({
+            "year": year,
+            "trading_days": len(sessions),
+            "portfolio_return_pct": round(portfolio, 6) if portfolio is not None else None,
+            "benchmark_return_pct": round(benchmark, 6) if benchmark is not None else None,
+            "excess_pct": round(portfolio - benchmark, 6) if portfolio is not None and benchmark is not None else None,
+        })
+    return rows
+
+
+def _realized_by_symbol(transactions: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Match chronological fills to FIFO lots, retaining the full precision of partial lots."""
+    by_symbol: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for tx in transactions:
+        if tx["action"] in ("buy", "sell") and tx["quantity"] > 0:
+            by_symbol[tx["symbol"]].append(tx)
+
+    rows: list[dict[str, Any]] = []
+    for symbol, fills in by_symbol.items():
+        lots: deque[tuple[float, float]] = deque()
+        buys = sells = 0
+        bought = sold = cost = proceeds = total_fees = 0.0
+        for tx in fills:
+            qty, price, fees = tx["quantity"], tx["price"], tx.get("fees") or 0.0
+            total_fees += fees
+            if tx["action"] == "buy":
+                buys += 1
+                bought += qty
+                lots.append((qty, price + fees / qty))
+                continue
+
+            sells += 1
+            sold += qty
+            # An unmatched sell still counts as a fill. Only matched shares and
+            # their proportional fees contribute to realized proceeds.
+            unit_proceeds = price - fees / qty
+            while qty > 1e-9 and lots:
+                available, basis = lots.popleft()
+                matched = min(qty, available)
+                cost += matched * basis
+                proceeds += matched * unit_proceeds
+                qty -= matched
+                if available - matched > 1e-9:
+                    lots.appendleft((available - matched, basis))
+
+        remaining = sum(qty for qty, _ in lots)
+        pnl = proceeds - cost
+        rows.append({
+            "symbol": symbol, "buy_count": buys, "sell_count": sells,
+            "buy_qty": round(bought, 10), "sell_qty": round(sold, 10),
+            "remaining_qty": round(remaining, 10) if remaining > 1e-9 else 0.0,
+            "realized_cost": round(cost, 8), "realized_proceeds": round(proceeds, 8),
+            "realized_pnl": round(pnl, 8), "realized_pnl_pct": round(pnl / cost * 100, 6) if cost > 0 else None,
+            "total_fees": round(total_fees, 8), "status": "open" if remaining > 1e-9 else "closed",
+        })
+    return sorted(rows, key=lambda row: (-abs(row["realized_pnl"]), row["symbol"]))
+
+
+_FORWARD_HORIZONS = (5, 20, 60)
+
+
+def _forward_returns(
+    bars: Sequence[Bar],
+    spy: Mapping[date, float],
+    *,
+    day: date,
+    side: str,
+    price: float | None = None,
+    decision: bool = False,
+) -> dict[str, float | None]:
+    """Measure trade timing against SPY over the exact same pair of sessions."""
+    forward: dict[str, float | None] = {}
+    idx = bisect_left(bars, day, key=lambda bar: bar.date)
+    sign = -1 if side in ("sell", "trim") else 1
+    for h in _FORWARD_HORIZONS:
+        forward[f"d{h}_pct"] = None
+        if not decision or h == 20:
+            forward[f"d{h}_excess_pct"] = None
+        if idx + h >= len(bars) or side not in ("buy", "sell", "trim"):
+            continue
+        anchor, end = bars[idx], bars[idx + h]
+        entry = price if price is not None and price > 0 else anchor.close
+        timing = sign * (end.close / entry - 1) * 100
+        if not isfinite(timing):
+            continue
+        forward[f"d{h}_pct"] = round(timing, 6)
+        if decision and h != 20:
+            continue
+        start_spy, end_spy = spy.get(anchor.date), spy.get(end.date)
+        if start_spy and end_spy:
+            excess = timing - sign * (end_spy / start_spy - 1) * 100
+            forward[f"d{h}_excess_pct"] = round(excess, 6) if isfinite(excess) else None
+    return forward
+
+
+def _attach_forward_returns(
+    ctx: McpContext,
+    transactions: Sequence[dict[str, Any]],
+    decisions: Sequence[dict[str, Any]],
+    as_of: date,
+) -> None:
+    """Load each symbol once, bounded by its earliest visible event and the requested close."""
+    starts: dict[str, date] = {}
+    for rows, key in ((transactions, "trade_date"), (decisions, "as_of")):
+        for row in rows:
+            symbol = row["symbol"]
+            starts[symbol] = min(starts.get(symbol, as_of), parse_iso_date(row[key]))
+    if not starts:
+        return
+    starts["SPY"] = min(starts.values())
+    cutoff = close_cutoff(as_of)
+    prices: dict[str, tuple[Bar, ...]] = {}
+    for symbol, start in starts.items():
+        try:
+            raw = ctx.provider.get_bars(normalize_symbol(symbol), as_of=as_of, cutoff_instant=cutoff, start=start)
+            prices[symbol] = filter_causal_bars(raw, as_of=as_of, cutoff_instant=cutoff)
+        except (NotImplementedError, OSError, ValueError):
+            prices[symbol] = ()
+    spy = {bar.date: bar.close for bar in prices["SPY"]}
+    for tx in transactions:
+        tx["forward"] = _forward_returns(
+            prices[tx["symbol"]], spy, day=parse_iso_date(tx["trade_date"]), side=tx["action"], price=tx["price"],
+        )
+    for event in decisions:
+        event["forward"] = _forward_returns(
+            prices[event["symbol"]], spy, day=parse_iso_date(event["as_of"]), side=event["side"], decision=True,
+        )
+
+
+def _attribution_summary(transactions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    summary = {}
+    for h in _FORWARD_HORIZONS:
+        returns = [v for tx in transactions if (v := tx["forward"][f"d{h}_pct"]) is not None]
+        excess = [v for tx in transactions if (v := tx["forward"][f"d{h}_excess_pct"]) is not None]
+        summary[f"d{h}"] = {
+            "sample_count": len(returns),
+            "win_rate_pct": round(100 * sum(r > 0 for r in returns) / len(returns), 6) if returns else None,
+            "avg_return_pct": round(fmean(returns), 6) if returns else None,
+            "avg_excess_pct": round(fmean(excess), 6) if excess else None,
+            "beat_spy_rate_pct": round(100 * sum(r > 0 for r in excess) / len(excess), 6) if excess else None,
+        }
+    return summary
+
+
 def build_trades_view(
     ctx: McpContext,
     call_mcp: CallMcpFn,
@@ -957,30 +1122,33 @@ def build_trades_view(
             "status": "permission_denied",
             "reason_code": "REDACTED_BY_PRIVACY_MODE",
             "privacy_mode": ctx.privacy_mode.value,
-            "warnings": ["Trading desk requires privacy_mode=analytics (NAV only) or personal (full ledger)."],
+            "warnings": ["Trading desk requires privacy_mode=analytics (NAV and annual returns) or personal (full ledger)."],
             "data": None,
         }
 
     hist_args: dict[str, Any] = {"view": "history"}
     if as_of:
         hist_args["as_of"] = as_of
-    hist_env = call_trailing("get_portfolio", hist_args, list_key="points", tail_limit=260)
+    # A rolling NAV window loses the starting benchmark and splits calendar years.
+    hist_env = call_trailing("get_portfolio", hist_args, list_key="points", tail_limit=None)
     if hist_env.get("status") == "invalid_arguments":
         return 400, hist_env
     if hist_env.get("status") == "unavailable":
         return 503, hist_env
-    points = (hist_env.get("data") or {}).get("points") or []
+    hist_data = hist_env.get("data") or {}
+    points = sorted(hist_data.get("points") or [], key=lambda pt: pt["as_of"])
 
     transactions: list[dict[str, Any]] = []
     decisions: list[dict[str, Any]] = []
+    realized: list[dict[str, Any]] = []
+    attribution = None
     ledger_status = "redacted_analytics"
-    truncated = False
-    if ctx.privacy_mode is PrivacyMode.PERSONAL:
-        tx_args: dict[str, Any] = {"view": "transactions"}
-        dec_args: dict[str, Any] = {"event_types": ["decisions"]}
-        if as_of:
-            tx_args["as_of"] = as_of
-            dec_args["as_of"] = as_of
+    truncated = bool(hist_data.get("truncated"))
+    personal = ctx.privacy_mode is PrivacyMode.PERSONAL
+    if personal:
+        resolved = hist_env["as_of"]
+        tx_args: dict[str, Any] = {"view": "transactions", "as_of": resolved}
+        dec_args: dict[str, Any] = {"event_types": ["decisions"], "as_of": resolved}
         tx_env, all_txs, tx_trunc = _call_mcp_all_pages(
             call_mcp, "get_portfolio", tx_args, list_key="transactions", page_limit=200
         )
@@ -991,14 +1159,15 @@ def build_trades_view(
         )
         if dec_env.get("status") == "invalid_arguments":
             return 400, dec_env
-        truncated = tx_trunc or dec_trunc
+        truncated = truncated or tx_trunc or dec_trunc
+        # Stable sort preserves broker order when execution clocks are tied.
+        all_txs.sort(key=lambda tx: (tx["trade_date"], tx["known_at"]))
+        realized = _realized_by_symbol(all_txs)
+        _attach_forward_returns(ctx, all_txs, all_decs, parse_iso_date(resolved))
+        attribution = _attribution_summary(all_txs)
         transactions = list(reversed(all_txs))
         decisions = list(reversed(all_decs))
         ledger_status = "ready" if transactions else "empty"
-
-    buy_count = sum(1 for tx in transactions if tx.get("action") == "buy")
-    sell_count = sum(1 for tx in transactions if tx.get("action") == "sell")
-    total_fees = round(sum(float(tx.get("fees") or 0.0) for tx in transactions), 2)
 
     return 200, {
         "status": "ok",
@@ -1008,23 +1177,26 @@ def build_trades_view(
         "ledger_status": ledger_status,
         "truncated": truncated,
         "summary": {
-            "transaction_count": len(transactions) if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
-            "buy_count": buy_count if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
-            "sell_count": sell_count if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
-            "total_fees": total_fees if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
-            "decision_count": len(decisions) if ctx.privacy_mode is PrivacyMode.PERSONAL else None,
+            "transaction_count": len(transactions) if personal else None,
+            "buy_count": sum(tx["action"] == "buy" for tx in transactions) if personal else None,
+            "sell_count": sum(tx["action"] == "sell" for tx in transactions) if personal else None,
+            "total_fees": round(sum(tx.get("fees") or 0.0 for tx in transactions), 2) if personal else None,
+            "decision_count": len(decisions) if personal else None,
             "latest_nav": points[-1]["nav_index"] if points else None,
             "cumulative_return_pct": points[-1]["cumulative_return_pct"] if points else None,
             "benchmark_cumulative_return_pct": points[-1].get("benchmark_cumulative_return_pct") if points else None,
         },
         "history": points,
+        "annual_returns": _annual_returns(points),
+        "realized_by_symbol": realized,
+        "attribution_summary": attribution,
         "transactions": transactions,
         "decisions": decisions,
         "csv_schema": {
             "required": ["trade_date", "symbol", "action", "quantity", "price"],
             "optional": ["transaction_id", "known_at", "fees", "currency", "note"],
             "target_path": "./local/data/trades.csv",
-        },
+        } if personal else None,
     }
 
 
@@ -1037,7 +1209,7 @@ def build_company_view(
     engine_id: str | None = None,
     as_of: str | None = None,
     include_comparisons: bool = True,
-    bars_limit: int = 180,
+    bars_limit: int = DEFAULT_COMPANY_BARS,
     call_query: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     canonical = normalize_symbol(symbol)
@@ -1057,16 +1229,30 @@ def build_company_view(
         return 503, research_env
 
     research_data = dict(research_env.get("data") or {})
-    # Propagate portfolio currency into position dict when visible so non-USD holdings format accurately
+    # Ticker research omits the unit cost. Use the same dated portfolio snapshot
+    # as the holdings view, requesting the position only for a personal ledger.
     pos = research_data.get("position")
-    if isinstance(pos, dict) and pos.get("available") and not pos.get("currency"):
-        ov_args: dict[str, Any] = {"view": "overview", "fields": ["currency"]}
+    if isinstance(pos, dict) and pos.get("available"):
+        personal = ctx.privacy_mode is PrivacyMode.PERSONAL
+        ov_args: dict[str, Any] = {
+            "view": "overview",
+            "symbol": canonical,
+            "fields": ["currency", "positions"] if personal else ["currency"],
+        }
         if as_of:
             ov_args["as_of"] = as_of
-        ov_env = call_mcp("get_portfolio", ov_args)
-        ov_ccy = (ov_env.get("data") or {}).get("currency")
-        if isinstance(ov_ccy, str) and ov_ccy:
-            research_data["position"] = {**pos, "currency": ov_ccy}
+        overview = call_mcp("get_portfolio", ov_args).get("data") or {}
+        position = dict(pos)
+        if overview.get("currency"):
+            position["currency"] = overview["currency"]
+        if personal:
+            for holding in overview.get("positions") or []:
+                if holding["symbol"] == canonical:
+                    position["average_cost"] = _as_float(holding.get("average_cost"))
+                    break
+        else:
+            position.pop("average_cost", None)
+        research_data["position"] = position
 
     ts_args: dict[str, Any] = {"dataset": "prices", "symbols": [canonical], "interval": "1d"}
     fund_args: dict[str, Any] = {"symbols": [canonical], "period_type": "all", "periods": 8, "limit": 16}
@@ -1076,12 +1262,13 @@ def build_company_view(
         fund_args["as_of"] = as_of
         q_args["as_of"] = as_of
 
-    # Pull enough trailing bars for SMA200 + Wilder RSI convergence (exact match with default engine)
+    # Wilder smoothing carries information from the entire visible series.
+    # Apply the display limit only after computing the indicators.
     raw_bars_env = call_trailing(
         "get_time_series",
         ts_args,
         list_key="points",
-        tail_limit=max(bars_limit + 260, 420),
+        tail_limit=None,
     )
     raw_bars_data = raw_bars_env.get("data") or {}
     all_pts = raw_bars_data.get("points") or []
@@ -1091,10 +1278,11 @@ def build_company_view(
     sma200 = _rolling_sma(closes, 200)
     rsi14 = _rolling_wilder_rsi(closes, 14)
 
+    start = max(0, len(all_pts) - bars_limit)
     enriched_bars = [
-        {**pt, "sma20": sma20[i], "sma50": sma50[i], "sma200": sma200[i], "rsi14": rsi14[i]}
-        for i, pt in enumerate(all_pts)
-    ][-bars_limit:]
+        {**all_pts[i], "sma20": sma20[i], "sma50": sma50[i], "sma200": sma200[i], "rsi14": rsi14[i]}
+        for i in range(start, len(all_pts))
+    ]
 
     funds_env = call_mcp("get_fundamentals", fund_args)
     calls_q_env = call_mcp("get_earnings_call_evidence", q_args)

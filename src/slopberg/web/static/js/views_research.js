@@ -8,12 +8,14 @@ import {
   fmtMoney,
   fmtNum,
   fmtPct,
+  fmtSigned,
   labelAsset,
   labelCycle,
   pageBar,
   pick,
   renderEngineDrawer,
   renderSignalCard,
+  saveKlinePreferences,
   state,
   tr,
 } from "./core.js";
@@ -183,6 +185,105 @@ export async function renderWatchlistView(root, gen) {
   root.replaceChildren(pageBar(tr("nav_watch")), guided);
 }
 
+function renderKlineCard(bars, avgCost) {
+  const plot = el("div", { class: "oss-svg-box" });
+  const readout = el("div", { class: "k-readout" });
+  const values = {};
+  for (const [key, label] of [
+    ["date", pick("日期", "Date")], ["open", pick("开 O", "Open")], ["high", pick("高 H", "High")],
+    ["low", pick("低 L", "Low")], ["close", pick("收 C", "Close")], ["change", pick("日涨跌", "Day")],
+    ["volume", pick("成交量 Vol", "Vol")], ["sma20", "SMA20"], ["sma50", "SMA50"],
+    ["sma200", "SMA200"], ["rsi14", "RSI(14)"],
+  ]) {
+    values[key] = el("strong");
+    readout.appendChild(el("span", { "data-field": key }, `${label} `, values[key]));
+  }
+  function readBar(bar = {}, prev) {
+    const change = prev?.close > 0 && Number.isFinite(bar.close) ? (bar.close / prev.close - 1) * 100 : null;
+    values.date.textContent = bar.date || "—";
+    values.change.textContent = fmtSigned(change, 2, "%");
+    values.change.classList.toggle("up", change > 0);
+    values.change.classList.toggle("down", change < 0);
+    values.volume.textContent = fmtNum(bar.volume, 0);
+    values.rsi14.textContent = fmtNum(bar.rsi14, 1);
+    for (const key of ["open", "high", "low", "close", "sma20", "sma50", "sma200"]) {
+      values[key].textContent = fmtNum(bar[key]);
+    }
+  }
+
+  const ranges = el("div", { class: "k-range", role: "group", "aria-label": pick("显示区间", "Window") });
+  const buttons = new Map();
+  const count = el("span", { class: "caption" });
+  for (const [days, label] of [[30, "30D"], [90, "90D"], [252, "1Y"], [0, pick("全部", "All")]]) {
+    const button = el("button", {
+      type: "button",
+      onclick: () => {
+        state.klineWindow = days;
+        saveKlinePreferences();
+        draw();
+      },
+    }, label);
+    buttons.set(days, button);
+    ranges.appendChild(button);
+  }
+  const overlays = el("div", { class: "k-indicators", role: "group", "aria-label": pick("叠加指标", "Overlays") });
+  if (state.companyTab === "kline") {
+    const indicators = [
+      ["klineSma20", "SMA20", "sma20"],
+      ["klineSma50", "SMA50", "sma50"],
+      ["klineSma200", "SMA200", "sma200"],
+    ];
+    if (avgCost !== null) indicators.push(["klineShowCost", pick("持仓成本线", "Avg Cost"), "cost"]);
+    for (const [key, label, field] of indicators) {
+      const button = el("button", {
+        type: "button", "data-field": field, "aria-pressed": String(state[key]),
+        onclick: () => {
+          state[key] = !state[key];
+          button.setAttribute("aria-pressed", String(state[key]));
+          saveKlinePreferences();
+          draw();
+        },
+      }, label);
+      overlays.appendChild(button);
+    }
+  }
+  let width = 820;
+  function draw() {
+    for (const [days, button] of buttons) button.setAttribute("aria-pressed", String(state.klineWindow === days));
+    count.textContent = `${Math.min(state.klineWindow || bars.length, bars.length)}D`;
+    readBar(bars.at(-1), bars.at(-2));
+    plot.replaceChildren(svgCandlestickKline(bars, {
+      width, windowDays: state.klineWindow,
+      showSma20: state.klineSma20, showSma50: state.klineSma50, showSma200: state.klineSma200,
+      avgCost, showAvgCost: state.klineShowCost, onHoverBar: readBar,
+    }));
+  }
+  draw();
+  // Reflow the plot on small screens instead of shrinking the axis text.
+  if (typeof ResizeObserver !== "undefined") {
+    const observer = new ResizeObserver(() => {
+      if (!plot.isConnected) return observer.disconnect();
+      const next = Math.min(820, plot.clientWidth);
+      if (next && next !== width) {
+        width = next;
+        draw();
+      }
+    });
+    observer.observe(plot);
+  }
+  return el(
+    "section",
+    { class: "card card-pad kline-card", "data-guide-target": "co-kline" },
+    el("div", { class: "co-card-title" },
+      el("h2", {}, pick("日线 K 线图", "Daily K-Line"), " · ", count),
+      ranges,
+      overlays,
+    ),
+    readout,
+    plot,
+  );
+}
+
 export async function renderCompanyView(root, gen, symbolFromRoute = null, callQuery = "") {
   if (symbolFromRoute) {
     const nextSym = symbolFromRoute.toUpperCase();
@@ -206,7 +307,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
     return;
   }
 
-  const qs = new URLSearchParams({ include_comparisons: String(state.includeCompare), bars_limit: "140" });
+  const qs = new URLSearchParams({ include_comparisons: String(state.includeCompare), bars_limit: "260" });
   if (state.selectedEngine) qs.set("engine_id", state.selectedEngine);
   if (callQuery) qs.set("call_query", callQuery);
   const { ok, data: doc } = await fetchJson(`/api/terminal/company/${encodeURIComponent(sym)}?${qs.toString()}`);
@@ -332,23 +433,9 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
 
     // Tab body
     if (state.companyTab === "overview" || state.companyTab === "kline") {
-      wrap.appendChild(
-        el(
-          "section",
-          { class: "card card-pad", "data-guide-target": "co-kline" },
-          el(
-            "div",
-            { class: "co-card-title" },
-            el("h2", {}, pick("交互式日线 K 线与均线结构（SMA20 / SMA50 / SMA200）", "Daily OHLCV K-Line & Moving Averages")),
-            el(
-              "span",
-              { class: "caption" },
-              `SMA20 ${fmtNum(ind.sma20, 2)} · SMA50 ${fmtNum(ind.sma50, 2)} · SMA200 ${fmtNum(ind.sma200, 2)} · RSI(14) ${fmtNum(ind.rsi14, 1)}`,
-            ),
-          ),
-          el("div", { class: "oss-svg-box" }, svgCandlestickKline(bars)),
-        ),
-      );
+      const avgCost = doc.privacy_mode === "personal" && Number.isFinite(pos.average_cost) && pos.average_cost > 0
+        ? pos.average_cost : null;
+      wrap.appendChild(renderKlineCard(bars, avgCost));
     }
 
     if (state.companyTab === "overview") {
@@ -569,8 +656,8 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null, callQ
           target: "co-kline",
           titleZh: "观察日线 K 线与 SMA20/50/200 均线排列",
           titleEn: "Inspect OHLCV candlesticks and SMA20/50/200",
-          lookZh: "K 线图叠加 20/50/200 日均线与成交量柱；上方实时读出均线位置与与默认引擎同口径的 Wilder RSI(14)。",
-          lookEn: "Candlesticks overlay 20/50/200-day moving averages and volume; indicators match the default engine's Wilder RSI(14).",
+          lookZh: "切换显示区间和均线。悬停、轻触或用方向键选择交易日，上方会显示当日价格、涨跌幅、成交量及 Wilder RSI(14)。",
+          lookEn: "Choose a window and moving averages. Hover, tap or use the arrow keys to inspect daily prices, change, volume and Wilder RSI(14).",
           readZh: `SMA20 ${fmtNum(ind.sma20, 2)} · SMA50 ${fmtNum(ind.sma50, 2)} · SMA200 ${fmtNum(ind.sma200, 2)}。`,
           readEn: `SMA20 ${fmtNum(ind.sma20, 2)} · SMA50 ${fmtNum(ind.sma50, 2)} · SMA200 ${fmtNum(ind.sma200, 2)}.`,
           whyZh: "200 日均线决定长期趋势方向，Wilder RSI(14) 帮助识别短期超买（≥70）或超卖（≤30）区间。",

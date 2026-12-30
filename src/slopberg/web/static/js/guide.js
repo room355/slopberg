@@ -127,6 +127,15 @@ export function wrapWithGuide(
   let hasSaved = Boolean(saved.hasSaved);
   let highlightedEl = null;
 
+  // A manual tab click or browser history change can move the tour off its target.
+  // Follow the new tab without navigating again or reopening a closed guide.
+  if (open && activeTab && steps[idx].tab && steps[idx].tab !== activeTab) {
+    const firstOnTab = steps.findIndex(step => step.tab === activeTab);
+    if (firstOnTab >= 0) idx = firstOnTab;
+    else open = false;
+    writeProgress(storageKey, { step: idx, open, folded, hasSaved });
+  }
+
   const pad2 = (n) => String(n).padStart(2, "0");
 
   function clearHighlight() {

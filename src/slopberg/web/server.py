@@ -19,6 +19,7 @@ from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import MCP_SCHEMA_VERSION, TOOL_SPECS, McpContext, call_tool
 
 from .terminal_data import (
+    DEFAULT_COMPANY_BARS,
     build_company_view,
     build_liquidity_view,
     build_live_view,
@@ -183,11 +184,11 @@ class WebApp:
         base_args: dict[str, Any],
         *,
         list_key: str,
-        tail_limit: int,
+        tail_limit: int | None,
         page_limit: int = 500,
         max_pages: int = 1000,
     ) -> dict[str, Any]:
-        """Page through an MCP time-series/history tool and retain the latest `tail_limit` items."""
+        """Retain the latest items, or all visible pages when tail_limit is None."""
         args = {**base_args, "limit": page_limit}
         env = self._call_mcp(tool_name, args)
         if env.get("status") not in ("ok", "partial") or not isinstance(env.get("data"), dict):
@@ -203,7 +204,9 @@ class WebApp:
             cursor = next_env.get("next_cursor")
             pages += 1
         truncated = bool(cursor)
-        trailing = collected[-tail_limit:] if tail_limit > 0 else []
+        trailing = collected
+        if tail_limit is not None:
+            trailing = collected[-tail_limit:] if tail_limit > 0 else []
         merged_data = {
             **env["data"],
             list_key: trailing,
@@ -545,7 +548,7 @@ class WebApp:
                 engine_id=_first(query, "engine_id"),
                 as_of=_first(query, "as_of"),
                 include_comparisons=_parse_bool(query, "include_comparisons", True),
-                bars_limit=_parse_int(query, "bars_limit", 180, minimum=20, maximum=400),
+                bars_limit=_parse_int(query, "bars_limit", DEFAULT_COMPANY_BARS, minimum=20, maximum=400),
                 call_query=_first(query, "call_query"),
             )
             return self._json_response(code, payload)

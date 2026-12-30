@@ -2894,9 +2894,47 @@ dialog>header h2 {
 }
 .oss-svg-box svg {
   display:block;
-  width:100%;
   height:auto;
 }
+.oss-svg-box svg:not(.annual-returns) { width:100%; }
+/* Keep labels readable on long histories. The chart sets its width per year. */
+.oss-svg-box .annual-returns { min-width:100%;max-height:300px; }
+.kline-card .k-range {
+  border:1px solid var(--frame);
+  font:13px var(--num);
+  color:var(--muted);
+}
+.kline-card .k-range button { min-width:44px; }
+.kline-card .k-range button[aria-pressed="true"] {
+  background:var(--action);
+  color:var(--paper);
+  font-weight:700;
+}
+.kline-card .k-indicators { padding:0; }
+.kline-card .k-indicators button { min-height:32px; }
+.kline-card [data-field="sma20"] { --ma-color:var(--amber); }
+.kline-card [data-field="sma50"] { --ma-color:#38bdf8; }
+.kline-card [data-field="sma200"] { --ma-color:#c084fc; }
+.kline-card [data-field="cost"] { --ma-color:var(--amber-bright); }
+.kline-card .k-indicators [data-field="cost"][aria-pressed="true"]::before { border-top-style:dashed; }
+.kline-card .k-readout {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(82px,1fr));
+  gap:6px 10px;
+  background:var(--paper);
+  border-block:1px solid var(--line);
+  padding:8px 10px;
+  margin-bottom:6px;
+}
+.kline-card .k-readout strong {
+  display:block;
+  font:600 13px/1.5 var(--num);
+  color:var(--ma-color,var(--ink));
+}
+.kline-card .k-readout .up { color:#00d97e; }
+.kline-card .k-readout .down { color:#ff6b6b; }
+.kline-hit { cursor:crosshair; touch-action:pan-y pinch-zoom; }
+.kline-hit:focus-visible { outline:2px solid var(--action); }
 .oss-code {
   background:#000;
   border:1px solid var(--frame);
@@ -3131,4 +3169,26 @@ dialog>header h2 {
   align-items:center;
   gap:8px;
   flex-wrap:wrap;
+}
+
+.trades-page { min-width:0; }
+.trades-page .trade-review-head h2 { margin:0; }
+.trades-page .trade-review-help { margin:0;padding-top:0;line-height:1.5; }
+.trade-attribution small { display:block;margin-top:4px;color:var(--muted);font-size:12px; }
+.trade-attribution small span { display:inline;white-space:nowrap;font-family:var(--num); }
+.trade-attribution small .pnl-pos { color:#00d97e; }
+.trade-attribution small .pnl-neg { color:#ff6b6b; }
+.trades-page .trade-setup { padding:12px var(--inset); }
+.trade-setup summary { color:var(--amber-bright);font-weight:600; }
+.trade-setup .caption { margin:12px 0; }
+.trades-page .review-table th { text-align:left; }
+.trades-page .review-table th.trade-number { text-align:right; }
+.trades-page .trade-review-scroll { scroll-padding-right:10px; }
+.trades-page .trade-note { min-width:14ch; }
+.trades-page .oss-svg-box svg:not(.annual-returns) { min-width:500px; }
+@container (max-width:620px) {
+  .trades-page .review-table tbody tr { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .trades-page .review-table tbody tr>td { grid-column:auto; }
+  .trades-page .review-table tbody tr>td.trade-note { grid-column:1/-1; }
+  .trades-page .review-table tbody th { grid-column:1/-1;color:var(--amber-bright); }
 }

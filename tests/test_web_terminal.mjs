@@ -1,6 +1,7 @@
 // Exercise real terminal views and event handlers without a browser dependency.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { svgAnnualReturnsChart, svgCandlestickKline, svgDualLineChart } from "../src/slopberg/web/static/js/charts.js";
 import { MCP_PROMPTS, state } from "../src/slopberg/web/static/js/core.js";
 import { renderLiquidityView, renderLiveView, renderMacroView } from "../src/slopberg/web/static/js/views_market.js";
 import { renderCompanyView } from "../src/slopberg/web/static/js/views_research.js";
@@ -45,10 +46,35 @@ globalThis.document = Object.assign(new Element("document"), {
 });
 globalThis.window = new EventTarget();
 const root = new Element("main");
-let payload;
-globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+let payload, requestUrl;
+globalThis.fetch = async url => {
+  requestUrl = url;
+  return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+};
 
 state.locale = "en";
+const annualChart = svgAnnualReturnsChart([
+  { year: 2024, portfolio_return_pct: 12, benchmark_return_pct: 5 },
+  { year: 2025, portfolio_return_pct: -6, benchmark_return_pct: null },
+  { year: 2026, portfolio_return_pct: 0, benchmark_return_pct: -2 },
+]);
+assert.match(annualChart.textContent, /Portfolio.*SPY/);
+assert.match(annualChart.textContent, /\+12\.0%.*\+5\.0%.*-6\.0%.*—.*0\.0%.*-2\.0%/);
+const annualBars = annualChart.querySelectorAll("rect");
+assert.deepEqual(annualBars.map(bar => bar.getAttribute("fill")), ["#00d97e", "#38bdf8", "#ff6b6b", "#ffb000", "#38bdf8"]);
+const baseline = Number(annualChart.querySelector("line").getAttribute("y1"));
+assert.equal(Number(annualBars[0].getAttribute("y")) + Number(annualBars[0].getAttribute("height")), baseline);
+assert.equal(Number(annualBars[2].getAttribute("y")), baseline);
+assert.ok(Number(annualBars[2].getAttribute("height")) > 0);
+assert.doesNotMatch(svgAnnualReturnsChart([]).textContent, /NaN|Infinity/);
+
+// A gap in benchmark coverage must also be a gap on the NAV plot.
+const nav = svgDualLineChart(
+  [0, 5, null, null, -8, -2].map((spy, i) => ({ spy, portfolio: i, date: String(2020 + i) })),
+  { keyA: "portfolio", keyB: "spy", dateKey: "date" },
+);
+assert.deepEqual(nav.querySelectorAll("polyline").map(line => line.getAttribute("points").split(" ").length), [6, 2, 2]);
+
 const position = { symbol: "AAA", quantity: 1.2345, average_cost: 20, cost_basis: 24.69 };
 for (const mode of ["personal", "analytics"]) {
   payload = { privacy_mode: mode, overview: { currency: "EUR", positions: [position] } };
@@ -137,6 +163,122 @@ await renderCompanyView(root, state.renderGeneration, "AAA");
 root.querySelector("[data-guide-start]").click();
 checkSpotlight("co-calls");
 
+const bars = Array.from({ length: 260 }, (_, i) => ({
+  date: new Date(Date.UTC(2025, 0, 1 + i)).toISOString().slice(0, 10),
+  open: i + 99, high: i + 102, low: i + 97, close: i + 100, volume: 10000 + i,
+  sma20: i + 90, sma50: i + 80, sma200: i + 60, rsi14: 55.5,
+}));
+const legacyChart = svgCandlestickKline(bars);
+assert.ok(legacyChart.textContent.includes(bars.at(-140).date));
+assert.equal(legacyChart.querySelectorAll("polyline").length, 3);
+const phoneChart = svgCandlestickKline(bars, { width: 320, windowDays: 0 });
+assert.equal(phoneChart.getAttribute("viewBox"), "0 0 320 310");
+assert.equal(phoneChart.querySelector('[role="slider"]').getAttribute("aria-valuemax"), "260");
+assert.ok(phoneChart.textContent.includes(bars[0].date) && phoneChart.textContent.includes(bars.at(-1).date));
+assert.ok(!phoneChart.textContent.includes(bars[130].date));
+const shortChart = svgCandlestickKline(bars, {
+  windowDays: 30, showSma50: false, avgCost: 1234, showAvgCost: true,
+});
+assert.ok(shortChart.textContent.includes(bars.at(-30).date));
+assert.equal(shortChart.querySelectorAll("polyline").length, 2);
+assert.match(shortChart.textContent, /Avg 1234\.00/);
+const costLine = shortChart.querySelector('[stroke="#ffd166"]');
+assert.ok(costLine.getAttribute("stroke-dasharray"));
+assert.ok(Number(costLine.getAttribute("y1")) > 0);
+
+function moveAcross(chart, type, fraction) {
+  const hit = chart.querySelector('[role="slider"]');
+  hit.getBoundingClientRect = () => ({ left: 44, width: 380 });
+  const clientX = 44 + fraction * 380;
+  const coords = type === "touchmove" ? { touches: [{ clientX }] } : { clientX };
+  hit.dispatchEvent(Object.assign(new Event(type), coords));
+}
+
+let hovered;
+const interactive = svgCandlestickKline(bars, {
+  windowDays: 30,
+  onHoverBar: (bar, prev) => { hovered = [bar, prev]; },
+});
+const guides = interactive.querySelector('[visibility="hidden"]');
+assert.ok(guides);
+moveAcross(interactive, "pointermove", 0);
+assert.equal(guides.getAttribute("visibility"), "visible");
+assert.deepEqual(hovered, [bars.at(-30), bars.at(-31)]);
+const [vertical, horizontal] = guides.querySelectorAll("line");
+const dot = guides.querySelector("circle");
+assert.equal(dot.getAttribute("cx"), vertical.getAttribute("x1"));
+assert.equal(dot.getAttribute("cy"), horizontal.getAttribute("y1"));
+assert.ok(guides.querySelector("rect"));
+moveAcross(interactive, "touchmove", 0.5);
+assert.deepEqual(hovered, [bars.at(-15), bars.at(-16)]);
+moveAcross(interactive, "click", 1);
+assert.deepEqual(hovered, [bars.at(-1), bars.at(-2)]);
+const chartSlider = interactive.querySelector('[role="slider"]');
+chartSlider.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowLeft" }));
+assert.deepEqual(hovered, [bars.at(-2), bars.at(-3)]);
+chartSlider.dispatchEvent(new Event("mouseleave"));
+assert.equal(guides.getAttribute("visibility"), "hidden");
+assert.deepEqual(hovered, [bars.at(-1), bars.at(-2)]);
+chartSlider.dispatchEvent(new Event("focus"));
+assert.equal(guides.getAttribute("visibility"), "visible");
+chartSlider.dispatchEvent(Object.assign(new Event("keydown"), { key: "Home" }));
+assert.deepEqual(hovered, [bars.at(-30), bars.at(-31)]);
+chartSlider.dispatchEvent(new Event("blur"));
+assert.equal(guides.getAttribute("visibility"), "hidden");
+
+state.companyTab = "overview";
+const klinePrefs = new Map();
+window.localStorage = { setItem: (key, value) => klinePrefs.set(key, value) };
+payload = { symbol: "AAA", privacy_mode: "personal", kline: { bars }, research: { position } };
+await renderCompanyView(root, state.renderGeneration, "AAA");
+assert.match(requestUrl, /bars_limit=260/);
+assert.ok(!root.querySelectorAll("button").some(b => b.textContent === "SMA20"));
+assert.match(root.querySelector(".k-readout").textContent, /Close 359\.00.*Vol 10,259.*RSI\(14\) 55\.5/);
+click(root, "30D");
+moveAcross(root, "mousemove", 0);
+const readout = root.querySelector(".k-readout");
+assert.ok(readout.textContent.includes(bars.at(-30).date));
+assert.match(readout.textContent, /Open 329\.00.*High 332\.00.*Low 327\.00.*Close 330\.00.*\+0\.30%.*Vol 10,230/);
+assert.match(readout.textContent, /SMA20 320\.00.*SMA50 310\.00.*SMA200 290\.00/);
+root.querySelector('[role="slider"]').dispatchEvent(new Event("mouseleave"));
+assert.ok(readout.textContent.includes(bars.at(-1).date));
+
+root.querySelectorAll("a").find(link => link.textContent === "K-Line & Tech").click();
+const klineCard = root.querySelector('[data-guide-target="co-kline"]');
+for (const [label, days] of [["30D", 30], ["90D", 90], ["1Y", 252], ["All", 260]]) {
+  click(klineCard, label);
+  const control = klineCard.querySelectorAll("button").find(b => b.textContent === label);
+  assert.equal(control.getAttribute("aria-pressed"), "true");
+  assert.equal(klineCard.querySelector('[role="slider"]').getAttribute("aria-valuemax"), String(days));
+  assert.ok(klineCard.querySelector("svg").textContent.includes(bars.at(-days).date));
+}
+moveAcross(klineCard, "mousemove", 0);
+assert.match(klineCard.querySelector(".k-readout").textContent, /Day —/);
+for (const [i, label] of ["SMA20", "SMA50", "SMA200"].entries()) {
+  click(klineCard, label);
+  const toggle = klineCard.querySelectorAll("button").find(b => b.textContent === label);
+  assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(klineCard.querySelectorAll("polyline").length, 2 - i);
+}
+assert.match(klineCard.querySelector("svg").textContent, /Avg 20\.00/);
+const lowCost = klineCard.querySelector('[stroke="#ffd166"]');
+const chartHeight = Number(klineCard.querySelector("svg").getAttribute("viewBox").split(" ").at(-1));
+assert.ok(Number(lowCost.getAttribute("y1")) < chartHeight);
+click(klineCard, "Avg Cost");
+assert.doesNotMatch(klineCard.querySelector("svg").textContent, /Avg/);
+assert.deepEqual(JSON.parse(klinePrefs.get("slopberg.kline")), {
+  klineWindow: 0, klineSma20: false, klineSma50: false, klineSma200: false, klineShowCost: false,
+});
+click(klineCard, "Avg Cost");
+assert.match(klineCard.querySelector("svg").textContent, /Avg 20\.00/);
+delete window.localStorage;
+for (const [mode, cost] of [["research", 20], ["analytics", 20], ["personal", 0], ["personal", -1], ["personal", "20"]]) {
+  payload.privacy_mode = mode;
+  payload.research.position = { ...position, average_cost: cost };
+  await renderCompanyView(root, state.renderGeneration, "AAA");
+  assert.doesNotMatch(root.querySelector('[data-guide-target="co-kline"]').textContent, /Avg/);
+}
+
 const elements = new Map();
 function byId(id) {
   if (!elements.has(id)) elements.set(id, new Element("div"));
@@ -160,12 +302,26 @@ for (const alias of ["get_earnings_calls", "list_signal_engines"]) {
   assert.ok(MCP_PROMPTS[alias].length >= 2 && MCP_PROMPTS[alias].every(p => p.zh && p.en));
 }
 window.location = { hash: "#live" };
+// Restore only known display settings on boot, including the zero-valued All window.
+state.klineWindow = 140;
+state.klineSma20 = true;
+state.klineSma50 = true;
+window.localStorage = {
+  getItem: key => key === "slopberg.kline" ? JSON.stringify({
+    klineWindow: 0, klineSma20: false, klineSma50: "false", tradesTab: "records",
+  }) : null,
+};
 globalThis.fetch = async url => {
   const data = url === "/api/mcp/tools" ? { tools: names.map(name => ({ name })) } : {};
   return { ok: true, status: 200, text: async () => JSON.stringify(data) };
 };
 await import("../src/slopberg/web/static/app.js");
 await new Promise(resolve => setImmediate(resolve));
+assert.equal(state.klineWindow, 0);
+assert.equal(state.klineSma20, false);
+assert.equal(state.klineSma50, true);
+assert.equal(state.tradesTab, "pnl");
+delete window.localStorage;
 const copies = [];
 Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: text => copies.push(text) } } });
 for (const locale of ["zh-CN", "en"]) {
@@ -195,3 +351,186 @@ const denied = body.querySelectorAll(".mcp-prompt")[1];
 denied.querySelector("button").click();
 await new Promise(resolve => setImmediate(resolve));
 assert.match(denied.textContent, /Select and copy/);
+
+// Exercise ledger deep links, tab clicks and guide navigation through the app router.
+const ledger = byId("view-root");
+window.history = {
+  pushState(_, __, hash) { window.location.hash = hash; },
+  replaceState(_, __, hash) { window.location.hash = hash; },
+};
+globalThis.fetch = async url => {
+  assert.equal(url, "/api/terminal/trades");
+  return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+};
+async function openLedger(hash) {
+  window.location.hash = hash;
+  window.dispatchEvent(new Event("hashchange"));
+  await new Promise(resolve => setImmediate(resolve));
+}
+function checkLedgerTab(tab) {
+  assert.equal(state.tradesTab, tab);
+  const active = ledger.querySelector(".trade-tabs").querySelectorAll('[aria-current="page"]');
+  assert.deepEqual(active.map(link => link.getAttribute("href")), [`#trades/${tab}`]);
+}
+
+payload = { privacy_mode: "personal" };
+await openLedger("#trades");
+checkLedgerTab("pnl");
+for (const tab of ["records", "decisions", "pnl"]) {
+  await openLedger(`#trades/${tab}`);
+  checkLedgerTab(tab);
+}
+ledger.querySelector('[href="#trades/records"]').click();
+checkLedgerTab("records");
+assert.equal(window.location.hash, "#trades/records");
+await openLedger("#trades");
+checkLedgerTab("pnl");
+
+payload = {
+  privacy_mode: "personal", ledger_status: "ready",
+  summary: { cumulative_return_pct: 4.5, benchmark_cumulative_return_pct: 6, transaction_count: 26, buy_count: 25, sell_count: 1, decision_count: 2 },
+  history: [
+    { as_of: "2024-12-31", cumulative_return_pct: 10, benchmark_cumulative_return_pct: null },
+    { as_of: "2025-01-02", cumulative_return_pct: 4.5, benchmark_cumulative_return_pct: 6 },
+  ],
+  annual_returns: [
+    { year: 2024, portfolio_return_pct: 10, benchmark_return_pct: null, excess_pct: null, trading_days: 1 },
+    { year: 2025, portfolio_return_pct: -5, benchmark_return_pct: null, excess_pct: null, trading_days: 1 },
+  ],
+  realized_by_symbol: [{
+    symbol: "ALPHA", buy_count: 1, sell_count: 1, buy_qty: 3, sell_qty: 2, remaining_qty: 1,
+    realized_cost: 100, realized_proceeds: 112, realized_pnl: 12, realized_pnl_pct: 12, total_fees: 1, status: "open",
+  }],
+};
+await openLedger("#trades/pnl");
+assert.equal(ledger.querySelectorAll(".oss-kpi").length, 4);
+assert.equal(ledger.querySelectorAll(".oss-svg-box").length, 2);
+const [annualTable, realizedTable] = ledger.querySelectorAll("table");
+assert.match(annualTable.textContent, /2024.*\+10\.00%.*—.*2025.*-5\.00%/);
+assert.match(realizedTable.textContent, /ALPHA.*\+12\.00%/);
+assert.equal(realizedTable.querySelector("a").getAttribute("href"), "#company/ALPHA");
+payload.privacy_mode = "analytics";
+await openLedger("#trades/pnl");
+assert.equal(ledger.querySelectorAll("table").length, 1);
+assert.doesNotMatch(ledger.textContent, /ALPHA|25\/1/);
+assert.match(ledger.textContent, /personal/);
+payload.privacy_mode = "personal";
+
+payload.decisions = [
+  { as_of: "2024-04-02", symbol: "ALPHA", side: "trim", engine_id: "trend", decision: "plan", note: "Reduce position",
+    forward: { d5_pct: 7, d20_pct: -4, d20_excess_pct: -3, d60_pct: null } },
+  { as_of: "2024-04-01", symbol: "BETA", side: "buy", engine_id: "value", decision: "watch", note: "Value idea",
+    forward: { d5_pct: -2, d20_pct: 6, d20_excess_pct: 1, d60_pct: 15 } },
+];
+await openLedger("#trades/decisions");
+assert.equal(ledger.querySelector("tbody").children.length, 2);
+assert.match(ledger.querySelector("thead").textContent, /DateSymbolSideEngineDecision\+5D\+20D\+60DNote/);
+click(ledger, "Trim");
+assert.equal(ledger.querySelector("tbody").children.length, 1);
+assert.match(ledger.querySelector("tbody").textContent, /ALPHA.*trend.*plan.*\+7\.00%.*-4\.00%.*—.*Reduce position/);
+assert.equal(ledger.querySelector("tbody").querySelector("a").getAttribute("href"), "#company/ALPHA");
+click(ledger, "Buy");
+assert.match(ledger.querySelector("tbody").textContent, /BETA.*\+15\.00%/);
+assert.doesNotMatch(ledger.querySelector("tbody").textContent, /ALPHA/);
+click(ledger, "All");
+assert.equal(ledger.querySelector("tbody").children.length, 2);
+
+payload.transactions = Array.from({ length: 26 }, (_, index) => ({
+  trade_date: `2024-01-${String(26 - index).padStart(2, "0")}`,
+  symbol: index === 25 ? "BETA" : "ALPHA", action: index ? "buy" : "sell", quantity: 1,
+  price: 50, currency: "USD", fees: 0.25, note: index ? "Entry" : "Take profit",
+  forward: { d5_pct: index < 13 ? 7 : -2, d5_excess_pct: index < 13 ? 5 : -3,
+    d20_pct: index === 25 ? 9 : null, d20_excess_pct: index === 25 ? 7 : null, d60_pct: null, d60_excess_pct: null },
+}));
+payload.attribution_summary = {
+  d5: { sample_count: 26, win_rate_pct: 50, avg_excess_pct: 1 },
+  d20: { sample_count: 1, win_rate_pct: 100, avg_excess_pct: 7 },
+  d60: { sample_count: 0, win_rate_pct: null, avg_excess_pct: null },
+};
+await openLedger("#trades/records");
+const attribution = ledger.querySelector('[data-guide-target="tr-attribution"]');
+assert.match(attribution.textContent, /\+5D.*50\.00%.*\+1\.00%.*\+20D.*100\.00%.*\+7\.00%.*\+60D.*—/);
+assert.match(ledger.querySelector("tbody").textContent, /\+7\.00%.*vs SPY \+5\.00%.*Take profit/);
+assert.equal(ledger.querySelector("tbody").children.length, 25);
+const pager = ledger.querySelector(".trade-pagination");
+assert.match(pager.textContent, /1 \/ 2/);
+click(pager, "Next");
+assert.equal(ledger.querySelector("tbody").children.length, 1);
+assert.match(ledger.querySelector("tbody").textContent, /BETA.*\+9\.00%.*vs SPY \+7\.00%/);
+assert.match(pager.textContent, /2 \/ 2/);
+click(pager, "Previous");
+assert.equal(ledger.querySelector("tbody").children.length, 25);
+click(pager, "Next");
+const search = ledger.querySelector('[type="search"]');
+function searchLedger(value) {
+  search.value = value;
+  search.dispatchEvent(new Event("input"));
+  assert.equal(ledger.querySelector('[type="search"]'), search);
+}
+searchLedger(" PROFIT ");
+assert.match(ledger.querySelector("tbody").textContent, /Take profit/);
+assert.match(pager.textContent, /1 \/ 1/);
+click(ledger, "Buy");
+assert.match(ledger.textContent, /No matching records/);
+searchLedger("beTa");
+assert.equal(ledger.querySelector("tbody").children.length, 1);
+assert.match(ledger.querySelector("tbody").textContent, /BETA/);
+searchLedger("");
+assert.equal(ledger.querySelector("tbody").children.length, 25);
+click(ledger, "Sell");
+assert.equal(ledger.querySelector("tbody").children.length, 1);
+click(ledger, "All");
+assert.match(pager.textContent, /1 \/ 2/);
+assert.match(ledger.querySelector("details").textContent, /trades\.csv/);
+assert.equal(ledger.querySelector("details").getAttribute("open"), null);
+payload.privacy_mode = "analytics";
+for (const tab of ["records", "decisions"]) {
+  await openLedger(`#trades/${tab}`);
+  assert.ok(!ledger.querySelector("table"));
+  assert.doesNotMatch(ledger.textContent, /ALPHA|BETA|profit|idea|50\.00%/);
+  assert.match(ledger.textContent, /personal/);
+}
+payload.privacy_mode = "personal";
+await openLedger("#trades/records");
+function checkLedgerStep(tab, target) {
+  checkLedgerTab(tab);
+  assert.equal(window.location.hash, `#trades/${tab}`);
+  assert.equal(ledger.querySelector("[data-guide-card]").hidden, false);
+  const markers = ledger.querySelectorAll(".lg-highlight");
+  assert.equal(markers.length, 1);
+  assert.equal(markers[0].getAttribute("data-guide-target"), target);
+}
+click(ledger, "Guide");
+checkLedgerStep("pnl", "tr-kpi");
+click(ledger, "Next →");
+checkLedgerStep("decisions", "tr-decisions");
+click(ledger, "Next →");
+checkLedgerStep("records", "tr-attribution");
+click(ledger, "← Back");
+checkLedgerStep("decisions", "tr-decisions");
+ledger.querySelector('[href="#trades/records"]').click();
+checkLedgerStep("records", "tr-attribution");
+click(ledger, "Next →");
+checkLedgerStep("records", "tr-ledger");
+click(ledger, "Next →");
+checkLedgerStep("records", "tr-csv");
+click(ledger, "Done");
+assert.equal(ledger.querySelector("[data-guide-card]").hidden, true);
+
+payload = {
+  privacy_mode: "personal", truncated: true,
+  transactions: [{ trade_date: "2025-04-02", symbol: "ABCD", action: "dividend", quantity: 1, price: 0, fees: 0 }],
+};
+await openLedger("#trades/records");
+assert.match(ledger.textContent, /Incomplete data/);
+assert.match(ledger.querySelector("tbody").textContent, /Dividend/);
+assert.doesNotMatch(ledger.querySelector("tbody").textContent, /Sell/);
+delete payload.privacy_mode;
+await openLedger("#trades/records");
+assert.doesNotMatch(ledger.textContent, /ABCD/);
+await openLedger("#trades/invalid");
+checkLedgerTab("pnl");
+payload = { privacy_mode: "research", status: "permission_denied" };
+await openLedger("#trades/decisions");
+assert.equal(state.tradesTab, "decisions");
+assert.ok(!ledger.querySelector(".trade-tabs"));

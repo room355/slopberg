@@ -18,7 +18,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from slopberg.core.config import SlopbergConfig
-from slopberg.core.pit import Bar, MarketRiskSnapshot, close_cutoff
+from slopberg.core.pit import Bar, DecisionEvent, MarketRiskSnapshot, PortfolioHistoryPoint, TransactionRecord, close_cutoff
 from slopberg.core.privacy import PrivacyMode
 from slopberg.mcp import TOOL_SPECS, McpContext
 from slopberg.providers.demo import DemoProvider
@@ -35,6 +35,196 @@ class TestWebTerminal(unittest.TestCase):
         cfg = SlopbergConfig(privacy_mode=privacy)
         ctx = McpContext.build(config=cfg, provider=DemoProvider(), registry=EngineRegistry.discover())
         return WebApp(ctx)
+
+    def test_trades_annual_returns_compound_visible_history_and_require_benchmark_endpoints(self) -> None:
+        class HistoryProvider(DemoProvider):
+            def get_portfolio_history(self, **kwargs):
+                rows = [
+                    ("2020-01-02", 10, 0), ("2020-12-30", -10, 20), ("2020-12-31", 0, None),
+                    ("2021-01-04", -25, 15), ("2021-12-31", 20, 8),
+                    ("2022-12-30", 10, None), ("2023-12-29", 0, 35),
+                    ("2024-12-31", 5, -100), ("2025-12-31", 0, 10), ("2026-01-02", 50, 50),
+                ]
+                return tuple(
+                    PortfolioHistoryPoint(
+                        date.fromisoformat(day), close_cutoff(day), 100, daily, 0, "SPY",
+                        benchmark_cumulative_return_pct=spy, drawdown_pct=0, total_value=2500,
+                    )
+                    for day, daily, spy in reversed(rows)
+                )
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(privacy_mode=PrivacyMode.ANALYTICS),
+            provider=HistoryProvider(), registry=EngineRegistry.discover(),
+        ))
+        status, _, body = app.dispatch("GET", "/api/terminal/trades?as_of=2025-12-31")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        self.assertTrue(all(pt["total_value"] is None for pt in doc["history"]))
+        annual = doc["annual_returns"]
+        self.assertEqual([r["year"] for r in annual], list(range(2020, 2026)))
+        self.assertEqual(annual[0], {
+            "year": 2020, "trading_days": 3, "portfolio_return_pct": -1,
+            "benchmark_return_pct": 20, "excess_pct": -21,
+        })
+        self.assertEqual(annual[1], {
+            "year": 2021, "trading_days": 2, "portfolio_return_pct": -10,
+            "benchmark_return_pct": -10, "excess_pct": 0,
+        })
+        for i in (2, 3, 5):
+            self.assertIsNone(annual[i]["benchmark_return_pct"])
+            self.assertIsNone(annual[i]["excess_pct"])
+        self.assertEqual(annual[4]["benchmark_return_pct"], -100)
+
+    def test_trades_realized_fifo_fees_partial_sales_zero_basis_and_oversell(self) -> None:
+        first, second = date(2025, 1, 2), date(2025, 1, 3)
+
+        def fill(tx_id, symbol, day, action, quantity, price, fees=0):
+            return TransactionRecord(tx_id, symbol, day, close_cutoff(day), action, quantity, price, fees)
+
+        class FillsProvider(DemoProvider):
+            def get_portfolio_history(self, **kwargs):
+                return ()
+
+            def get_transactions(self, **kwargs):
+                return (
+                    fill("sale-1", "AAA", second, "sell", 2, 115, 2),
+                    # Ties follow broker order, even with out-of-order identifiers.
+                    fill("z", "AAA", first, "buy", 3, 100, 3),
+                    fill("a", "AAA", first, "buy", 2, 120, 4),
+                    fill("sale-2", "AAA", second, "sell", 2, 130, 3),
+                    fill("b1", "BBB", first, "buy", 2, 100),
+                    fill("b2", "BBB", second, "sell", 2, 45, 2),
+                    fill("c1", "CCC", first, "buy", 1, 0),
+                    fill("c2", "CCC", second, "sell", 1, 25),
+                    fill("d1", "DDD", first, "buy", 0.1, 10),
+                    fill("d2", "DDD", first, "buy", 0.2, 10),
+                    fill("d3", "DDD", second, "sell", 0.3, 10),
+                    fill("e1", "EEE", first, "buy", 1, 10),
+                    fill("e2", "EEE", second, "sell", 3, 15, 3),
+                    fill("future", "AAA", date(2025, 1, 6), "sell", 1, 500),
+                )
+
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL),
+            provider=FillsProvider(), registry=EngineRegistry.discover(),
+        ))
+        status, _, body = app.dispatch("GET", "/api/terminal/trades?as_of=2025-01-03")
+        self.assertEqual(status, 200)
+        rows = json.loads(body)["realized_by_symbol"]
+        self.assertEqual([r["symbol"] for r in rows], ["BBB", "AAA", "CCC", "EEE", "DDD"])
+        loss, partial, zero_basis, oversell, dust = rows
+        self.assertEqual(partial, {
+            "symbol": "AAA", "buy_count": 2, "sell_count": 2, "buy_qty": 5, "sell_qty": 4,
+            "remaining_qty": 1, "total_fees": 12, "status": "open", "realized_cost": 425,
+            "realized_proceeds": 485, "realized_pnl": 60, "realized_pnl_pct": 14.117647,
+        })
+        self.assertEqual((loss["realized_pnl"], loss["realized_pnl_pct"], loss["status"]), (-112, -56, "closed"))
+        self.assertEqual(zero_basis["realized_pnl"], 25)
+        self.assertIsNone(zero_basis["realized_pnl_pct"])
+        self.assertEqual((oversell["realized_proceeds"], oversell["remaining_qty"]), (14, 0))
+        self.assertEqual((dust["remaining_qty"], dust["status"]), (0, "closed"))
+
+    def test_trades_forward_attribution_uses_visible_sessions_and_matched_spy_dates(self) -> None:
+        sunday = date(2025, 1, 5)
+        days = [sunday + timedelta(days=i) for i in range(1, 90) if i % 7 in range(1, 6)]
+        lookups = []
+
+        class AttributionProvider(DemoProvider):
+            missing_spy = False
+
+            def get_portfolio_history(self, **kwargs):
+                return ()
+
+            def get_transactions(self, **kwargs):
+                return (
+                    TransactionRecord("entry", "AAA", sunday, close_cutoff(sunday), "buy", 1, 80),
+                    TransactionRecord("fallback", "AAA", sunday, close_cutoff(sunday), "buy", 1, 0),
+                    TransactionRecord("exit", "AAA", sunday, close_cutoff(sunday), "sell", 1, 100),
+                    TransactionRecord("late", "AAA", days[56], close_cutoff(days[56]), "buy", 1, 100),
+                )
+
+            def get_decisions(self, **kwargs):
+                return (
+                    DecisionEvent("t", "trim", "AAA", "trim", sunday, close_cutoff(sunday), "watch", "ma-trend-v1"),
+                    DecisionEvent("b", "buy", "ALT", "buy", sunday, close_cutoff(sunday), "plan", "ma-trend-v1"),
+                )
+
+            def get_bars(self, symbol, **kwargs):
+                # Include future sessions and a delayed publication to challenge both PIT gates.
+                lookups.append(symbol)
+                prices = {
+                    "AAA": {5: 90, 20: 120, 60: 70},
+                    "ALT": {5: 110, 20: 120, 60: 130},
+                    "SPY": {5: 95, 20: 110, 60: 80},
+                }
+                bars = []
+                for i, day in enumerate(days):
+                    if self.missing_spy and symbol == "SPY" and i == 20:
+                        continue
+                    price = prices[symbol].get(i, 100)
+                    known_at = close_cutoff(days[21]) if symbol == "ALT" and i == 20 else close_cutoff(day)
+                    bars.append(Bar(day, price, price, price, price, 100, close_cutoff(day), known_at=known_at))
+                return tuple(bars)
+
+        provider = AttributionProvider()
+        app = WebApp(McpContext.build(
+            config=SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL),
+            provider=provider, registry=EngineRegistry.discover(),
+        ))
+
+        def snapshot(index):
+            lookups.clear()
+            status, _, body = app.dispatch("GET", f"/api/terminal/trades?as_of={days[index]}")
+            self.assertEqual(status, 200)
+            doc = json.loads(body)
+            fills = {tx["transaction_id"]: tx["forward"] for tx in doc["transactions"]}
+            decisions = {d["side"]: d["forward"] for d in doc["decisions"]}
+            self.assertCountEqual(lookups, ["AAA", "ALT", "SPY"])
+            return fills, decisions, doc["attribution_summary"]
+
+        early, early_decisions, early_summary = snapshot(4)
+        self.assertNotIn("late", early)
+        for observed in [*early.values(), *early_decisions.values()]:
+            self.assertTrue(all(v is None for v in observed.values()))
+        self.assertEqual(early_summary["d5"], {
+            "sample_count": 0, "win_rate_pct": None, "avg_return_pct": None,
+            "avg_excess_pct": None, "beat_spy_rate_pct": None,
+        })
+        short, journal, summary = snapshot(5)
+        self.assertEqual(short["fallback"]["d5_pct"], -10)
+        self.assertEqual(short["entry"]["d5_pct"], 12.5)
+        self.assertEqual(short["exit"]["d5_pct"], 10)
+        self.assertIsNone(short["entry"]["d20_pct"])
+        self.assertIsNone(journal["trim"]["d20_pct"])
+        self.assertEqual(summary["d5"], {
+            "sample_count": 3, "win_rate_pct": 66.666667, "avg_return_pct": 4.166667,
+            "avg_excess_pct": 5.833333, "beat_spy_rate_pct": 66.666667,
+        })
+        medium, journal, _ = snapshot(20)
+        self.assertEqual(medium["entry"]["d20_excess_pct"], 40)
+        self.assertIsNone(medium["exit"]["d60_pct"])
+        self.assertEqual(journal["trim"]["d20_excess_pct"], -10)
+        self.assertIsNone(journal["buy"]["d20_pct"])
+        self.assertIsNone(journal["trim"]["d60_pct"])
+        long, journal, summary = snapshot(60)
+        self.assertEqual(long["exit"], {
+            "d5_pct": 10, "d5_excess_pct": 5, "d20_pct": -20, "d20_excess_pct": -10,
+            "d60_pct": 30, "d60_excess_pct": 10,
+        })
+        self.assertTrue(all(v is None for v in long["late"].values()))
+        self.assertEqual(journal["trim"], {"d5_pct": 10, "d20_pct": -20, "d60_pct": 30, "d20_excess_pct": -10})
+        self.assertEqual(journal["buy"]["d60_pct"], 30)
+        self.assertEqual(summary["d60"]["sample_count"], 3)
+        self.assertAlmostEqual(summary["d60"]["win_rate_pct"], 100 / 3, places=5)
+        self.assertAlmostEqual(summary["d60"]["beat_spy_rate_pct"], 200 / 3, places=5)
+        provider.missing_spy = True
+        fills, journal, summary = snapshot(60)
+        self.assertEqual(fills["exit"]["d20_pct"], -20)
+        self.assertIsNone(fills["exit"]["d20_excess_pct"])
+        self.assertIsNone(journal["trim"]["d20_excess_pct"])
+        self.assertIsNone(summary["d20"]["avg_excess_pct"])
+        self.assertIsNone(summary["d20"]["beat_spy_rate_pct"])
 
     def test_static_assets_security_headers_and_path_traversal_blocked(self) -> None:
         app = self._make_app()
@@ -242,7 +432,14 @@ class TestWebTerminal(unittest.TestCase):
         tr_a = json.loads(b_tr_a)
         self.assertEqual(tr_a["ledger_status"], "redacted_analytics")
         self.assertEqual(tr_a["transactions"], [])
-        self.assertIsNone(tr_a["summary"]["transaction_count"])
+        self.assertEqual(tr_a["decisions"], [])
+        self.assertEqual(tr_a["realized_by_symbol"], [])
+        self.assertIsNone(tr_a["attribution_summary"])
+        self.assertIsNone(tr_a.get("csv_schema"))
+        self.assertGreater(len(tr_a["history"]), 500)
+        self.assertEqual(sum(row["trading_days"] for row in tr_a["annual_returns"]), len(tr_a["history"]))
+        for field in ("transaction_count", "buy_count", "sell_count", "total_fees", "decision_count"):
+            self.assertIsNone(tr_a["summary"][field])
 
         # Personal mode exposes full portfolio & ledger + invalid engine_id/as_of return 400
         app_p = self._make_app(PrivacyMode.PERSONAL)
@@ -260,6 +457,8 @@ class TestWebTerminal(unittest.TestCase):
         tr_p = json.loads(b_tr_p)
         self.assertEqual(tr_p["ledger_status"], "ready")
         self.assertGreater(len(tr_p["transactions"]), 0)
+        self.assertIn("trade_date", tr_p["csv_schema"]["required"])
+        self.assertEqual(tr_p["annual_returns"], tr_a["annual_returns"])
 
         st_tr_bad, _, _ = app_p.dispatch("GET", "/api/terminal/trades?as_of=not-a-date")
         self.assertEqual(st_tr_bad, 400)
@@ -393,14 +592,18 @@ class TestWebTerminal(unittest.TestCase):
             "course" + "_review",
             "三" + "灯",
             "Talk" + "Jun",
-            "plan" + "_433",
+            "three" + "-lamp",
+            "4" + "33",
             "holding-risk" + "-score",
+            "inner" + "HTML",
+            *(f"C{i:02d}" for i in range(3, 11)),
         )
         for path in STATIC_DIR.rglob("*"):
             if path.is_file() and path.suffix.lower() in (".html", ".css", ".js", ".webmanifest"):
                 text = path.read_text(encoding="utf-8")
                 for term in forbidden:
                     self.assertNotIn(term, text, f"Forbidden term found in {path}")
+                self.assertNotRegex(text, r"\bE" + r"P\b|\bstyle\s*=", str(path))
 
     def test_codex_review_regressions_privacy_pit_numerics_and_pagination(self) -> None:
         # 1 & 2 & 7: Symlink escape blocked, 1e309 rejected, malformed calendar safe, PIT cutoffs enforced
@@ -843,6 +1046,64 @@ class TestWebTerminal(unittest.TestCase):
                     self.assertIsNone(doc["summary"])
                     self.assertEqual(len(doc[key]), 1)
                     self.assertLessEqual(row.items(), doc[key][0].items())
+
+    def test_terminal_company_trailing_bars_and_indicator_warmup(self) -> None:
+        app = self._make_app()
+        day = date(2026, 8, 31)
+        endpoint = f"/api/terminal/company/MSFT?as_of={day}"
+        prices = app.ctx.provider.get_bars("MSFT", as_of=day, cutoff_instant=close_cutoff(day))
+        for query, count in (("", 260), ("&bars_limit=400", 400), ("&bars_limit=20", 20)):
+            with self.subTest(query=query):
+                status, _, body = app.dispatch("GET", endpoint + query)
+                self.assertEqual(status, 200)
+                bars = json.loads(body)["kline"]["bars"]
+                self.assertEqual([row["date"] for row in bars], [b.date.isoformat() for b in prices[-count:]])
+                # The first displayed bar must already include the earlier warm-up sessions.
+                closes = [bar.close for bar in prices[:len(prices) - count + 1]]
+                for window in (20, 50, 200):
+                    self.assertAlmostEqual(bars[0][f"sma{window}"], sum(closes[-window:]) / window, places=4)
+                self.assertEqual(bars[0]["rsi14"], wilder_rsi(closes))
+
+        for limit in ("0", "19", "401", "30.5", "invalid"):
+            with self.subTest(limit=limit):
+                status, _, body = app.dispatch("GET", f"{endpoint}&bars_limit={limit}")
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(body)["reason_code"], "INVALID_QUERY")
+
+    def test_terminal_company_rsi_retains_history_across_price_pages(self) -> None:
+        # A single gain followed by flat closes keeps Wilder RSI at 100. A
+        # sliding warm-up that discards the gain would incorrectly give 50.
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            days = [date(2023, 1, 2) + timedelta(days=i) for i in range(1000)]
+            prices = []
+            for day in days:
+                if day.weekday() < 5:
+                    price = 100 if not prices else 101
+                    prices.append(Bar(day, price, price, price, price, 100, close_cutoff(day)))
+            save_bars_json(data_dir / "prices" / "AAA.json", prices)
+            app = WebApp(McpContext.build(
+                config=SlopbergConfig(), provider=LocalCompositeProvider(data_dir=data_dir),
+                registry=EngineRegistry.discover(),
+            ))
+            status, _, body = app.dispatch("GET", f"/api/terminal/company/AAA?as_of={days[-1]}&bars_limit=400")
+            self.assertEqual(status, 200)
+            chart = json.loads(body)["kline"]
+            self.assertEqual(chart["bars"][0]["rsi14"], 100)
+            self.assertEqual(chart["latest_indicators"]["rsi14"], 100)
+
+    def test_terminal_company_cost_only_for_personal_holdings(self) -> None:
+        for mode in PrivacyMode:
+            with self.subTest(mode=mode):
+                app = self._make_app(mode)
+                status, _, body = app.dispatch("GET", "/api/terminal/company/MSFT?as_of=2026-08-31")
+                self.assertEqual(status, 200)
+                position = json.loads(body)["research"]["position"]
+                if mode is PrivacyMode.PERSONAL:
+                    self.assertEqual(position["average_cost"], 375.0)
+                    self.assertEqual(position["currency"], "USD")
+                else:
+                    self.assertIsNone(position.get("average_cost"))
 
     def test_http_request_handler_wire_framing(self) -> None:
         app = self._make_app(PrivacyMode.RESEARCH)
