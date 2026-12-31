@@ -2533,21 +2533,39 @@ def build_market_risk_view(
     portfolio_context: dict[str, Any] | None = None
     if ctx.privacy_mode is not PrivacyMode.RESEARCH:
         try:
-            pf_snap_env = call_mcp("get_portfolio", {"view": "snapshot", **clock})
-            pf_hist_env = call_trailing("get_portfolio", {"view": "history", **clock}, list_key="points", tail_limit=260)
-            pf_snap = pf_snap_env.get("data") if pf_snap_env.get("status") == "ok" else None
+            pf_args: dict[str, Any] = {"as_of": clock["as_of"]}
+            if cutoff_instant:
+                pf_args["cutoff_instant"] = cutoff_instant
+            pf_ov_env = call_mcp("get_portfolio", {"view": "overview", **pf_args})
+            pf_hist_env = call_trailing("get_portfolio", {"view": "history", **pf_args}, list_key="points", tail_limit=260)
+            pf_ov = pf_ov_env.get("data") if pf_ov_env.get("status") == "ok" else None
             pf_pts = (pf_hist_env.get("data") or {}).get("points") or [] if pf_hist_env.get("status") == "ok" else []
-            if pf_snap or pf_pts:
-                rm_pf = _compute_portfolio_risk_metrics(pf_pts) if len(pf_pts) >= 20 else {}
+            if pf_ov or pf_pts:
+                rm_pf = (
+                    _compute_portfolio_risk_metrics(
+                        pf_pts,
+                        rf_annual=0.0,
+                        rf_label="",
+                        rf_label_en="",
+                        rf_source="none",
+                    )
+                    if len(pf_pts) >= 20
+                    else {}
+                )
                 beta_d = _as_float(rm_pf.get("beta_vs_benchmark"))
                 w1_pct = next((h["pct"] for h in expected_moves if h["horizon"] == "1w"), None)
-                cls_weights = (pf_snap or {}).get("asset_class_weights") or {}
+                cls_weights = (pf_ov or {}).get("asset_class_weights") or {}
                 eq_w = _as_float(cls_weights.get("equity")) or 0.0
                 etf_w = _as_float(cls_weights.get("etf")) or 0.0
-                bond_w = _as_float(cls_weights.get("fixed_income")) or _as_float(cls_weights.get("bond")) or 0.0
+                bond_w = (
+                    _as_float(cls_weights.get("fixed_income"))
+                    or _as_float(cls_weights.get("bond"))
+                    or _as_float(cls_weights.get("treasury"))
+                    or 0.0
+                )
                 portfolio_context = {
                     "available": beta_d is not None or bool(cls_weights),
-                    "as_of": (pf_snap or {}).get("as_of") or resolved_day.isoformat(),
+                    "as_of": pf_ov_env.get("as_of") or resolved_day.isoformat(),
                     "beta_daily": beta_d,
                     "weekly_move_pct": round(abs(beta_d * w1_pct), 2) if (beta_d is not None and w1_pct is not None) else None,
                     "equity_weight": round(eq_w + etf_w, 4) if cls_weights else None,

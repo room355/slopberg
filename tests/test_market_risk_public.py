@@ -248,6 +248,25 @@ class TestMarketAnalytics(unittest.TestCase):
         self.assertTrue(linkages["usdjpy"]["yen_surge_flag"])
         self.assertTrue(linkages["gld_dfii10"]["same_direction_flag"])
 
+    def test_portfolio_context_populated_in_analytics_and_redacted_in_research(self) -> None:
+        from slopberg.providers import create_provider
+
+        for mode, expect_present in ((PrivacyMode.RESEARCH, False), (PrivacyMode.ANALYTICS, True), (PrivacyMode.PERSONAL, True)):
+            cfg = SlopbergConfig(privacy_mode=mode)
+            ctx = McpContext.build(config=cfg, provider=create_provider("demo"), registry=EngineRegistry.discover())
+            app = WebApp(ctx)
+            st, _, raw = app.dispatch("GET", "/api/terminal/market-risk")
+            self.assertEqual(st, 200)
+            payload = json.loads(raw)
+            pf = payload.get("portfolio_context")
+            if expect_present:
+                self.assertIsNotNone(pf)
+                assert pf is not None
+                self.assertTrue(pf["available"])
+                self.assertIsNotNone(pf["beta_daily"])
+            else:
+                self.assertIsNone(pf)
+
 
 class TestYearlyDailyCurvesFifo(unittest.TestCase):
     def test_personal_includes_mtm_and_analytics_redacts_money(self) -> None:

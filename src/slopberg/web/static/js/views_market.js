@@ -478,7 +478,7 @@ function systematicTriggersSection(sys, trend, gammaDir) {
     el(
       "header",
       {},
-      el("h2", {}, pick("大盘趋势与系统化交易触发位", "Index Trend & Systematic Triggers")),
+      el("h2", {}, pick("系统化交易触发位", "Systematic Trading Triggers")),
       el("span", { class: "oss-pill" }, `${trend.symbol || "SPY"} · ${pick(trend.regime_label, trend.regime_label_en || trend.regime_label) || "—"}`),
       gammaChip ? el("span", { class: "mr-usd-chip" }, gammaChip) : null,
       crossProj ? el("span", { class: "mr-usd-chip" }, pick(crossProj.label_zh, crossProj.label_en)) : null,
@@ -739,7 +739,12 @@ export async function renderMarketRiskView(root, gen) {
       el(
         "div",
         { class: "mr-metrics" },
-        el("div", { class: "mr-primary" }, el("span", {}, "VIX / VIX3M (R)"), el("strong", {}, ratioDisplay), el("b", {}, ` · ${pick(vix.regime, vix.regime_en || vix.regime) || ""}`)),
+        el(
+          "div",
+          { class: "mr-primary" },
+          el("span", {}, "VIX / VIX3M (R)"),
+          el("div", {}, el("strong", {}, ratioDisplay), el("b", {}, ` · ${pick(vix.regime, vix.regime_en || vix.regime) || ""}`)),
+        ),
         el("div", {}, el("span", {}, "VIX"), el("strong", {}, fmtNum(vix.vix, 2))),
         el("div", {}, el("span", {}, "VIX3M"), el("strong", {}, fmtNum(vix.vix3m, 2))),
       ),
@@ -818,14 +823,14 @@ export async function renderMarketRiskView(root, gen) {
           { class: breadth.spx_above_sma50_pct != null ? "mr-tone-calm" : "mr-tone-muted" },
           el("h3", {}, "SPX > SMA50 / SMA200"),
           el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.spx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.spx_above_sma200_pct, 1)}%`),
-          svgBreadthGauge(breadth.spx_above_sma50_pct),
+          breadth.spx_above_sma50_pct != null ? svgBreadthGauge(breadth.spx_above_sma50_pct) : null,
         ),
         el(
           "article",
           { class: breadth.ndx_above_sma50_pct != null ? "mr-tone-calm" : "mr-tone-muted" },
           el("h3", {}, "NDX > SMA50 / SMA200"),
           el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.ndx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.ndx_above_sma200_pct, 1)}%`),
-          svgBreadthGauge(breadth.ndx_above_sma50_pct),
+          breadth.ndx_above_sma50_pct != null ? svgBreadthGauge(breadth.ndx_above_sma50_pct) : null,
         ),
         el(
           "article",
