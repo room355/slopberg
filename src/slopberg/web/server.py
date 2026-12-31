@@ -28,6 +28,7 @@ from .terminal_data import (
     build_onboarding_view,
     build_portfolio_view,
     build_trades_view,
+    build_watchlist_view,
 )
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
@@ -517,6 +518,18 @@ class WebApp:
             )
 
         # Rich 8-panel terminal routes (read-only, strictly PIT and privacy-enforced)
+        if path == "/api/terminal/watchlist":
+            code, payload = build_watchlist_view(
+                self._ctx,
+                self._call_mcp,
+                engine_id=_first(query, "engine_id"),
+                side=_first(query, "side") or "all",
+                actionable_only=_parse_bool(query, "actionable_only", False),
+                include_comparisons=_parse_bool(query, "include_comparisons", True),
+                as_of=_first(query, "as_of"),
+            )
+            return self._json_response(code, payload)
+
         if path == "/api/terminal/portfolio":
             code, payload = build_portfolio_view(
                 self._ctx,

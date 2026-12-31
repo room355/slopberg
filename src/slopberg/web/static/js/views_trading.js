@@ -3,6 +3,7 @@ import {
   svgAllocationDonut,
   svgAnnualReturnsChart,
   svgDualLineChart,
+  svgSingleYearCurve,
   svgValuationRangeBar,
 } from "./charts.js";
 import {
@@ -212,8 +213,25 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     ),
   );
 
-  // Authentic Beta + Allocation Donut two-column grid
+  // Authentic Beta + Allocation Donut two-column grid (default per-holding breakdown like personal Slopberg)
   const acEntries = Object.entries(ov.asset_class_weights || {}).sort((a, b) => b[1] - a[1]);
+  const holdingSource = [...positions]
+    .filter((p) => Number.isFinite(p.weight) && p.weight > 0)
+    .sort((a, b) => b.weight - a.weight);
+  const buildHoldingEntries = () => {
+    if (holdingSource.length <= 12) {
+      return holdingSource.map((p) => [p.symbol, p.weight]);
+    }
+    const top = holdingSource.slice(0, 11).map((p) => [p.symbol, p.weight]);
+    const restWt = holdingSource.slice(11).reduce((s, p) => s + p.weight, 0);
+    if (restWt > 0) top.push([pick("其他", "Other"), restWt]);
+    return top;
+  };
+  const holdingEntries = buildHoldingEntries();
+  const canSplitHoldings = holdingEntries.length > 0;
+  let allocMode = canSplitHoldings ? (state.portfolioAllocMode || "holding") : "asset_class";
+  let activeSeg = -1;
+
   const betaCard = el(
     "section",
     { class: "card beta-card" },
@@ -234,35 +252,102 @@ export async function renderPortfolioView(root, gen, activeTab = "overview") {
     betaAsymmetry(rm.upside_beta, rm.downside_beta),
   );
 
-  const allocCard = el(
-    "section",
-    { class: "card allocation-card" },
-    el("h2", {}, pick("资产大类配置", "Asset-Class Allocation")),
-    el(
-      "div",
-      { class: "allocation-layout" },
-      svgAllocationDonut(acEntries, `${positions.length}`, pick("持仓标的", "Positions")),
+  const allocCard = el("section", { class: "card allocation-card" });
+  const drawAlloc = () => {
+    const isHolding = allocMode === "holding" && canSplitHoldings;
+    const entries = isHolding
+      ? holdingEntries
+      : acEntries.map(([code, wt]) => [labelAsset(code), wt]);
+    const activeEntry = activeSeg >= 0 && activeSeg < entries.length ? entries[activeSeg] : null;
+    const centerMain = activeEntry ? fmtPct(activeEntry[1], false, 1) : `${positions.length || entries.length}`;
+    const centerSub = activeEntry
+      ? activeEntry[0]
+      : isHolding
+        ? pick("持仓标的", "Positions")
+        : pick("资产大类", "Asset Classes");
+
+    const toggleSegment = (idx) => {
+      activeSeg = activeSeg === idx ? -1 : idx;
+      drawAlloc();
+    };
+
+    const modeSwitcher = canSplitHoldings
+      ? el(
+          "div",
+          { class: "alloc-mode-tabs", role: "group", "aria-label": pick("配置维度", "Allocation Mode") },
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-small",
+              "aria-pressed": String(isHolding),
+              onclick: () => {
+                allocMode = "holding";
+                state.portfolioAllocMode = "holding";
+                activeSeg = -1;
+                drawAlloc();
+              },
+            },
+            pick("按标的", "By Holding"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-small",
+              "aria-pressed": String(!isHolding),
+              onclick: () => {
+                allocMode = "asset_class";
+                state.portfolioAllocMode = "asset_class";
+                activeSeg = -1;
+                drawAlloc();
+              },
+            },
+            pick("按大类", "By Class"),
+          ),
+        )
+      : null;
+
+    allocCard.replaceChildren(
       el(
         "div",
-        { class: "allocation-legend" },
-        ...acEntries.map(([code, wt], idx) => {
-          const color = allocationColor(idx);
-          const swatch = svgEl(
-            "svg",
-            { width: 10, height: 10, viewBox: "0 0 10 10", "aria-hidden": "true" },
-            svgEl("rect", { width: 10, height: 10, rx: 2, fill: color }),
-          );
-          return el(
-            "div",
-            { class: "allocation-key" },
-            el("span", { class: "allocation-swatch" }, swatch),
-            el("span", {}, labelAsset(code)),
-            el("b", {}, fmtPct(wt, false, 1)),
-          );
-        }),
+        { class: "alloc-head" },
+        el("h2", {}, isHolding ? pick("持仓标的权重分布", "Holding Allocation") : pick("资产大类配置", "Asset-Class Allocation")),
+        modeSwitcher,
       ),
-    ),
-  );
+      el(
+        "div",
+        { class: "allocation-layout" },
+        svgAllocationDonut(entries, centerMain, centerSub, { activeIndex: activeSeg, onSelect: toggleSegment }),
+        el(
+          "div",
+          { class: "allocation-legend" },
+          ...entries.map(([label, wt], idx) => {
+            const color = allocationColor(idx);
+            const swatch = svgEl(
+              "svg",
+              { width: 10, height: 10, viewBox: "0 0 10 10", "aria-hidden": "true" },
+              svgEl("rect", { width: 10, height: 10, rx: 2, fill: color }),
+            );
+            return el(
+              "button",
+              {
+                type: "button",
+                class: "allocation-key",
+                "data-segment": String(idx),
+                "aria-pressed": String(activeSeg === idx),
+                onclick: () => toggleSegment(idx),
+              },
+              el("span", { class: "allocation-swatch" }, swatch),
+              el("span", {}, label),
+              el("b", {}, fmtPct(wt, false, 1)),
+            );
+          }),
+        ),
+      ),
+    );
+  };
+  drawAlloc();
   page.appendChild(el("div", { class: "portfolio-grid", "data-guide-target": "pf-beta-alloc" }, betaCard, allocCard));
 
   // NAV vs SPY cumulative return chart
@@ -552,6 +637,112 @@ function reviewTable(columns, rows, emptyText) {
   );
 }
 
+function renderSingleYearPnlCard(doc, personal) {
+  const curves = doc.yearly_curves || {};
+  const years = Object.keys(curves).sort();
+  if (!years.length) return null;
+  let activeYear = state.tradesPnlYear && curves[state.tradesPnlYear] ? state.tradesPnlYear : years[years.length - 1];
+  let metric = personal && state.tradesPnlMetric === "ytd_realized_pnl" ? "ytd_realized_pnl" : "ytd_return_pct";
+  let comparePrior = state.tradesPnlComparePrior !== false;
+
+  const section = el("section", { class: "card cost-summary-card", "data-guide-target": "tr-yearly-daily" });
+  const draw = () => {
+    const curRows = curves[activeYear] || [];
+    const priorYear = String(Number(activeYear) - 1);
+    const priorRows = curves[priorYear] || [];
+    const hasPrior = priorRows.length >= 2;
+    const isMoney = metric === "ytd_realized_pnl";
+    const latest = curRows.length ? curRows[curRows.length - 1] : null;
+    const latestVal = latest?.[metric];
+    const metricButtons = [
+      ["ytd_return_pct", pick("年度收益率 (TWR)", "YTD Return (TWR)")],
+      ...(personal ? [["ytd_realized_pnl", pick("YTD 已实现盈亏", "YTD Realized P&L")]] : []),
+    ];
+
+    section.replaceChildren(
+      el(
+        "div",
+        { class: "cost-summary-head" },
+        el("h2", {}, pick("单年逐日曲线（含去年同期叠加）", "Single-Year Daily Curve (vs Prior Year)")),
+        el(
+          "span",
+          {},
+          latestVal == null
+            ? "—"
+            : isMoney
+              ? `${activeYear}: ${fmtMoney(latestVal, "USD")}`
+              : `${activeYear}: ${fmtSigned(latestVal, 2, "%")}`,
+        ),
+      ),
+      el(
+        "div",
+        { class: "trade-filters" },
+        ...years.map((yr) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-small",
+              "aria-pressed": String(yr === activeYear),
+              onclick: () => {
+                activeYear = yr;
+                state.tradesPnlYear = yr;
+                draw();
+              },
+            },
+            yr,
+          ),
+        ),
+        ...metricButtons.map(([key, label]) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-small",
+              "aria-pressed": String(metric === key),
+              onclick: () => {
+                metric = key;
+                state.tradesPnlMetric = key;
+                draw();
+              },
+            },
+            label,
+          ),
+        ),
+        hasPrior
+          ? el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-small",
+                "aria-pressed": String(comparePrior),
+                onclick: () => {
+                  comparePrior = !comparePrior;
+                  state.tradesPnlComparePrior = comparePrior;
+                  draw();
+                },
+              },
+              pick(`叠加 ${priorYear}`, `Overlay ${priorYear}`),
+            )
+          : null,
+      ),
+      el(
+        "div",
+        { class: "portfolio-research" },
+        svgSingleYearCurve(curRows, priorRows, {
+          valueKey: metric,
+          unit: isMoney ? "$" : "%",
+          showPrior: comparePrior && hasPrior,
+          yearLabel: activeYear,
+          priorLabel: priorYear,
+        }),
+      ),
+    );
+  };
+  draw();
+  return section;
+}
+
 function renderTradePnl(doc, personal) {
   const summary = doc.summary || {};
   const history = doc.history || [];
@@ -583,6 +774,7 @@ function renderTradePnl(doc, personal) {
         keyA: "cumulative_return_pct", keyB: "benchmark_cumulative_return_pct", dateKey: "as_of", unit: "%",
       })),
     ),
+    renderSingleYearPnlCard(doc, personal),
     el("section", { class: "trade-review", "data-guide-target": "tr-annual" },
       el("div", { class: "trade-review-head" }, el("h2", {}, pick("年度时间加权收益 vs SPY", "Annual Return vs SPY"))),
       annual.length > 0 && el("div", { class: "portfolio-research oss-svg-box" }, svgAnnualReturnsChart(annual)),

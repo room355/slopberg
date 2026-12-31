@@ -1872,6 +1872,38 @@ class TestWebTerminal(unittest.TestCase):
         body = raw.split("\r\n\r\n", 1)[1]
         self.assertEqual(json.loads(body)["provider_id"], "demo")
 
+    def test_batch1_watchlist_and_trades_yearly_curves_privacy(self) -> None:
+        cfg_pub = SlopbergConfig(privacy_mode=PrivacyMode.ANALYTICS)
+        ctx_pub = McpContext.build(config=cfg_pub, provider=DemoProvider(), registry=EngineRegistry.discover())
+        app_pub = WebApp(ctx_pub)
+
+        code_w, _, raw_w = app_pub.dispatch("GET", "/api/terminal/watchlist")
+        doc_w = json.loads(raw_w.decode("utf-8"))
+        self.assertEqual(code_w, 200)
+        self.assertEqual(doc_w["status"], "ok")
+        self.assertTrue(doc_w["items"])
+        first = doc_w["items"][0]
+        self.assertIn("latest_close", first)
+        self.assertIn("signal_state", first)
+        self.assertNotIn("market_value", first)
+
+        code_t, _, raw_t = app_pub.dispatch("GET", "/api/terminal/trades")
+        doc_t = json.loads(raw_t.decode("utf-8"))
+        self.assertEqual(code_t, 200)
+        self.assertTrue(doc_t["yearly_curves"])
+        sample_day = next(iter(doc_t["yearly_curves"].values()))[0]
+        self.assertIn("ytd_return_pct", sample_day)
+        self.assertNotIn("ytd_realized_pnl", sample_day)
+
+        cfg_per = SlopbergConfig(privacy_mode=PrivacyMode.PERSONAL)
+        ctx_per = McpContext.build(config=cfg_per, provider=DemoProvider(), registry=EngineRegistry.discover())
+        app_per = WebApp(ctx_per)
+        code_tp, _, raw_tp = app_per.dispatch("GET", "/api/terminal/trades")
+        doc_tp = json.loads(raw_tp.decode("utf-8"))
+        self.assertEqual(code_tp, 200)
+        sample_p = next(iter(doc_tp["yearly_curves"].values()))[0]
+        self.assertIn("ytd_realized_pnl", sample_p)
+
     def test_live_loopback_http_server_smoke(self) -> None:
         cfg = SlopbergConfig(privacy_mode=PrivacyMode.RESEARCH)
         ctx = McpContext.build(config=cfg, provider=DemoProvider(), registry=EngineRegistry.discover())

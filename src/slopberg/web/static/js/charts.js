@@ -562,36 +562,136 @@ export function svgAreaLineChart(points, { valueKey = "value", dateKey = "date",
 
 /**
  * Pure SVG allocation donut ring (zero inline conic-gradient needed).
+ * Supports optional interactive segment highlighting (`activeIndex`, `onSelect`).
  */
-export function svgAllocationDonut(entries, centerMain, centerSub) {
-  const svg = svgEl("svg", { viewBox: "0 0 180 180", width: 180, height: 180 });
+export function svgAllocationDonut(entries, centerMain, centerSub, { activeIndex = -1, onSelect } = {}) {
+  const svg = svgEl("svg", { viewBox: "0 0 180 180", width: 180, height: 180, role: "img", "aria-label": `${centerMain} ${centerSub}` });
   const r = 64;
   const C = 2 * Math.PI * r;
   let offset = 0;
 
   svg.appendChild(svgEl("circle", { cx: 90, cy: 90, r, fill: "none", stroke: "#181a20", "stroke-width": 22 }));
-  entries.forEach(([, weight], idx) => {
+  entries.forEach(([label, weight], idx) => {
     const frac = Math.max(0, Math.min(1, Number(weight) || 0));
     if (frac <= 0) return;
     const len = frac * C;
-    svg.appendChild(
-      svgEl("circle", {
-        cx: 90,
-        cy: 90,
-        r,
-        fill: "none",
-        stroke: PALETTE[idx % PALETTE.length],
-        "stroke-width": 22,
-        "stroke-dasharray": `${len.toFixed(2)} ${(C - len).toFixed(2)}`,
-        "stroke-dashoffset": (-offset).toFixed(2),
-        transform: "rotate(-90 90 90)",
-      }),
-    );
+    const isActive = activeIndex === idx;
+    const dimmed = activeIndex >= 0 && !isActive;
+    const attrs = {
+      cx: 90,
+      cy: 90,
+      r,
+      fill: "none",
+      stroke: PALETTE[idx % PALETTE.length],
+      "stroke-width": isActive ? 26 : 22,
+      "stroke-dasharray": `${len.toFixed(2)} ${(C - len).toFixed(2)}`,
+      "stroke-dashoffset": (-offset).toFixed(2),
+      opacity: dimmed ? "0.28" : "1",
+      transform: "rotate(-90 90 90)",
+      "data-segment": String(idx),
+    };
+    if (onSelect) {
+      attrs.onclick = () => onSelect(idx);
+    }
+    const seg = svgEl("circle", attrs, svgEl("title", {}, `${label}: ${(frac * 100).toFixed(1)}%`));
+    svg.appendChild(seg);
     offset += len;
   });
 
-  svg.appendChild(svgEl("text", { x: 90, y: 88, "text-anchor": "middle", fill: "#ffd166", "font-size": 22, "font-weight": "700", "font-family": "monospace" }, centerMain));
+  svg.appendChild(svgEl("text", { x: 90, y: 88, "text-anchor": "middle", fill: "#ffd166", "font-size": centerMain.length > 6 ? 16 : 22, "font-weight": "700", "font-family": "monospace" }, centerMain));
   svg.appendChild(svgEl("text", { x: 90, y: 106, "text-anchor": "middle", fill: "#a69e8e", "font-size": 11 }, centerSub));
+  return svg;
+}
+
+/**
+ * Single-year daily P&L / TWR curve with calendar-day-aligned prior-year overlay.
+ * Mirrors personal Slopberg's pnl-chart.js in pure CSP-safe SVG.
+ */
+export function svgSingleYearCurve(
+  currentRows,
+  priorRows,
+  { valueKey = "ytd_return_pct", unit = "%", showPrior = true, yearLabel = "", priorLabel = "" } = {},
+) {
+  const W = 760;
+  const H = 220;
+  const padL = 62;
+  const padR = 16;
+  const padT = 26;
+  const padB = 26;
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": pick(`${yearLabel} 单年逐日曲线`, `${yearLabel} Daily Curve`),
+  });
+  const rows = (currentRows || []).filter((r) => Number.isFinite(r?.[valueKey]));
+  if (rows.length < 2) {
+    svg.appendChild(svgEl("text", { x: 24, y: H / 2, fill: "#a69e8e", "font-size": 12 }, pick("该年度样本不足（需至少 2 个交易日）", "Insufficient sessions for this year")));
+    return svg;
+  }
+
+  // Align prior-year observations by calendar month-day (MM-DD) without look-ahead
+  const prior = showPrior && Array.isArray(priorRows) && priorRows.length ? priorRows : [];
+  let pIdx = 0;
+  const alignedPrior = rows.map((row) => {
+    const mmdd = row.mmdd || String(row.date || "").slice(5);
+    while (pIdx < prior.length && (prior[pIdx].mmdd || String(prior[pIdx].date || "").slice(5)) <= mmdd) {
+      pIdx++;
+    }
+    const matched = pIdx > 0 ? prior[pIdx - 1] : null;
+    return matched && Number.isFinite(matched[valueKey]) ? matched[valueKey] : null;
+  });
+
+  const vals = [0, ...rows.map((r) => r[valueKey]), ...alignedPrior.filter(Number.isFinite)];
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = maxV - minV || 1;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const xAt = (i) => padL + (i / (rows.length - 1)) * plotW;
+  const yAt = (v) => padT + (1 - (v - minV) / span) * plotH;
+  const fmtTick = (v) => (unit === "%" ? `${v.toFixed(1)}%` : `${v >= 0 ? "+" : ""}${Math.round(v).toLocaleString()}`);
+
+  // Legend
+  svg.appendChild(svgEl("text", { x: padL, y: 15, fill: "#ffb000", "font-size": 11, "font-family": "monospace" }, `━ ${yearLabel || pick("当年", "Current")}`));
+  if (alignedPrior.some(Number.isFinite)) {
+    svg.appendChild(svgEl("text", { x: padL + 110, y: 15, fill: "#38bdf8", "font-size": 11, "font-family": "monospace" }, `┄ ${priorLabel || pick("去年同期", "Prior Year")}`));
+  }
+
+  for (const frac of [0, 0.5, 1]) {
+    const v = minV + span * frac;
+    const y = yAt(v);
+    svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: y, y2: y, stroke: "#25231c", "stroke-dasharray": "3 3" }));
+    svg.appendChild(svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, fmtTick(v)));
+  }
+
+  const zeroY = yAt(0);
+  svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: zeroY, y2: zeroY, stroke: "#6c6558" }));
+
+  // Prior year overlay (dashed blue)
+  const priorPts = [];
+  alignedPrior.forEach((v, i) => {
+    if (Number.isFinite(v)) priorPts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+  });
+  if (priorPts.length >= 2) {
+    svg.appendChild(svgEl("polyline", { fill: "none", stroke: "#38bdf8", "stroke-width": 1.5, "stroke-dasharray": "5 4", points: priorPts.join(" ") }));
+  }
+
+  // Current year line + subtle zero-anchored area fill
+  const curPts = rows.map((r, i) => `${xAt(i).toFixed(1)},${yAt(r[valueKey]).toFixed(1)}`);
+  const lastVal = rows[rows.length - 1][valueKey];
+  const strokeCol = lastVal < 0 ? "#ff6b6b" : "#ffb000";
+  const areaD = `M${curPts.join(" L")} L${xAt(rows.length - 1).toFixed(1)},${zeroY.toFixed(1)} L${xAt(0).toFixed(1)},${zeroY.toFixed(1)} Z`;
+  svg.append(
+    svgEl("path", { d: areaD, fill: strokeCol, opacity: "0.12" }),
+    svgEl("polyline", { fill: "none", stroke: strokeCol, "stroke-width": 2.1, points: curPts.join(" ") }),
+  );
+
+  // Date axis labels
+  for (const [idx, anchor] of [[0, "start"], [Math.floor(rows.length / 2), "middle"], [rows.length - 1, "end"]]) {
+    svg.appendChild(
+      svgEl("text", { x: xAt(idx), y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, rows[idx].date || ""),
+    );
+  }
   return svg;
 }
 

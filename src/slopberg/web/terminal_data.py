@@ -862,10 +862,102 @@ def _calendar_value(raw: Any) -> str | float | None:
     return _as_str(raw, 120) if isinstance(raw, str) else _as_float(raw)
 
 
-def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Allowlist calendar metadata separately from realized results and dated FOMC diffs."""
+def _sanitize_fomc_minutes(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    """PIT-guarded allowlist for deterministic 4-dimension FOMC Minutes analysis."""
     if not isinstance(raw, Mapping):
-        return [], None
+        return None
+    meeting = _as_str(raw.get("meeting_date"), 32)
+    meeting_day = _parse_optional_date(meeting)
+    if meeting_day is None:
+        return None
+    rel_day = _parse_optional_date(raw.get("published_at")) or _parse_optional_date(raw.get("release_date"))
+    if rel_day is None or rel_day > resolved_day:
+        return None
+    stance = _as_str(raw.get("overall_stance"), 32) or "neutral"
+    if stance not in ("hawkish", "leaning_hawkish", "neutral", "leaning_dovish", "dovish"):
+        stance = "neutral"
+    url = _as_str(raw.get("source_url"), 300)
+    if url and not url.startswith("https://"):
+        url = None
+
+    dims: list[dict[str, Any]] = []
+    for d in (raw.get("dimensions") or [])[:6]:
+        if not isinstance(d, Mapping):
+            continue
+        key = _as_str(d.get("key"), 40)
+        if not key:
+            continue
+        excerpts: list[dict[str, str]] = []
+        for ex in (d.get("excerpts") or [])[:5]:
+            if isinstance(ex, Mapping) and _as_str(ex.get("text"), 600):
+                excerpts.append({
+                    "section": _as_str(ex.get("section"), 180) or "",
+                    "text": _as_str(ex.get("text"), 600) or "",
+                    "stance": _as_str(ex.get("stance"), 32) or "neutral",
+                })
+        dims.append({
+            "key": key,
+            "label_zh": _as_str(d.get("label_zh"), 64) or key,
+            "label_en": _as_str(d.get("label_en"), 64) or key,
+            "status": _as_str(d.get("status"), 32) or "mentioned",
+            "stance": _as_str(d.get("stance"), 32) or "neutral",
+            "stance_label_zh": _as_str(d.get("stance_label_zh"), 32) or "中性",
+            "stance_label_en": _as_str(d.get("stance_label_en"), 32) or "Neutral",
+            "breadth": _as_str(d.get("breadth"), 32) or "未明确量化",
+            "breadth_en": _as_str(d.get("breadth_en"), 32) or "Unquantified",
+            "has_dissent": bool(d.get("has_dissent")),
+            "summary_zh": _as_str(d.get("summary_zh"), 400) or "",
+            "summary_en": _as_str(d.get("summary_en"), 400) or "",
+            "excerpts": excerpts,
+        })
+    if not dims:
+        return None
+
+    raw_vote = raw.get("vote") if isinstance(raw.get("vote"), Mapping) else {}
+    vote = {
+        "summary_zh": _as_str(raw_vote.get("summary_zh"), 200) or "未见明确的政策表决记录。",
+        "summary_en": _as_str(raw_vote.get("summary_en"), 200) or "No explicit policy roll-call recorded.",
+        "unanimous": raw_vote.get("unanimous") if isinstance(raw_vote.get("unanimous"), bool) else None,
+        "dissent_count": raw_vote.get("dissent_count") if type(raw_vote.get("dissent_count")) is int else None,
+        "excerpt": _as_str(raw_vote.get("excerpt"), 480),
+    }
+    deltas: list[dict[str, str]] = []
+    for dl in (raw.get("delta_vs_statement") or [])[:6]:
+        if isinstance(dl, Mapping) and _as_str(dl.get("summary_zh"), 300):
+            deltas.append({
+                "topic": _as_str(dl.get("topic"), 40) or "",
+                "label_zh": _as_str(dl.get("label_zh"), 64) or "",
+                "label_en": _as_str(dl.get("label_en"), 64) or "",
+                "summary_zh": _as_str(dl.get("summary_zh"), 300) or "",
+                "summary_en": _as_str(dl.get("summary_en"), 300) or "",
+                "excerpt": _as_str(dl.get("excerpt"), 500) or "",
+            })
+
+    return {
+        "analysis_version": _as_str(raw.get("analysis_version"), 32) or "fomc-minutes-2",
+        "meeting_date": meeting_day.isoformat(),
+        "release_date": (_parse_optional_date(raw.get("release_date")) or rel_day).isoformat(),
+        "published_at": _as_str(raw.get("published_at"), 64) or f"{rel_day.isoformat()}T19:00:00Z",
+        "source_url": url,
+        "overall_stance": stance,
+        "overall_label_zh": _as_str(raw.get("overall_label_zh"), 32) or "中性",
+        "overall_label_en": _as_str(raw.get("overall_label_en"), 32) or "Neutral",
+        "net_score": int(raw["net_score"]) if type(raw.get("net_score")) is int else 0,
+        "vote": vote,
+        "highlights_zh": [s for s in (_as_str(x, 300) for x in (raw.get("highlights_zh") or [])[:6]) if s],
+        "highlights_en": [s for s in (_as_str(x, 300) for x in (raw.get("highlights_en") or [])[:6]) if s],
+        "dimensions": dims,
+        "statement_compared": bool(raw.get("statement_compared")),
+        "delta_vs_statement": deltas,
+    }
+
+
+def _sanitize_calendar_payload(
+    raw: Any, resolved_day: date
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    """Allowlist calendar metadata separately from realized results, FOMC diffs, and FOMC Minutes."""
+    if not isinstance(raw, Mapping):
+        return [], None, None
     events: list[dict[str, Any]] = []
     if isinstance(raw.get("events"), list):
         for idx, ev in enumerate(raw["events"][:200]):
@@ -942,7 +1034,8 @@ def _sanitize_calendar_payload(raw: Any, resolved_day: date) -> tuple[list[dict[
                     "curr_meeting": curr_m,
                     "paragraphs": paras,
                 }
-    return events, fomc_diff
+    fomc_minutes = _sanitize_fomc_minutes(raw.get("fomc_minutes"), resolved_day)
+    return events, fomc_diff, fomc_minutes
 
 
 def _derive_live_stats(signals: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -1473,6 +1566,92 @@ def _attribution_summary(transactions: Sequence[Mapping[str, Any]]) -> dict[str,
     return summary
 
 
+def _yearly_daily_curves(
+    points: Sequence[Mapping[str, Any]],
+    transactions: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    personal: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build per-year daily YTD return curves (plus personal-only YTD realized P&L)."""
+    realized_by_day: dict[str, float] = defaultdict(float)
+    if personal and transactions:
+        lots: dict[str, deque[tuple[float, float]]] = defaultdict(deque)
+        for tx in transactions:
+            action = tx.get("action")
+            qty = float(tx.get("quantity") or 0.0)
+            price = float(tx.get("price") or 0.0)
+            fees = float(tx.get("fees") or 0.0)
+            sym = tx.get("symbol")
+            if not sym or qty <= 0 or action not in ("buy", "sell"):
+                continue
+            if action == "buy":
+                lots[sym].append((qty, price + fees / qty))
+                continue
+            unit_proceeds = price - fees / qty
+            rem = qty
+            day_pnl = 0.0
+            while rem > 1e-9 and lots[sym]:
+                avail, basis = lots[sym].popleft()
+                matched = min(rem, avail)
+                day_pnl += matched * (unit_proceeds - basis)
+                rem -= matched
+                if avail - matched > 1e-9:
+                    lots[sym].appendleft((avail - matched, basis))
+            if day_pnl:
+                realized_by_day[str(tx["trade_date"])] += day_pnl
+
+    curves: dict[str, list[dict[str, Any]]] = {}
+    prior_nav_end: float | None = None
+    prior_bench_end: float | None = None
+    for year, group in groupby(points, key=lambda pt: int(pt["as_of"][:4])):
+        sessions = list(group)
+        if not sessions:
+            continue
+        base_nav = prior_nav_end
+        if base_nav is None or base_nav <= 0:
+            first_nav = _as_float(sessions[0].get("nav_index"))
+            base_nav = first_nav if first_nav and first_nav > 0 else 100.0
+        base_bench = prior_bench_end if prior_bench_end is not None else 0.0
+
+        year_tx_days = sorted(d for d in realized_by_day if d.startswith(f"{year}-"))
+        tx_idx = 0
+        cum_realized = 0.0
+        rows: list[dict[str, Any]] = []
+        last_nav = base_nav
+        last_bench = prior_bench_end
+        for pt in sessions:
+            day = str(pt["as_of"])
+            nav = _as_float(pt.get("nav_index"))
+            ytd_ret = round((nav / base_nav - 1.0) * 100.0, 4) if nav is not None and base_nav > 0 else None
+            if nav is not None and nav > 0:
+                last_nav = nav
+            bench_cum = (
+                _as_float(pt.get("benchmark_cumulative_return_pct"))
+                if pt.get("benchmark_symbol", "SPY") == "SPY"
+                else None
+            )
+            bench_ytd = None
+            if bench_cum is not None and base_bench is not None and base_bench > -100:
+                bench_ytd = round(((1.0 + bench_cum / 100.0) / (1.0 + base_bench / 100.0) - 1.0) * 100.0, 4)
+                last_bench = bench_cum
+            while tx_idx < len(year_tx_days) and year_tx_days[tx_idx] <= day:
+                cum_realized += realized_by_day[year_tx_days[tx_idx]]
+                tx_idx += 1
+            row: dict[str, Any] = {
+                "date": day,
+                "mmdd": day[5:],
+                "ytd_return_pct": ytd_ret,
+                "benchmark_ytd_return_pct": bench_ytd,
+            }
+            if personal:
+                row["ytd_realized_pnl"] = round(cum_realized, 2)
+            rows.append(row)
+        curves[str(year)] = rows
+        prior_nav_end = last_nav
+        prior_bench_end = last_bench
+    return curves
+
+
 def build_trades_view(
     ctx: McpContext,
     call_mcp: CallMcpFn,
@@ -1551,6 +1730,7 @@ def build_trades_view(
         },
         "history": points,
         "annual_returns": _annual_returns(points),
+        "yearly_curves": _yearly_daily_curves(points, list(reversed(transactions)) if personal else None, personal=personal),
         "realized_by_symbol": realized,
         "attribution_summary": attribution,
         "transactions": transactions,
@@ -1789,6 +1969,119 @@ def build_company_view(
         },
         "fundamentals": (funds_env.get("data") or {}).get("records") or [],
         "earnings_calls": calls,
+    }
+
+
+def build_watchlist_view(
+    ctx: McpContext,
+    call_mcp: CallMcpFn,
+    *,
+    engine_id: str | None = None,
+    side: str = "all",
+    actionable_only: bool = False,
+    include_comparisons: bool = True,
+    as_of: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Build personal-style ticker list enriched with price, return, valuation, and signal status."""
+    sig_args: dict[str, Any] = {
+        "view": "scan",
+        "side": side,
+        "actionable_only": actionable_only,
+        "include_comparisons": include_comparisons,
+    }
+    if engine_id:
+        sig_args["engine_id"] = engine_id
+    if as_of:
+        sig_args["as_of"] = as_of
+    sig_env = call_mcp("get_research", sig_args)
+    if sig_env.get("status") == "invalid_arguments":
+        return 400, sig_env
+    if sig_env.get("status") in ("error", "unavailable"):
+        return 503, sig_env
+
+    resolved_str = sig_env.get("as_of") or ctx.provider.latest_session().isoformat()
+    resolved_day = parse_iso_date(resolved_str)
+    cutoff = close_cutoff(resolved_day)
+    sig_data = sig_env.get("data") or {}
+    primary_evals = list(sig_data.get("primary") or [])
+
+    inst_map: dict[str, Instrument] = {}
+    for inst in ctx.provider.list_instruments():
+        inst_map[normalize_symbol(inst.symbol)] = inst
+
+    # Rank order matching personal Watchlist signal priority
+    _STATE_RANK = {"actionable": 0, "watch": 1, "vetoed_actionable": 2, "quiet": 3}
+    eval_by_sym: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for ev in primary_evals:
+        eval_by_sym[normalize_symbol(ev.get("symbol", ""))].append(ev)
+
+    symbols = sorted(eval_by_sym.keys()) if (side != "all" or actionable_only) else sorted(set(inst_map) | set(eval_by_sym))
+    items: list[dict[str, Any]] = []
+    for sym in symbols:
+        inst = inst_map.get(sym)
+        sym_evals = sorted(
+            eval_by_sym.get(sym, []),
+            key=lambda e: (_STATE_RANK.get(str(e.get("state", "quiet")), 9), -float(e.get("severity") or 0.0)),
+        )
+        lead = sym_evals[0] if sym_evals else None
+        latest_close = ret_1d = ret_20d = pe_ttm = pe_pct = None
+        fair_low = fair_high = None
+        try:
+            bars = filter_causal_bars(
+                ctx.provider.get_bars(sym, as_of=resolved_day, cutoff_instant=cutoff, start=_safe_shift_date(resolved_day, -45)),
+                as_of=resolved_day,
+                cutoff_instant=cutoff,
+            )
+            if bars:
+                latest_close = round(float(bars[-1].close), 4)
+                if len(bars) >= 2 and bars[-2].close > 0:
+                    ret_1d = round((bars[-1].close / bars[-2].close - 1.0) * 100.0, 2)
+                if len(bars) >= 21 and bars[-21].close > 0:
+                    ret_20d = round((bars[-1].close / bars[-21].close - 1.0) * 100.0, 2)
+        except (NotImplementedError, OSError, ValueError):
+            pass
+        try:
+            latest_val = ctx.provider.get_valuation(sym, as_of=resolved_day, cutoff_instant=cutoff)
+            if latest_val is not None:
+                pe_ttm = _as_float(latest_val.pe_ttm)
+                pe_pct = _as_float(latest_val.pe_percentile_3y)
+                fair_low = _as_float(latest_val.fair_value_low)
+                fair_high = _as_float(latest_val.fair_value_high)
+        except (NotImplementedError, OSError, ValueError):
+            pass
+        items.append({
+            "symbol": sym,
+            "name": inst.name if inst else sym,
+            "asset_class": inst.asset_class.value if inst else "equity",
+            "sector": inst.sector if inst else None,
+            "currency": inst.currency if inst else "USD",
+            "latest_close": latest_close,
+            "ret_1d_pct": ret_1d,
+            "ret_20d_pct": ret_20d,
+            "pe_ttm": round(pe_ttm, 1) if pe_ttm is not None else None,
+            "pe_percentile_3y": round(pe_pct, 1) if pe_pct is not None else None,
+            "fair_value_low": fair_low,
+            "fair_value_high": fair_high,
+            "signal_state": lead.get("state") if lead else "quiet",
+            "signal_side": lead.get("side") if lead else None,
+            "signal_severity": lead.get("severity") if lead else 0.0,
+            "signal_summary": lead.get("summary") if lead else None,
+            "signal_summary_zh": lead.get("summary_zh") if lead else None,
+            "signal_count": len(sym_evals),
+        })
+
+    items.sort(key=lambda r: (_STATE_RANK.get(r["signal_state"], 9), -float(r["signal_severity"] or 0.0), r["symbol"]))
+    return 200, {
+        "status": sig_env.get("status", "ok"),
+        "reason_code": sig_env.get("reason_code", "OK"),
+        "as_of": resolved_str,
+        "known_at": sig_env.get("known_at"),
+        "privacy_mode": ctx.privacy_mode.value,
+        "primary_engine_id": sig_data.get("primary_engine_id"),
+        "summary": sig_data.get("summary") or {},
+        "items": items,
+        "primary": primary_evals,
+        "comparisons": sig_data.get("comparisons") or {},
     }
 
 
@@ -2404,8 +2697,9 @@ def build_macro_view(
         sahm_en = "—"
 
     custom_cal = _read_optional_local_json(ctx, "macro_calendar.json")
+    fomc_minutes: dict[str, Any] | None = None
     if custom_cal is not None:
-        calendar_events, fomc_diff = _sanitize_calendar_payload(custom_cal, resolved_day)
+        calendar_events, fomc_diff, fomc_minutes = _sanitize_calendar_payload(custom_cal, resolved_day)
     elif is_demo and bool(macro_latest):
         # Anchor demo calendar dates & reference periods causally to `resolved_day`
         prev_month_day = _safe_shift_date(resolved_day.replace(day=1), -1)
@@ -2420,6 +2714,87 @@ def build_macro_view(
                 {"status": "removed", "text": "Inflation has made further progress toward the Committee's 2 percent objective but remains elevated."},
                 {"status": "added", "text": "Inflation has eased closer to the Committee's 2 percent objective, though core services remain sticky."},
                 {"status": "added", "text": "In considering the extent and timing of additional adjustments to the target range, the Committee will carefully assess incoming data, the evolving outlook, and the balance of risks."},
+            ],
+        }
+        demo_meet = _safe_shift_date(resolved_day, -24).isoformat()
+        demo_rel = _safe_shift_date(resolved_day, -3).isoformat()
+        fomc_minutes = {
+            "analysis_version": "fomc-minutes-2",
+            "meeting_date": demo_meet,
+            "release_date": demo_rel,
+            "published_at": f"{demo_rel}T19:00:00Z",
+            "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+            "overall_stance": "leaning_hawkish",
+            "overall_label_zh": "偏鹰",
+            "overall_label_en": "Leaning Hawkish",
+            "net_score": 1,
+            "vote": {
+                "summary_zh": "政策表决一致通过。",
+                "summary_en": "Policy action approved unanimously.",
+                "unanimous": True,
+                "dissent_count": 0,
+                "excerpt": "Voting against this action: None.",
+            },
+            "highlights_zh": [
+                "通胀整体信号为偏鹰。纪要提到通胀压力、通胀上行风险。相关措辞包括“多数委员”。",
+                "就业与增长整体信号为中性。纪要提到增长强劲、风险权衡。相关措辞包括“多数委员”。",
+                "利率路径与内部分歧整体信号为中性。纪要提到维持利率、谨慎态度。相关措辞包括“部分委员”。",
+                "缩表与流动性整体信号为中性。纪要提到准备金充裕、回购交易。相关措辞包括“普遍共识”。",
+                "政策表决一致通过。",
+            ],
+            "highlights_en": [
+                "Inflation reads leaning hawkish. Mentions elevated inflation and upside risks. Breadth: Most.",
+                "Labor & Growth reads neutral with balanced risks. Breadth: Most.",
+                "Rate Path reads neutral with cautious tone. Breadth: Several/Some.",
+                "Balance Sheet & Liquidity reads neutral on ample reserves and repo operations. Breadth: Broad consensus.",
+                "Policy action approved unanimously.",
+            ],
+            "dimensions": [
+                {
+                    "key": "inflation", "label_zh": "通胀", "label_en": "Inflation", "status": "matched",
+                    "stance": "leaning_hawkish", "stance_label_zh": "偏鹰", "stance_label_en": "Leaning Hawkish",
+                    "breadth": "多数委员", "breadth_en": "Most", "has_dissent": False,
+                    "summary_zh": "通胀整体信号为偏鹰。纪要提到通胀压力、通胀上行风险。相关措辞包括“多数委员”。",
+                    "summary_en": "Inflation reads leaning hawkish. Mentions elevated inflation and upside risks.",
+                    "excerpts": [{"section": "Policymakers' Discussion", "stance": "leaning_hawkish",
+                                  "text": "Most participants noted that inflation remained somewhat elevated relative to the Committee's 2 percent goal and saw upside risks."}],
+                },
+                {
+                    "key": "labor_growth", "label_zh": "就业与增长", "label_en": "Labor & Growth", "status": "matched",
+                    "stance": "neutral", "stance_label_zh": "中性", "stance_label_en": "Neutral",
+                    "breadth": "多数委员", "breadth_en": "Most", "has_dissent": False,
+                    "summary_zh": "就业与增长整体信号为中性。纪要提到经济活动稳健、风险大致平衡。",
+                    "summary_en": "Labor & Growth reads neutral with solid activity and broadly balanced risks.",
+                    "excerpts": [{"section": "Policymakers' Discussion", "stance": "neutral",
+                                  "text": "Most participants characterized the risks to economic activity and employment as broadly balanced."}],
+                },
+                {
+                    "key": "rate_path_dissent", "label_zh": "利率路径与内部分歧", "label_en": "Rate Path & Dissent", "status": "matched",
+                    "stance": "neutral", "stance_label_zh": "中性", "stance_label_en": "Neutral",
+                    "breadth": "部分委员", "breadth_en": "Several/Some", "has_dissent": True,
+                    "summary_zh": "利率路径与内部分歧整体信号为中性。纪要提到谨慎态度、维持利率。相关措辞包括“部分委员”。",
+                    "summary_en": "Rate Path reads neutral with cautious tone on holding rates steady.",
+                    "excerpts": [{"section": "Policymakers' Discussion", "stance": "neutral",
+                                  "text": "Several participants emphasized a cautious approach to assessing incoming data before adjusting the target range."}],
+                },
+                {
+                    "key": "balance_sheet_liquidity", "label_zh": "缩表与流动性", "label_en": "Balance Sheet & Liquidity", "status": "matched",
+                    "stance": "neutral", "stance_label_zh": "中性", "stance_label_en": "Neutral",
+                    "breadth": "普遍共识", "breadth_en": "Broad consensus", "has_dissent": False,
+                    "summary_zh": "缩表与流动性整体信号为中性。纪要提到准备金充裕、回购交易。相关措辞包括“普遍共识”。",
+                    "summary_en": "Liquidity reads neutral on ample reserves and standing repo operations.",
+                    "excerpts": [{"section": "Developments in Financial Markets", "stance": "neutral",
+                                  "text": "All members reaffirmed the policy of maintaining ample reserves in the banking system."}],
+                },
+            ],
+            "statement_compared": True,
+            "delta_vs_statement": [
+                {
+                    "topic": "inflation", "label_zh": "通胀", "label_en": "Inflation",
+                    "summary_zh": "纪要提及通胀上行风险，书面声明中未匹配到相同信号。",
+                    "summary_en": "Minutes add upside inflation risks beyond the written statement.",
+                    "excerpt": "Most participants noted that inflation remained somewhat elevated relative to the Committee's 2 percent goal and saw upside risks.",
+                }
             ],
         }
     else:
@@ -2492,7 +2867,7 @@ def build_macro_view(
         )
 
     has_series = bool(macro_latest) or bool(series_history)
-    has_cal = bool(calendar_events) or fomc_diff is not None
+    has_cal = bool(calendar_events) or fomc_diff is not None or fomc_minutes is not None
     if has_series:
         status, reason_code = "ok", "OK"
     elif has_cal:
@@ -2551,6 +2926,7 @@ def build_macro_view(
         "series_history": series_history,
         "calendar": calendar_events,
         "fomc_diff": fomc_diff,
+        "fomc_minutes": fomc_minutes,
     }
 
 
@@ -2736,8 +3112,8 @@ def build_onboarding_view(
     resolved_day = ctx.provider.latest_session()
     has_liq = False if is_demo else (_sanitize_liquidity_payload(_read_optional_local_json(ctx, "liquidity.json"), resolved_day) is not None)
     raw_cal = None if is_demo else _read_optional_local_json(ctx, "macro_calendar.json")
-    cal_evs, cal_diff = _sanitize_calendar_payload(raw_cal, resolved_day) if raw_cal is not None else ([], None)
-    has_cal = bool(cal_evs) or (cal_diff is not None)
+    cal_evs, cal_diff, cal_min = _sanitize_calendar_payload(raw_cal, resolved_day) if raw_cal is not None else ([], None, None)
+    has_cal = bool(cal_evs) or (cal_diff is not None) or (cal_min is not None)
     has_live = False if is_demo else bool(_sanitize_live_sessions(_read_optional_local_json(ctx, "live_sessions.json"), resolved_day))
 
     sec_ua_ok = _has_env("SLOPBERG_SEC_USER_AGENT")
@@ -3119,6 +3495,16 @@ def build_onboarding_view(
                         },
                         indent=2,
                     ),
+                },
+                {
+                    "label_zh": "同步官方宏观日历、FOMC 声明段落对比与会议纪要四维解读（免密钥，直连 BLS / BEA / 美联储官网）",
+                    "label_en": "Sync official BLS/BEA macro calendar, FOMC statement diff & 4D Minutes analysis (free, no key)",
+                    "code": "slopberg sync --data-dir ./local/data --macro-calendar",
+                },
+                {
+                    "label_zh": "同步完整流动性监控（免密钥，直连纽约联储 SOFR/EFFR/SRF + 美国财政部 TGA/MSPD/国债拍卖 + FRED 准备金与八周前瞻）",
+                    "label_en": "Sync full Liquidity Monitor (free, no key: NY Fed SOFR/EFFR/SRF + US Treasury TGA/MSPD/Auctions + FRED H.4.1 & 8W Outlook)",
+                    "code": "slopberg sync --data-dir ./local/data --liquidity",
                 },
             ],
             "template": {

@@ -562,8 +562,8 @@ export async function renderLiquidityView(root, gen) {
       el(
         "section",
         { class: "card card-pad onb-empty-cta" },
-        el("p", { class: "caption" }, pick("本地数据目录未配置 liquidity.json；切换至 --provider demo 可查看完整的八周财政准备金前瞻演示。", "No local liquidity.json loaded; run with --provider demo to preview the 8-week forward reserve model.")),
-        el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity") }, pick("查看 liquidity.json 格式与接入指引 →", "View liquidity.json setup guide →")),
+        el("p", { class: "caption" }, pick("本地数据目录尚未同步 liquidity.json；运行 slopberg sync --data-dir ./local/data --liquidity 即可免密钥拉取纽约联储 + 财政部 + FRED 完整五标签流动性监控与八周前瞻。", "No local liquidity.json found yet; run `slopberg sync --data-dir ./local/data --liquidity` to fetch free official NY Fed, US Treasury & FRED liquidity datasets.")),
+        el("button", { type: "button", class: "btn btn-small", onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity") }, pick("前往接入向导一键同步流动性 →", "Sync liquidity in Setup Guide →")),
       ),
     );
     return;
@@ -1059,6 +1059,111 @@ function openMacroEvent(ev, histMap) {
         el("div", { class: "oss-svg-box" }, svgAreaLineChart(history))) : null));
 }
 
+function openFomcMinutesSheet(fm) {
+  if (!fm) return;
+  const stanceLabel = pick(fm.overall_label_zh || fm.overall_stance, fm.overall_label_en || fm.overall_stance);
+  const stanceCls = fm.overall_stance === "hawkish" || fm.overall_stance === "leaning_hawkish"
+    ? "oss-pill oss-pill-bad"
+    : fm.overall_stance === "dovish" || fm.overall_stance === "leaning_dovish"
+      ? "oss-pill oss-pill-ok"
+      : "oss-pill oss-pill-muted";
+  const vote = fm.vote || {};
+  const highlights = pick(fm.highlights_zh, fm.highlights_en) || [];
+  const dims = fm.dimensions || [];
+  const deltas = fm.delta_vs_statement || [];
+
+  openSheet(
+    pick(`FOMC 会议纪要深度解读 · ${fm.meeting_date}`, `FOMC Minutes Deep Dive · ${fm.meeting_date}`),
+    el(
+      "div",
+      { class: "macro-sheet" },
+      el(
+        "div",
+        { class: "macro-minutes-meta" },
+        el("span", { class: stanceCls }, stanceLabel),
+        el("span", { class: "caption" }, `${pick("会议日期", "Meeting")} ${fm.meeting_date} · ${pick("公布日期", "Released")} ${fm.release_date || "—"}`),
+        fm.source_url
+          ? el("a", { class: "btn btn-small", href: fm.source_url, target: "_blank", rel: "noopener noreferrer" }, pick("联储纪要原文 ↗", "Fed Official Text ↗"))
+          : null,
+      ),
+      el(
+        "div",
+        { class: "macro-minutes-vote" },
+        el("strong", {}, `${pick("票决与异议", "Formal Vote")} · ${pick(vote.summary_zh, vote.summary_en)}`),
+        vote.excerpt
+          ? el("details", {}, el("summary", {}, pick("查看英文原句", "Verbatim excerpt")), el("blockquote", {}, vote.excerpt))
+          : null,
+      ),
+      highlights.length
+        ? el(
+            "section",
+            {},
+            el("h3", {}, pick("核心要点", "Key Highlights")),
+            el("ul", { class: "macro-minutes-list" }, ...highlights.map((h) => el("li", {}, h))),
+          )
+        : null,
+      dims.length
+        ? el(
+            "section",
+            {},
+            el("h3", {}, pick("四维结构化拆解", "Four-Dimension Breakdown")),
+            el(
+              "div",
+              { class: "macro-minutes-grid" },
+              ...dims.map((d) => {
+                const dCls = d.stance === "hawkish" || d.stance === "leaning_hawkish"
+                  ? "oss-pill oss-pill-warn"
+                  : d.stance === "dovish" || d.stance === "leaning_dovish"
+                    ? "oss-pill oss-pill-ok"
+                    : "oss-pill oss-pill-muted";
+                return el(
+                  "article",
+                  { class: "macro-minutes-dim" },
+                  el(
+                    "div",
+                    { class: "macro-minutes-dim-head" },
+                    el("strong", {}, pick(d.label_zh, d.label_en)),
+                    el("span", { class: dCls }, pick(d.stance_label_zh, d.stance_label_en)),
+                  ),
+                  el(
+                    "p",
+                    { class: "caption" },
+                    `${pick("共识广度", "Breadth")} · ${pick(d.breadth, d.breadth_en)} · ${d.has_dissent ? pick("有分歧信号", "Split cues") : pick("未见分歧信号", "No split cues")}`,
+                  ),
+                  el("p", {}, pick(d.summary_zh, d.summary_en)),
+                  d.excerpts?.length
+                    ? el(
+                        "details",
+                        {},
+                        el("summary", {}, pick("查看英文原句", "Verbatim excerpts")),
+                        ...d.excerpts.map((ex) =>
+                          el("div", { class: "macro-minutes-quote" }, ex.section ? el("small", { class: "caption" }, ex.section) : null, el("p", {}, ex.text)),
+                        ),
+                      )
+                    : null,
+                );
+              }),
+            ),
+          )
+        : null,
+      deltas.length
+        ? el(
+            "section",
+            {},
+            el("h3", {}, pick("相对书面声明的增量变化", "Incremental Delta vs Written Statement")),
+            el(
+              "ul",
+              { class: "macro-minutes-list" },
+              ...deltas.map((dl) =>
+                el("li", {}, el("strong", {}, `[${pick(dl.label_zh, dl.label_en)}] `), pick(dl.summary_zh, dl.summary_en)),
+              ),
+            ),
+          )
+        : null,
+    ),
+  );
+}
+
 export async function renderMacroView(root, gen) {
   document.title = `${tr("nav_macro")} · ${tr("brand")}`;
   const { ok, data: doc } = await fetchJson("/api/terminal/macro");
@@ -1077,8 +1182,15 @@ export async function renderMacroView(root, gen) {
     }
     const released = ev.status === "released_complete";
     const name = pick(ev.name_zh, ev.name_en);
+    const onOpen = () => {
+      if (released && ev.family === "fomc_minutes" && doc.fomc_minutes && doc.fomc_minutes.meeting_date === ev.reference_period) {
+        openFomcMinutesSheet(doc.fomc_minutes);
+      } else {
+        openMacroEvent(ev, histMap);
+      }
+    };
     return el("button", {
-      type: "button", "aria-haspopup": "dialog", onclick: () => openMacroEvent(ev, histMap),
+      type: "button", "aria-haspopup": "dialog", onclick: onOpen,
       class: heading ? "card macro-section macro-event" : "macro-row macro-event",
     },
       heading ? el("span", { class: "macro-event-heading" }, heading) : null,
@@ -1188,9 +1300,54 @@ export async function renderMacroView(root, gen) {
         ),
         filteredCal.length
           ? el("div", {}, ...filteredCal.map(ev => eventButton(ev)))
-          : el("p", { class: "macro-empty" }, pick("当前筛选条件下暂无日历事件。", "No matching calendar events.")),
+          : allCal.length === 0
+            ? el(
+                "div",
+                { class: "onb-empty-cta" },
+                el("p", { class: "macro-empty" }, pick("本地数据目录尚未同步 macro_calendar.json（运行 slopberg sync --macro-calendar 即可免密钥拉取 BLS / BEA / 美联储官网日历与纪要）。", "No macro_calendar.json found yet. Run `slopberg sync --macro-calendar` to fetch free official BLS/BEA/Fed schedules & FOMC Minutes.")),
+                el("button", {
+                  type: "button",
+                  class: "btn btn-small",
+                  onclick: () => state.onNavigate && state.onNavigate("onboarding/macro_liquidity"),
+                }, pick("前往接入向导同步宏观日历 →", "Sync macro calendar in Setup Guide →")),
+              )
+            : el("p", { class: "macro-empty" }, pick("当前筛选条件下暂无日历事件。", "No matching calendar events.")),
       ),
     );
+
+    // Latest FOMC Minutes deterministic 4D summary card
+    if (doc.fomc_minutes?.dimensions?.length) {
+      const fm = doc.fomc_minutes;
+      const fmStanceCls = fm.overall_stance === "hawkish" || fm.overall_stance === "leaning_hawkish"
+        ? "oss-pill oss-pill-bad"
+        : fm.overall_stance === "dovish" || fm.overall_stance === "leaning_dovish"
+          ? "oss-pill oss-pill-ok"
+          : "oss-pill oss-pill-muted";
+      const fmHighlights = (pick(fm.highlights_zh, fm.highlights_en) || []).slice(0, 3);
+      stack.appendChild(
+        el(
+          "section",
+          { class: "card macro-section", "data-guide-target": "mc-minutes" },
+          el(
+            "div",
+            { class: "macro-minutes-meta" },
+            el("h2", {}, `${pick("最新 FOMC 会议纪要", "Latest FOMC Minutes")} · ${fm.meeting_date}`),
+            el("span", { class: fmStanceCls }, pick(fm.overall_label_zh, fm.overall_label_en)),
+            el("span", { class: "caption" }, `${pick("公布", "Released")} ${fm.release_date || "—"}`),
+          ),
+          el("p", { class: "caption" }, pick(fm.vote?.summary_zh, fm.vote?.summary_en)),
+          fmHighlights.length ? el("ul", { class: "macro-minutes-list" }, ...fmHighlights.map((h) => el("li", {}, h))) : null,
+          el(
+            "div",
+            { class: "macro-minutes-actions" },
+            el("button", { type: "button", class: "btn btn-small primary", "aria-haspopup": "dialog", onclick: () => openFomcMinutesSheet(fm) }, pick("查看四维深度解读 →", "Open 4D Deep Dive →")),
+            fm.source_url
+              ? el("a", { class: "btn btn-small", href: fm.source_url, target: "_blank", rel: "noopener noreferrer" }, pick("联储纪要原文 ↗", "Fed Official Text ↗"))
+              : null,
+          ),
+        ),
+      );
+    }
 
     // FOMC Statement Paragraph Diff
     if (doc.fomc_diff?.paragraphs?.length) {

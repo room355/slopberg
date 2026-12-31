@@ -532,8 +532,8 @@ state.companyTab = "overview";
 payload = { symbol: "AAA", privacy_mode: "personal", ledger: companyLedger };
 await renderCompanyView(root, state.renderGeneration, "AAA");
 const companyTabs = root.querySelector('[id="co-tabs"]').querySelectorAll("a");
-assert.equal(companyTabs.length, 5);
-assert.equal(companyTabs.at(-1).textContent, "Ledger");
+assert.equal(companyTabs.length, 4);
+assert.deepEqual(companyTabs.map(a => a.textContent), ["Overview", "K-Line & Tech", "Fundamentals & Calls", "Ledger"]);
 assert.doesNotMatch(root.textContent, /Private sale/);
 companyTabs.at(-1).click();
 const ledgerPanel = root.querySelector('[data-guide-target="co-ledger"]');
@@ -1028,3 +1028,45 @@ state.locale = "zh-CN";
 await openRisk();
 assert.match(creditCard().textContent, /信用利差与金融条件.*观察/);
 assert.match(sectorCard().textContent, /11 板块相对强弱（vs SPY）.*科技.*金融.*医疗.*相对 SPY 超额/);
+
+// Batch 1 parity tests: per-holding allocation donut + toggle, single-year daily curve, and watchlist ticker list.
+state.locale = "en";
+const { renderWatchlistView } = await import("../src/slopberg/web/static/js/views_research.js");
+
+payload = {
+  privacy_mode: "personal",
+  as_of: "2025-12-31",
+  overview: {
+    currency: "USD", total_value: 100000, unrealized_pnl: 12000, position_count: 2,
+    asset_class_weights: { equity: 0.65, equity_etf: 0.35 },
+    positions: [
+      { symbol: "NVDA", name: "NVIDIA", asset_class: "equity", weight: 0.65, market_value: 65000, close: 150, average_cost: 120 },
+      { symbol: "SPY", name: "SPDR S&P 500", asset_class: "equity_etf", weight: 0.35, market_value: 35000, close: 580, average_cost: 520 },
+    ],
+  },
+  risk_metrics: { status: "available", observations: 252, beta_vs_benchmark: 1.15 },
+  history: [],
+  holding_risk: { attention_count: 0, evaluations: [] },
+};
+globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+state.portfolioAllocMode = "holding";
+await renderPortfolioView(root, ++state.renderGeneration, "overview");
+assert.match(root.querySelector(".allocation-card").textContent, /Holding Allocation.*NVDA65\.0%.*SPY35\.0%/);
+click(root.querySelector(".allocation-card"), "By Class");
+assert.match(root.querySelector(".allocation-card").textContent, /Asset-Class Allocation.*Equity65\.0%.*Equity ETF35\.0%/);
+click(root.querySelector(".allocation-card"), "By Holding");
+assert.equal(root.querySelectorAll("[style]").length, 0);
+
+payload = {
+  status: "ok", as_of: "2025-12-31", privacy_mode: "research", primary_engine_id: "ma_trend",
+  summary: { actionable_count: 1, watch_count: 0, vetoed_actionable_count: 0, quiet_count: 1 },
+  items: [
+    { symbol: "NVDA", name: "NVIDIA", asset_class: "equity", sector: "Technology", latest_close: 150, ret_1d_pct: 2.1, ret_20d_pct: 9.5, pe_ttm: 42, pe_percentile_3y: 55, signal_state: "actionable", signal_summary: "Trend breakout" },
+    { symbol: "TLT", name: "20Y Treasury", asset_class: "bond_etf", sector: null, latest_close: 90, ret_1d_pct: -0.4, ret_20d_pct: -1.2, pe_ttm: null, pe_percentile_3y: null, signal_state: "quiet", signal_summary: "Quiet" },
+  ],
+  primary: [],
+};
+await renderWatchlistView(root, ++state.renderGeneration);
+assert.match(root.querySelector('[data-guide-target="watch-cards"]').textContent, /NVDA.*NVIDIA.*150\.00.*\+2\.10%.*Actionable/);
+assert.ok(root.querySelector("details"));
+assert.equal(root.querySelectorAll("[style]").length, 0);

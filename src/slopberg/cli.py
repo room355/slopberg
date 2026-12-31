@@ -43,6 +43,8 @@ from slopberg.providers import (
     save_fundamentals_json,
     save_macro_json,
 )
+from slopberg.providers.liquidity_public import sync_liquidity_snapshot
+from slopberg.providers.macro_public import sync_macro_calendar
 from slopberg.sdk.replay import format_replay_markdown, replay_engine
 from slopberg.sdk.verify import format_verification_markdown, verify_engine
 from slopberg.signals.contracts import SignalSide
@@ -448,11 +450,20 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         sym_part, cik_part = raw.split("=", 1)
         sec_pairs.append((normalize_symbol(sym_part), cik_part.strip()))
 
-    if not symbols and not macro_ids and not sec_pairs:
-        print("Specify at least one of --symbols, --macro, or --sec-cik.", file=sys.stderr)
+    do_macro_cal = bool(getattr(args, "macro_calendar", False))
+    do_liquidity = bool(getattr(args, "liquidity", False))
+    if not symbols and not macro_ids and not sec_pairs and not do_macro_cal and not do_liquidity:
+        print("Specify at least one of --symbols, --macro, --sec-cik, --macro-calendar, or --liquidity.", file=sys.stderr)
         return 2
 
-    summary: dict[str, Any] = {"data_dir": str(target_dir), "prices": {}, "macro": {}, "fundamentals": {}}
+    summary: dict[str, Any] = {
+        "data_dir": str(target_dir),
+        "prices": {},
+        "macro": {},
+        "fundamentals": {},
+        "macro_calendar": None,
+        "liquidity": None,
+    }
     try:
         if symbols:
             yahoo = YahooPriceClient()
@@ -484,6 +495,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"Empty SEC EDGAR response for {sym}; existing dataset left untouched.")
                 save_fundamentals_json(target_dir / "fundamentals" / f"{sym}.json", records)
                 summary["fundamentals"][sym] = len(records)
+
+        if do_macro_cal:
+            summary["macro_calendar"] = sync_macro_calendar(target_dir)
+
+        if do_liquidity:
+            summary["liquidity"] = sync_liquidity_snapshot(target_dir)
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Sync failed: {exc}", file=sys.stderr)
         return 1
@@ -496,6 +513,22 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             if summary[kind]:
                 parts = ", ".join(f"{k}={v}" for k, v in summary[kind].items())
                 print(f"  {kind:13s}: {parts}")
+        if summary["macro_calendar"]:
+            mc = summary["macro_calendar"]
+            print(
+                f"  macro_calendar: events={mc['event_count']}, fomc_diff={'yes' if mc['has_fomc_diff'] else 'no'}, "
+                f"fomc_minutes={mc['fomc_minutes_meeting'] or 'none'}"
+            )
+            for warn in mc.get("warnings") or ():
+                print(f"  [warn] {warn}", file=sys.stderr)
+        if summary["liquidity"]:
+            lq = summary["liquidity"]
+            print(
+                f"  liquidity     : regime={lq['regime']}, rules={lq['rules_count']}, "
+                f"settlements={lq['settlements_count']}, funding_days={lq['funding_days']}"
+            )
+            for warn in lq.get("warnings") or ():
+                print(f"  [warn] {warn}", file=sys.stderr)
     return 0
 
 
@@ -579,6 +612,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--symbols", help="Comma-separated Yahoo Finance symbols (e.g. AAPL,MSFT,SPY)")
     p_sync.add_argument("--range", default="2y", help="Yahoo chart history range (default: 2y)")
     p_sync.add_argument("--macro", help="Comma-separated FRED series IDs (e.g. DGS10,UNRATE)")
+    p_sync.add_argument(
+        "--macro-calendar",
+        action="store_true",
+        help="Fetch official BLS/BEA calendars + Fed FOMC statements & Minutes into macro_calendar.json",
+    )
+    p_sync.add_argument(
+        "--liquidity",
+        action="store_true",
+        help="Fetch official NY Fed (SOFR/EFFR/RP/SRF), Treasury (TGA/MSPD/Auctions) & FRED H.4.1 into liquidity.json",
+    )
     p_sync.add_argument("--sec-cik", action="append", help="Repeatable SYMBOL=CIK pair for SEC EDGAR fundamentals")
     p_sync.add_argument("--sec-user-agent", help="Contact User-Agent for SEC EDGAR (or SLOPBERG_SEC_USER_AGENT)")
     p_sync.add_argument("--json", action="store_true", help="Emit JSON sync summary")

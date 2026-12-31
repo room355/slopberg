@@ -102,6 +102,18 @@ Optional companion files in `./local/data/`:
 
    FRED CSV sync records retrieval time in `known_at`. Earlier cutoffs may exclude newly synced data. Market Risk converts FRED spreads from percent to basis points and uses the latest visible FRED value for each spread and NFCI before consulting the local snapshot.
 
+5. **Official Macro Calendar, FOMC Statement Diff & 4D FOMC Minutes (Free, No API Key)**:
+   Fetch BLS/OMB CPI/NFP/PPI, BEA PCE/GDP, and Federal Reserve FOMC calendars, latest 2 FOMC statement diffs, and deterministic zero-LLM 4-dimension FOMC Minutes analysis directly into `./local/data/macro_calendar.json`:
+   ```bash
+   slopberg sync --data-dir ./local/data --macro-calendar
+   ```
+
+6. **Full 5-Tab Liquidity Monitor (Free, No API Key)**:
+   Fetch NY Fed SOFR/EFFR/ON RRP/SRF, Federal Reserve H.4.1 balance sheet & reserves, US Treasury DTS TGA balance, MSPD debt share/maturities, TreasuryDirect upcoming settlements, 6–7 liquidity rules, and 8-week fiscal reserve outlook directly into `./local/data/liquidity.json`:
+   ```bash
+   slopberg sync --data-dir ./local/data --liquidity
+   ```
+
 ---
 
 ## Step 4 — Import Earnings Call Transcripts & Optional Valuations / Overlays

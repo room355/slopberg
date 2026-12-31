@@ -214,4 +214,15 @@ button.liquidity-reading .liquidity-proxy strong::after {content:" ↗";color:va
   .liquidity-strip {margin-left:0}
   .liquidity-filters .macro-filters button {padding:7px}
   .liquidity-panel .macro-facts {gap:8px 16px}
+  .macro-minutes-grid {grid-template-columns:1fr}
 }
+.macro-minutes-meta {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-bottom:8px}
+.macro-minutes-meta h2 {margin:0}
+.macro-minutes-actions {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.macro-minutes-vote {padding:8px 12px;border-left:3px solid var(--action);background:var(--wash);margin-bottom:12px}
+.macro-minutes-vote blockquote {margin:6px 0 0;color:#c7beaa;font-size:13px}
+.macro-minutes-list {margin:6px 0 12px;padding-left:18px;display:grid;gap:5px;font-size:13px}
+.macro-minutes-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
+.macro-minutes-dim {padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--paper);display:grid;gap:6px;align-content:start}
+.macro-minutes-dim-head {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.macro-minutes-quote {margin-top:6px;padding-left:8px;border-left:2px solid var(--frame);font-size:12px;color:#c7beaa}

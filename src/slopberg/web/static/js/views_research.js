@@ -22,6 +22,17 @@ import {
 import { createGuideTrigger, wrapWithGuide } from "./guide.js";
 import { renderDecisions, renderRecords } from "./views_trading.js";
 
+function signalStatePill(stateKey) {
+  const map = {
+    actionable: ["oss-pill oss-pill-ok", pick("可执行", "Actionable")],
+    watch: ["oss-pill oss-pill-warn", pick("观察", "Watch")],
+    vetoed_actionable: ["oss-pill oss-pill-bad", pick("熔断拦截", "Vetoed")],
+    quiet: ["oss-pill oss-pill-muted", pick("静默", "Quiet")],
+  };
+  const [cls, label] = map[stateKey] || map.quiet;
+  return el("span", { class: cls }, label);
+}
+
 export async function renderWatchlistView(root, gen) {
   document.title = `${tr("nav_watch")} · ${tr("brand")}`;
   const qs = new URLSearchParams({
@@ -30,7 +41,7 @@ export async function renderWatchlistView(root, gen) {
     include_comparisons: String(state.includeCompare),
   });
   if (state.selectedEngine) qs.set("engine_id", state.selectedEngine);
-  const { ok, data: env } = await fetchJson(`/api/signals?${qs.toString()}`);
+  const { ok, data: env } = await fetchJson(`/api/terminal/watchlist?${qs.toString()}`);
   if (gen !== state.renderGeneration) return;
 
   const nodes = [pageBar(tr("nav_watch"))];
@@ -40,10 +51,28 @@ export async function renderWatchlistView(root, gen) {
     return;
   }
 
-  const payload = env.data || {};
+  // Support both enriched /api/terminal/watchlist and legacy /api/signals envelope shapes
+  const payload = env.data || env;
   const sum = payload.summary || {};
   const rows = payload.primary || [];
   const activeEng = payload.primary_engine_id || state.selectedEngine || "—";
+  const rawItems = Array.isArray(payload.items) && payload.items.length
+    ? payload.items
+    : rows.map((r) => ({
+        symbol: r.symbol,
+        name: r.symbol,
+        asset_class: "equity",
+        sector: null,
+        latest_close: null,
+        ret_1d_pct: null,
+        ret_20d_pct: null,
+        pe_ttm: null,
+        pe_percentile_3y: null,
+        signal_state: r.state || "quiet",
+        signal_side: r.side,
+        signal_summary: r.summary,
+        signal_summary_zh: r.summary_zh,
+      }));
 
   const board = el("div", { class: "stack" });
   board.appendChild(
@@ -57,24 +86,21 @@ export async function renderWatchlistView(root, gen) {
         el(
           "p",
           { class: "name-line" },
-          `${pick("截止交易日", "As of")} ${env.as_of || "—"} · ${pick("主引擎", "Engine")} ${activeEng} · ${pick("隐私级别", "Privacy")} ${env.privacy_mode}`,
+          `${rawItems.length} ${pick("个标的 · 按信号状态排序", "symbols · sorted by signal")} · ${pick("截止", "As of")} ${env.as_of || "—"}`,
         ),
       ),
       createGuideTrigger("guide-watch"),
     ),
   );
 
-  board.appendChild(
-    el(
-      "div",
-      { class: "oss-kpis-4", "data-guide-target": "watch-kpi" },
-      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_actionable")), el("strong", {}, sum.actionable_count ?? 0)),
-      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_vetoed")), el("strong", {}, sum.vetoed_actionable_count ?? 0)),
-      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_watch")), el("strong", {}, sum.watch_count ?? 0)),
-      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_quiet")), el("strong", {}, sum.quiet_count ?? 0)),
-    ),
-  );
-
+  // Personal-style primary ticker list card with live search + filters
+  const searchInput = el("input", {
+    type: "search",
+    class: "search",
+    placeholder: pick("搜索代码、名称或板块", "Search symbol, name or sector"),
+    "aria-label": pick("搜索代码或名称", "Search symbol or name"),
+    value: state.watchSearch || "",
+  });
   const sideSel = el(
     "select",
     {
@@ -98,25 +124,125 @@ export async function renderWatchlistView(root, gen) {
   });
   actChk.checked = state.actionableOnly;
 
+  const tableHost = el("div", { class: "mr-table-scroll" });
+  const renderTickerTable = () => {
+    const q = (state.watchSearch || "").trim().toLowerCase();
+    const visible = q
+      ? rawItems.filter((it) =>
+          `${it.symbol || ""} ${it.name || ""} ${it.sector || ""}`.toLowerCase().includes(q),
+        )
+      : rawItems;
+    if (!visible.length) {
+      tableHost.replaceChildren(el("p", { class: "caption" }, pick("当前筛选条件下暂无标的。", "No matching watchlist symbols.")));
+      return;
+    }
+    tableHost.replaceChildren(
+      el(
+        "table",
+        {},
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", {}, pick("标的", "Symbol")),
+            el("th", {}, pick("类别 / 板块", "Class / Sector")),
+            el("th", {}, pick("最新收盘", "Close")),
+            el("th", {}, "1D"),
+            el("th", {}, "20D"),
+            el("th", {}, pick("估值 P/E", "P/E (3Y%)")),
+            el("th", {}, pick("信号状态", "Signal")),
+            el("th", {}, pick("操作", "Action")),
+          ),
+        ),
+        el(
+          "tbody",
+          {},
+          ...visible.map((it) => {
+            const c1 = it.ret_1d_pct > 0 ? "pnl-pos" : it.ret_1d_pct < 0 ? "pnl-neg" : "";
+            const c20 = it.ret_20d_pct > 0 ? "pnl-pos" : it.ret_20d_pct < 0 ? "pnl-neg" : "";
+            const summary = pick(it.signal_summary_zh || it.signal_summary || "", it.signal_summary || "");
+            return el(
+              "tr",
+              {},
+              el(
+                "th",
+                { scope: "row" },
+                el("a", { class: "trade-ticker-btn", href: `#company/${encodeURIComponent(it.symbol)}` }, it.symbol),
+                it.name && it.name !== it.symbol ? el("small", { class: "caption" }, ` ${it.name}`) : null,
+              ),
+              el("td", {}, `${labelAsset(it.asset_class)}${it.sector ? ` · ${it.sector}` : ""}`),
+              el("td", {}, it.latest_close != null ? fmtNum(it.latest_close, 2) : "—"),
+              el("td", { class: c1 }, it.ret_1d_pct != null ? fmtSigned(it.ret_1d_pct, 2, "%") : "—"),
+              el("td", { class: c20 }, it.ret_20d_pct != null ? fmtSigned(it.ret_20d_pct, 2, "%") : "—"),
+              el(
+                "td",
+                {},
+                it.pe_ttm != null
+                  ? `${fmtNum(it.pe_ttm, 1, "x")}${it.pe_percentile_3y != null ? ` (${fmtNum(it.pe_percentile_3y, 0, "%")})` : ""}`
+                  : "—",
+              ),
+              el("td", {}, signalStatePill(it.signal_state), summary ? el("small", { class: "caption" }, ` ${summary.slice(0, 48)}`) : null),
+              el("td", {}, el("a", { class: "btn btn-small", href: `#company/${encodeURIComponent(it.symbol)}` }, pick("研究 →", "Research →"))),
+            );
+          }),
+        ),
+      ),
+    );
+  };
+  searchInput.addEventListener("input", () => {
+    state.watchSearch = searchInput.value;
+    renderTickerTable();
+  });
+  renderTickerTable();
+
   board.appendChild(
     el(
-      "div",
-      { class: "oss-toolbar", "data-guide-target": "watch-toolbar" },
+      "section",
+      { class: "card card-pad", "data-guide-target": "watch-cards" },
       el(
         "div",
-        { class: "oss-search-row" },
-        sideSel,
-        el("label", { class: "rail-check" }, actChk, tr("filter_actionable")),
+        { class: "oss-toolbar", "data-guide-target": "watch-toolbar" },
+        el(
+          "div",
+          { class: "oss-search-row" },
+          searchInput,
+          sideSel,
+          el("label", { class: "rail-check" }, actChk, tr("filter_actionable")),
+        ),
+        renderEngineDrawer({ showShadow: true }),
       ),
-      renderEngineDrawer({ showShadow: true }),
+      tableHost,
     ),
   );
 
-  if (rows.length === 0) {
-    board.appendChild(el("section", { class: "card card-pad", "data-guide-target": "watch-cards" }, el("p", { class: "caption" }, pick("当前筛选条件下暂无信号。", "No matching signal evaluations."))));
-  } else {
-    board.appendChild(el("div", { class: "oss-signal-grid", "data-guide-target": "watch-cards" }, ...rows.map(renderSignalCard)));
-  }
+  // Collapsible signal engine & scan breakdown card at the bottom (like personal scan-engine-card)
+  const engineDetails = el(
+    "details",
+    { class: "card card-pad", "data-guide-target": "watch-kpi" },
+    el(
+      "summary",
+      { class: "co-card-title" },
+      el("strong", {}, `${pick("买卖信号引擎与扫描明细", "Signal Engine & Scan Details")} · ${activeEng}`),
+      el(
+        "span",
+        { class: "caption" },
+        `${tr("kpi_actionable")} ${sum.actionable_count ?? 0} · ${tr("kpi_watch")} ${sum.watch_count ?? 0} · ${tr("kpi_vetoed")} ${sum.vetoed_actionable_count ?? 0} · ${tr("kpi_quiet")} ${sum.quiet_count ?? 0}`,
+      ),
+    ),
+    el(
+      "div",
+      { class: "oss-kpis-4" },
+      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_actionable")), el("strong", {}, sum.actionable_count ?? 0)),
+      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_vetoed")), el("strong", {}, sum.vetoed_actionable_count ?? 0)),
+      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_watch")), el("strong", {}, sum.watch_count ?? 0)),
+      el("div", { class: "oss-kpi" }, el("span", {}, tr("kpi_quiet")), el("strong", {}, sum.quiet_count ?? 0)),
+    ),
+    rows.length
+      ? el("div", { class: "oss-signal-grid" }, ...rows.map(renderSignalCard))
+      : el("p", { class: "caption" }, pick("当前筛选条件下暂无信号评估卡片。", "No matching signal evaluations.")),
+  );
 
   const comps = payload.comparisons || {};
   const compIds = Object.keys(comps);
@@ -124,16 +250,17 @@ export async function renderWatchlistView(root, gen) {
     for (const cid of compIds) {
       const cRows = comps[cid] || [];
       if (!cRows.length) continue;
-      board.appendChild(
+      engineDetails.appendChild(
         el(
-          "section",
-          { class: "card card-pad" },
-          el("h2", { class: "page-title" }, `${tr("shadow_title")} · ${cid}`),
+          "div",
+          { class: "stack" },
+          el("h3", {}, `${tr("shadow_title")} · ${cid}`),
           el("div", { class: "oss-signal-grid" }, ...cRows.map(renderSignalCard)),
         ),
       );
     }
   }
+  board.appendChild(engineDetails);
 
   const guided = wrapWithGuide(board, {
     storageKey: "watch",
@@ -142,41 +269,41 @@ export async function renderWatchlistView(root, gen) {
     labelEn: "Watchlist Guide",
     steps: [
       {
-        nameZh: "信号总览",
-        nameEn: "KPIs",
-        target: "watch-kpi",
-        titleZh: "先看四格信号分布",
-        titleEn: "Start with the 4-tier signal count",
-        lookZh: "顶部四格统计当前全部标的在收盘时点触发的「可执行」「熔断拦截」「观察」与「静默」数量。",
-        lookEn: "Top tiles count actionable, veto-blocked, watch, and quiet evaluations at the latest session.",
-        readZh: `当前引擎 ${activeEng}：可执行 ${sum.actionable_count ?? 0}、熔断 ${sum.vetoed_actionable_count ?? 0}、观察 ${sum.watch_count ?? 0}。`,
-        readEn: `Active engine ${activeEng}: ${sum.actionable_count ?? 0} actionable, ${sum.vetoed_actionable_count ?? 0} vetoed, ${sum.watch_count ?? 0} watch.`,
-        whyZh: "熔断拦截说明技术面或估值达标，但被基本面护栏（如负自由现金流）拦下，避免掉入价值陷阱。",
-        whyEn: "Veto-blocked signals met price/valuation triggers but were stopped by fundamental guardrails (e.g. negative FCF).",
+        nameZh: "标的清单",
+        nameEn: "Tickers",
+        target: "watch-cards",
+        titleZh: "按信号优先级浏览全部观察标的",
+        titleEn: "Scan all watchlist tickers ranked by signal priority",
+        lookZh: "主表按「可执行 → 观察 → 熔断 → 静默」排序，一行内展示收盘价、1D/20D 涨跌、P/E 分位与信号状态；点击代码直达公司研究。",
+        lookEn: "Tickers rank from actionable to quiet with close, 1D/20D moves, P/E percentile, and signal pill; click any symbol for Company Research.",
+        readZh: `当前共跟踪 ${rawItems.length} 个标的，主引擎 ${activeEng} 标记可执行 ${sum.actionable_count ?? 0} 个、观察 ${sum.watch_count ?? 0} 个。`,
+        readEn: `Tracking ${rawItems.length} symbols; ${activeEng} flags ${sum.actionable_count ?? 0} actionable and ${sum.watch_count ?? 0} watch.`,
+        whyZh: "把价格动量、估值分位和信号状态并排展示，能先做全局筛选再挑重点标的进入深度复盘。",
+        whyEn: "Viewing momentum, valuation, and signals side by side helps triage before deep-diving individual tickers.",
       },
       {
-        nameZh: "切换引擎",
-        nameEn: "Engine",
+        nameZh: "筛选与引擎",
+        nameEn: "Filters",
         target: "watch-toolbar",
-        titleZh: "筛选方向并热切买卖信号引擎",
-        titleEn: "Filter side and hot-swap SignalEngine plugins",
-        lookZh: "左侧按买入/减仓或仅看可执行筛选；点右侧「信号引擎」胶囊可随时切换内置或自定义插件，并决定是否展开影子对比引擎。",
-        lookEn: "Filter buy/trim or actionable-only on the left; open the Engine pill on the right to switch plugins or toggle shadow comparisons.",
+        titleZh: "按代码/方向筛选，或热切信号插件",
+        titleEn: "Search symbols, filter side, or switch SignalEngine plugins",
+        lookZh: "左侧支持即时搜索代码/名称/板块并筛选买入/减仓或仅可执行；右侧「信号引擎」胶囊可热切插件或开启影子对比。",
+        lookEn: "Search symbols/sectors and filter buy/trim on the left; switch plugins or shadow engines via the Engine pill on the right.",
         readZh: `当前筛选：方向=${state.sideFilter}，仅可执行=${state.actionableOnly ? "是" : "否"}，影子对比=${state.includeCompare ? "开" : "关"}。`,
         readEn: `Active filter: side=${state.sideFilter}, actionableOnly=${state.actionableOnly}, shadow=${state.includeCompare}.`,
         whyZh: "策略逻辑与终端完全解耦，影子对比引擎只展示不发通知，方便你并行验证新策略。",
         whyEn: "Signal logic is decoupled from the terminal; shadow engines evaluate in parallel without firing alerts.",
       },
       {
-        nameZh: "卡片解读",
-        nameEn: "Cards",
-        target: "watch-cards",
-        titleZh: "看因子状态与强度阶梯，点击代码进公司研究",
-        titleEn: "Read factor chips and ladder, click ticker for deep dive",
-        lookZh: "每张卡片按严重度排序，底部标签展示各因子实时读数，展开「信号强度阶梯」可核对触发门槛；点击标的代码直接进入公司研究。",
-        lookEn: "Cards rank by severity. Chips show live factor values; expand the ladder to inspect thresholds or click any symbol to open Company Research.",
-        readZh: `当前共渲染 ${rows.length} 张主引擎评估卡片。`,
-        readEn: `Currently displaying ${rows.length} primary engine evaluation cards.`,
+        nameZh: "扫描明细",
+        nameEn: "Scan Details",
+        target: "watch-kpi",
+        titleZh: "展开查看四档统计与因子拆解卡片",
+        titleEn: "Expand for 4-tier counts and full factor cards",
+        lookZh: "底部折叠卡汇总可执行、观察、熔断与静默计数，展开即可逐项核对规则因子读数、熔断原因与强度阶梯。",
+        lookEn: "Expand the bottom card to inspect 4-tier counts, factor chips, veto reasons, and severity ladders.",
+        readZh: `可执行 ${sum.actionable_count ?? 0}、熔断 ${sum.vetoed_actionable_count ?? 0}、观察 ${sum.watch_count ?? 0}、静默 ${sum.quiet_count ?? 0}。`,
+        readEn: `Actionable ${sum.actionable_count ?? 0}, vetoed ${sum.vetoed_actionable_count ?? 0}, watch ${sum.watch_count ?? 0}, quiet ${sum.quiet_count ?? 0}.`,
         whyZh: "所有输入在进入引擎前已做严格 PIT 过滤，确保卡片里的结论绝不含未来数据。",
         whyEn: "Every input is strictly PIT-filtered before reaching the engine, guaranteeing zero look-ahead bias.",
       },
@@ -502,11 +629,12 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
       ),
     );
 
+    // Align with personal Slopberg's 4-tab structure: Overview / K-Line & Tech / Fundamentals & Calls / Ledger
+    const isFundamentalsTab = state.companyTab === "fundamentals" || state.companyTab === "calls";
     const tabDefs = [
       ["overview", tr("tab_co_overview")],
       ["kline", tr("tab_co_kline")],
       ["fundamentals", tr("tab_co_fund")],
-      ["calls", tr("tab_co_calls")],
       ["ledger", tr("tab_co_ledger")],
     ];
     const tabsBar = el(
@@ -517,7 +645,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
           "a",
           {
             href: `#company/${encodeURIComponent(sym)}`,
-            "aria-current": state.companyTab === key ? "page" : null,
+            "aria-current": (state.companyTab === key || (key === "fundamentals" && isFundamentalsTab)) ? "page" : null,
             onclick: (e) => {
               e.preventDefault();
               activateTab(key);
@@ -541,6 +669,31 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
       wrap.appendChild(renderKlineCard(bars, avgCost));
     }
 
+    if (state.companyTab === "kline" && bars.length) {
+      const latest = bars[bars.length - 1];
+      const closes = bars.map((b) => Number(b.close)).filter(Number.isFinite);
+      const hi52 = closes.length ? Math.max(...closes.slice(-252)) : null;
+      const lo52 = closes.length ? Math.min(...closes.slice(-252)) : null;
+      const dist200 = Number.isFinite(latest.close) && Number.isFinite(ind.sma200) && ind.sma200 > 0
+        ? ((latest.close / ind.sma200) - 1) * 100 : null;
+      const distHi = Number.isFinite(latest.close) && hi52 > 0 ? ((latest.close / hi52) - 1) * 100 : null;
+      wrap.appendChild(
+        el(
+          "section",
+          { class: "card card-pad" },
+          el("div", { class: "co-card-title" }, el("h2", {}, pick("技术结构指标", "Technical Structure Summary"))),
+          el(
+            "dl",
+            { class: "macro-facts" },
+            el("div", {}, el("dt", {}, "SMA20 / SMA50"), el("dd", {}, `${fmtNum(ind.sma20, 2)} / ${fmtNum(ind.sma50, 2)}`)),
+            el("div", {}, el("dt", {}, "SMA200"), el("dd", {}, `${fmtNum(ind.sma200, 2)}${dist200 != null ? ` (${fmtSigned(dist200, 1, "%")})` : ""}`)),
+            el("div", {}, el("dt", {}, "Wilder RSI(14)"), el("dd", {}, fmtNum(ind.rsi14, 1))),
+            el("div", {}, el("dt", {}, pick("52 周高 / 低", "52W High / Low")), el("dd", {}, `${fmtNum(hi52, 2)} / ${fmtNum(lo52, 2)}${distHi != null ? ` (${fmtSigned(distHi, 1, "%")})` : ""}`)),
+          ),
+        ),
+      );
+    }
+
     if (state.companyTab === "overview") {
       const sigSection = el(
         "section",
@@ -548,7 +701,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
         el(
           "div",
           { class: "co-card-title" },
-          el("h2", {}, `${pick("动态多因子买卖信号", "Dynamic Signal Evaluation")} · ${sigs.primary_engine_id || state.selectedEngine || "—"}`),
+          el("h2", {}, `${pick("趋势与规则信号摘要", "Trend & Rule Signal Summary")} · ${sigs.primary_engine_id || state.selectedEngine || "—"}`),
         ),
         evals.length ? el("div", { class: "oss-signal-grid" }, ...evals.map(renderSignalCard)) : el("p", { class: "caption" }, pick("暂无信号评估。", "No signal evaluation.")),
       );
@@ -571,7 +724,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
       }
     }
 
-    if (state.companyTab === "overview" || state.companyTab === "fundamentals") {
+    if (state.companyTab === "overview" || isFundamentalsTab) {
       if (val.available) {
         wrap.appendChild(
           el(
@@ -647,7 +800,7 @@ export async function renderCompanyView(root, gen, symbolFromRoute = null) {
       );
     }
 
-    if (state.companyTab === "overview" || state.companyTab === "calls") {
+    if (state.companyTab === "overview" || isFundamentalsTab) {
       const quarters = calls.quarters || [];
       const excerpts = calls.excerpts || [];
       const searchErr = calls.search_error || null;
