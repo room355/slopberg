@@ -220,3 +220,5 @@
   .mr-dxy-spark {width:100%}
   .mr-usd-tier-live .mr-usd-notes:not(:has(+ .mr-usd-tag)) {grid-column:1/-1}
 }
+.mr-vix-mode {padding:10px 0 4px}
+.mr-credit .mr-factors dd {font-variant-numeric:tabular-nums}

@@ -455,7 +455,7 @@
 .pnl-marker-compare,.pnl-single-compare { background:var(--pnl-compare) }
 .pnl-marker-compare { box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pnl-compare) }
 .pnl-marker { box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--amber) }
-.pnl-plot input { grid-column:2;width:100%;margin:0;accent-color:var(--amber);cursor:ew-resize }
+.pnl-plot input,#trade-pnl input[type=range] { grid-column:2;width:100%;margin:4px 0 0;accent-color:var(--amber);cursor:ew-resize }
 .pnl-dates { grid-column:2 }
 .pnl-readout {
   justify-content:flex-start;

@@ -161,7 +161,11 @@ Optional companion files in `./local/data/`:
    - Open a Macro indicator to compare 1Y/3Y/5Y/All history in Raw, YoY and MoM views. Verify changes in percentage points for rates and spreads, and percent changes against positive prior levels for indexes.
    - `live_sessions.json` contains FOMC press conference hawk-dove signals and bilingual segments. Include `started_at` for each session.
 
-4. For **optional market risk history**, save `./local/data/market_risk.json` as a regular file up to 5 MiB. Supply one snapshot, an array or the envelope below. Use finite numbers and omit unavailable metrics. Replace all sample values with sourced observations.
+4. For **market risk history**, either run the built-in zero-key collector:
+   ```bash
+   slopberg sync --data-dir ./local/data --market-risk
+   ```
+   (fetches Cboe VIX/VIX3M, Yahoo `^MOVE`/DXY/WTI/Copper/Gold, and RSP/SPY & QQQE/QQQ equal-weight breadth proxies while preserving any user-imported constituent breadth or dealer Gamma), or manually save `./local/data/market_risk.json` as a regular file up to 5 MiB. Supply one snapshot, an array or the envelope below. Use finite numbers and omit unavailable metrics. Replace all sample values with sourced observations.
 
    ```json
    {

@@ -637,84 +637,321 @@ function reviewTable(columns, rows, emptyText) {
   );
 }
 
-function renderSingleYearPnlCard(doc, personal) {
+function fmtSignedMoneyNode(value, currency = "USD") {
+  if (!Number.isFinite(value)) return el("span", {}, "—");
+  const cls = value > 0 ? "pnl-pos" : value < 0 ? "pnl-neg" : "";
+  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+  return el("span", { class: cls }, `${sign}${fmtMoney(Math.abs(value), currency)}`);
+}
+
+function fmtPpNode(current, prior) {
+  if (!Number.isFinite(current) || !Number.isFinite(prior)) return null;
+  const pp = current - prior;
+  const cls = pp > 0 ? "pnl-pos" : pp < 0 ? "pnl-neg" : "";
+  return el("span", { class: cls }, `${fmtSigned(pp, 2, " pp")}`);
+}
+
+function renderSingleYearPnlCard(doc, personal, onYearSelected = null) {
   const curves = doc.yearly_curves || {};
   const years = Object.keys(curves).sort();
   if (!years.length) return null;
+
   let activeYear = state.tradesPnlYear && curves[state.tradesPnlYear] ? state.tradesPnlYear : years[years.length - 1];
-  let metric = personal && state.tradesPnlMetric === "ytd_realized_pnl" ? "ytd_realized_pnl" : "ytd_return_pct";
+  const validMetrics = personal
+    ? ["ytd_return_pct", "ytd_total_pnl", "unrealized_pnl", "ytd_realized_pnl"]
+    : ["ytd_return_pct"];
+  let metric = validMetrics.includes(state.tradesPnlMetric) ? state.tradesPnlMetric : "ytd_return_pct";
+  let unrealizedUnit = state.tradesPnlUnit === "ratio" ? "ratio" : "amount";
   let comparePrior = state.tradesPnlComparePrior !== false;
 
-  const section = el("section", { class: "card cost-summary-card", "data-guide-target": "tr-yearly-daily" });
+  const section = el("section", {
+    id: "trade-pnl",
+    class: "trade-review",
+    "data-guide-target": "tr-yearly-daily",
+  });
+
+  const metricLabels = {
+    ytd_return_pct: pick("YTD 回报率 (%)", "YTD Return (%)"),
+    ytd_total_pnl: pick("YTD 总盈亏", "YTD Total P&L"),
+    unrealized_pnl: pick("账面浮盈亏", "Unrealized P&L"),
+    ytd_realized_pnl: pick("YTD 已实现盈亏", "YTD Realized P&L"),
+  };
+
   const draw = () => {
     const curRows = curves[activeYear] || [];
     const priorYear = String(Number(activeYear) - 1);
     const priorRows = curves[priorYear] || [];
     const hasPrior = priorRows.length >= 2;
-    const isMoney = metric === "ytd_realized_pnl";
     const latest = curRows.length ? curRows[curRows.length - 1] : null;
-    const latestVal = latest?.[metric];
-    const metricButtons = [
-      ["ytd_return_pct", pick("年度收益率 (TWR)", "YTD Return (TWR)")],
-      ...(personal ? [["ytd_realized_pnl", pick("YTD 已实现盈亏", "YTD Realized P&L")]] : []),
-    ];
+    const canToggleUnit = personal && metric === "unrealized_pnl" && curRows.some((r) => Number.isFinite(r.unrealized_return_pct));
+    const field = canToggleUnit && unrealizedUnit === "ratio" ? "unrealized_return_pct" : metric;
+    const isRatio = field === "ytd_return_pct" || field === "unrealized_return_pct";
+    const activeLabel = field === "unrealized_return_pct"
+      ? pick("账面收益率", "Unrealized Return")
+      : metricLabels[metric];
+
+    // Calendar-day aligned prior row for KPI comparison
+    let latestPrior = null;
+    if (hasPrior && latest) {
+      const mmdd = latest.mmdd || String(latest.date || "").slice(5);
+      for (const pr of priorRows) {
+        if ((pr.mmdd || String(pr.date || "").slice(5)) <= mmdd) latestPrior = pr;
+      }
+    }
+
+    const yoyCompare = (key, ratioMode) => {
+      if (!comparePrior || !latestPrior || !latest) return null;
+      const curV = latest[key];
+      const preV = latestPrior[key];
+      if (!Number.isFinite(curV) || !Number.isFinite(preV)) return null;
+      return el(
+        "small",
+        {},
+        `${pick("较", "vs")} ${latestPrior.date} `,
+        ratioMode ? fmtPpNode(curV, preV) : fmtSignedMoneyNode(curV - preV, "USD"),
+      );
+    };
+
+    // Peak tracker matching personal pnl-chart.js
+    const peakKey = personal && curRows.some((r) => Number.isFinite(r.ytd_total_pnl))
+      ? "ytd_total_pnl"
+      : "ytd_return_pct";
+    let peakRow = null;
+    for (const r of curRows) {
+      if (Number.isFinite(r[peakKey]) && (!peakRow || r[peakKey] > peakRow[peakKey])) peakRow = r;
+    }
+
+    const kpiStrip = personal
+      ? el(
+          "div",
+          { class: "pnl-kpis" },
+          el(
+            "article",
+            {},
+            el("span", {}, pick("YTD 总盈亏", "YTD Total P&L")),
+            el("strong", {}, fmtSignedMoneyNode(latest?.ytd_total_pnl, "USD")),
+            yoyCompare("ytd_total_pnl", false),
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, pick("当前账面浮盈亏", "Unrealized P&L")),
+            el("strong", {}, fmtSignedMoneyNode(latest?.unrealized_pnl, "USD")),
+            el(
+              "small",
+              {},
+              Number.isFinite(latest?.unrealized_return_pct)
+                ? `${pick("账面收益率", "Return")} ${fmtSigned(latest.unrealized_return_pct, 2, "%")}`
+                : "",
+              comparePrior && latestPrior && Number.isFinite(latest?.unrealized_pnl) && Number.isFinite(latestPrior?.unrealized_pnl)
+                ? [Number.isFinite(latest?.unrealized_return_pct) ? " · " : "", `${pick("较", "vs")} ${latestPrior.date} `, fmtSignedMoneyNode(latest.unrealized_pnl - latestPrior.unrealized_pnl, "USD")]
+                : null,
+            ),
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, pick("YTD 已实现盈亏", "YTD Realized P&L")),
+            el("strong", {}, fmtSignedMoneyNode(latest?.ytd_realized_pnl, "USD")),
+            yoyCompare("ytd_realized_pnl", false),
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, pick("年内盈亏峰值", "YTD Peak P&L")),
+            el(
+              "strong",
+              {},
+              peakKey === "ytd_total_pnl"
+                ? fmtSignedMoneyNode(peakRow?.ytd_total_pnl, "USD")
+                : signedValue(peakRow?.ytd_return_pct),
+            ),
+            el("small", {}, peakRow?.date || "—"),
+          ),
+        )
+      : el(
+          "div",
+          { class: "pnl-kpis" },
+          el(
+            "article",
+            {},
+            el("span", {}, `${activeYear} ${pick("YTD 回报率 (TWR)", "YTD Return (TWR)")}`),
+            el("strong", {}, signedValue(latest?.ytd_return_pct)),
+            yoyCompare("ytd_return_pct", true),
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, `${activeYear} SPY ${pick("同期", "Benchmark")}`),
+            el("strong", {}, signedValue(latest?.benchmark_ytd_return_pct)),
+            Number.isFinite(latest?.ytd_return_pct) && Number.isFinite(latest?.benchmark_ytd_return_pct)
+              ? el("small", {}, pick("超额 ", "Excess "), fmtPpNode(latest.ytd_return_pct, latest.benchmark_ytd_return_pct))
+              : null,
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, pick("年内收益率峰值", "YTD Peak Return")),
+            el("strong", {}, signedValue(peakRow?.ytd_return_pct)),
+            el("small", {}, peakRow?.date || "—"),
+          ),
+          el(
+            "article",
+            {},
+            el("span", {}, pick("统计交易日", "Sessions")),
+            el("strong", {}, String(curRows.length)),
+            el("small", {}, curRows.length ? `${curRows[0].date} → ${latest?.date}` : "—"),
+          ),
+        );
+
+    const readout = el("output", { class: "pnl-readout" });
+    let slider = null;
+    let chartSvg = null;
+
+    const inspectIndex = (rawIdx) => {
+      if (!chartSvg || !chartSvg.scrubRows?.length) return;
+      const idx = chartSvg.setScrubIndex(rawIdx);
+      const row = chartSvg.scrubRows[idx];
+      const pRow = chartSvg.alignedPriorRows?.[idx] || null;
+      if (slider) {
+        slider.value = String(idx);
+        slider.setAttribute("aria-valuetext", `${row.date} ${activeLabel}`);
+      }
+      const valNode = isRatio
+        ? signedValue(row[field])
+        : fmtSignedMoneyNode(row[field], "USD");
+      const parts = [
+        el("strong", {}, `${pick("日期", "Date")} ${row.date} · ${activeLabel} `, valNode),
+      ];
+      if (personal) {
+        parts.push(
+          el("span", {}, `${pick("YTD 总盈亏", "Total")} `, fmtSignedMoneyNode(row.ytd_total_pnl, "USD")),
+          el("span", {}, `${pick("账面浮盈亏", "Unrealized")} `, fmtSignedMoneyNode(row.unrealized_pnl, "USD")),
+          el("span", {}, `${pick("已实现盈亏", "Realized")} `, fmtSignedMoneyNode(row.ytd_realized_pnl, "USD")),
+        );
+      } else if (Number.isFinite(row.benchmark_ytd_return_pct)) {
+        parts.push(el("span", {}, `SPY `, signedValue(row.benchmark_ytd_return_pct)));
+      }
+      if (comparePrior && hasPrior) {
+        if (pRow && Number.isFinite(pRow[field])) {
+          const pVal = isRatio ? signedValue(pRow[field]) : fmtSignedMoneyNode(pRow[field], "USD");
+          const delta = isRatio
+            ? fmtPpNode(row[field], pRow[field])
+            : fmtSignedMoneyNode(row[field] - pRow[field], "USD");
+          parts.push(el("span", {}, `${pick("对比", "vs")} ${pRow.date} `, pVal, "（YoY ", delta, "）"));
+        } else {
+          parts.push(el("span", {}, `${pick("对比", "vs")} ${priorYear} ${pick("同日", "same-day")} —`));
+        }
+      }
+      readout.replaceChildren(...parts);
+    };
+
+    chartSvg = svgSingleYearCurve(curRows, priorRows, {
+      valueKey: field,
+      unit: isRatio ? "%" : "$",
+      showPrior: comparePrior && hasPrior,
+      yearLabel: activeYear,
+      priorLabel: priorYear,
+      onInspect: inspectIndex,
+    });
+
+    const scrubCount = chartSvg.scrubRows?.length || 0;
+    if (scrubCount >= 2) {
+      slider = el("input", {
+        type: "range",
+        "aria-label": pick("按交易日查看盈亏", "Inspect daily P&L by session"),
+        min: "0",
+        max: String(scrubCount - 1),
+        step: "1",
+        value: String(scrubCount - 1),
+        oninput: () => inspectIndex(Number(slider.value)),
+      });
+      inspectIndex(scrubCount - 1);
+    }
+
+    const availableMetrics = personal
+      ? validMetrics.filter((k) => k === "ytd_return_pct" || curRows.some((r) => Number.isFinite(r[k])))
+      : ["ytd_return_pct"];
 
     section.replaceChildren(
       el(
-        "div",
-        { class: "cost-summary-head" },
-        el("h2", {}, pick("单年逐日曲线（含去年同期叠加）", "Single-Year Daily Curve (vs Prior Year)")),
+        "header",
+        { class: "trade-review-head" },
+        el("h2", {}, `${pick("组合盈亏 · 单年逐日曲线", "Portfolio P&L · Daily Curve")} · ${activeYear}`),
         el(
-          "span",
-          {},
-          latestVal == null
-            ? "—"
-            : isMoney
-              ? `${activeYear}: ${fmtMoney(latestVal, "USD")}`
-              : `${activeYear}: ${fmtSigned(latestVal, 2, "%")}`,
+          "div",
+          { class: "trade-filters", role: "group", "aria-label": pick("选择年份", "Select year") },
+          ...years.map((yr) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-small",
+                "aria-pressed": String(yr === activeYear),
+                onclick: () => {
+                  activeYear = yr;
+                  state.tradesPnlYear = yr;
+                  draw();
+                },
+              },
+              yr,
+            ),
+          ),
         ),
       ),
+      kpiStrip,
       el(
         "div",
-        { class: "trade-filters" },
-        ...years.map((yr) =>
-          el(
-            "button",
-            {
-              type: "button",
-              class: "btn btn-small",
-              "aria-pressed": String(yr === activeYear),
-              onclick: () => {
-                activeYear = yr;
-                state.tradesPnlYear = yr;
-                draw();
+        { class: "pnl-controls" },
+        el(
+          "div",
+          { class: "trade-filters", role: "group", "aria-label": pick("盈亏指标", "Metric") },
+          ...availableMetrics.map((key) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-small",
+                "aria-pressed": String(metric === key),
+                onclick: () => {
+                  metric = key;
+                  state.tradesPnlMetric = key;
+                  draw();
+                },
               },
-            },
-            yr,
+              metricLabels[key],
+            ),
           ),
         ),
-        ...metricButtons.map(([key, label]) =>
-          el(
-            "button",
-            {
-              type: "button",
-              class: "btn btn-small",
-              "aria-pressed": String(metric === key),
-              onclick: () => {
-                metric = key;
-                state.tradesPnlMetric = key;
-                draw();
-              },
-            },
-            label,
-          ),
-        ),
+        canToggleUnit
+          ? el(
+              "div",
+              { class: "trade-filters", role: "group", "aria-label": pick("盈亏单位", "Unit") },
+              ...[["amount", pick("金额 ($)", "Amount ($)")], ["ratio", pick("收益率 (%)", "Return (%)")]].map(([u, label]) =>
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-small",
+                    "aria-pressed": String(unrealizedUnit === u),
+                    onclick: () => {
+                      unrealizedUnit = u;
+                      state.tradesPnlUnit = u;
+                      draw();
+                    },
+                  },
+                  label,
+                ),
+              ),
+            )
+          : null,
         hasPrior
           ? el(
               "button",
               {
                 type: "button",
                 class: "btn btn-small",
+                "data-compare": "toggle",
                 "aria-pressed": String(comparePrior),
                 onclick: () => {
                   comparePrior = !comparePrior;
@@ -722,23 +959,39 @@ function renderSingleYearPnlCard(doc, personal) {
                   draw();
                 },
               },
-              pick(`叠加 ${priorYear}`, `Overlay ${priorYear}`),
+              pick(`对比 ${priorYear} 同日 (YoY)`, `Overlay ${priorYear} (YoY)`),
             )
           : null,
       ),
       el(
         "div",
         { class: "portfolio-research" },
-        svgSingleYearCurve(curRows, priorRows, {
-          valueKey: metric,
-          unit: isMoney ? "$" : "%",
-          showPrior: comparePrior && hasPrior,
-          yearLabel: activeYear,
-          priorLabel: priorYear,
-        }),
+        el("div", { class: "pnl-stage" }, chartSvg),
+        slider,
+      ),
+      scrubCount >= 2 ? readout : null,
+      el(
+        "footer",
+        { class: "trade-review-help" },
+        pick(
+          "悬停曲线或拖动滑块可逐日对照当年与去年同日数据（FIFO 口径，不含分红利息）。",
+          "Hover the curve or drag the slider to inspect daily FIFO values against the same calendar day last year.",
+        ),
       ),
     );
   };
+
+  if (typeof onYearSelected === "function") {
+    onYearSelected((yr) => {
+      const key = String(yr);
+      if (!curves[key]) return;
+      activeYear = key;
+      state.tradesPnlYear = key;
+      draw();
+      section.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    });
+  }
+
   draw();
   return section;
 }
@@ -761,6 +1014,10 @@ function renderTradePnl(doc, personal) {
       [pick("交易日", "Trading Days"), history.length],
     ]),
   ];
+  let selectCurveYear = null;
+  const singleYearCard = renderSingleYearPnlCard(doc, personal, (fn) => {
+    selectCurveYear = fn;
+  });
   return el("div", {},
     el("div", { class: "oss-kpis-4", "data-guide-target": "tr-kpi" },
       ...kpis.map(([label, value]) => el("div", { class: "oss-kpi" }, el("span", {}, label), el("strong", {}, value))),
@@ -774,12 +1031,14 @@ function renderTradePnl(doc, personal) {
         keyA: "cumulative_return_pct", keyB: "benchmark_cumulative_return_pct", dateKey: "as_of", unit: "%",
       })),
     ),
-    renderSingleYearPnlCard(doc, personal),
+    singleYearCard,
     el("section", { class: "trade-review", "data-guide-target": "tr-annual" },
       el("div", { class: "trade-review-head" }, el("h2", {}, pick("年度时间加权收益 vs SPY", "Annual Return vs SPY"))),
       annual.length > 0 && el("div", { class: "portfolio-research oss-svg-box" }, svgAnnualReturnsChart(annual)),
       reviewTable([
-        [pick("年份", "Year"), row => row.year],
+        [pick("年份", "Year"), row => selectCurveYear
+          ? el("button", { type: "button", class: "btn btn-small", onclick: () => selectCurveYear(row.year) }, String(row.year))
+          : row.year],
         [pick("组合", "Portfolio TWR"), row => signedValue(row.portfolio_return_pct), "trade-number"],
         ["SPY", row => signedValue(row.benchmark_return_pct), "trade-number"],
         [pick("超额收益", "Excess"), row => signedValue(row.excess_pct), "trade-number"],

@@ -45,6 +45,7 @@ from slopberg.providers import (
 )
 from slopberg.providers.liquidity_public import sync_liquidity_snapshot
 from slopberg.providers.macro_public import sync_macro_calendar
+from slopberg.providers.market_risk_public import sync_market_risk
 from slopberg.sdk.replay import format_replay_markdown, replay_engine
 from slopberg.sdk.verify import format_verification_markdown, verify_engine
 from slopberg.signals.contracts import SignalSide
@@ -452,8 +453,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
     do_macro_cal = bool(getattr(args, "macro_calendar", False))
     do_liquidity = bool(getattr(args, "liquidity", False))
-    if not symbols and not macro_ids and not sec_pairs and not do_macro_cal and not do_liquidity:
-        print("Specify at least one of --symbols, --macro, --sec-cik, --macro-calendar, or --liquidity.", file=sys.stderr)
+    do_market_risk = bool(getattr(args, "market_risk", False))
+    if not symbols and not macro_ids and not sec_pairs and not do_macro_cal and not do_liquidity and not do_market_risk:
+        print(
+            "Specify at least one of --symbols, --macro, --sec-cik, --macro-calendar, --liquidity, or --market-risk.",
+            file=sys.stderr,
+        )
         return 2
 
     summary: dict[str, Any] = {
@@ -463,6 +468,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         "fundamentals": {},
         "macro_calendar": None,
         "liquidity": None,
+        "market_risk": None,
     }
     try:
         if symbols:
@@ -501,6 +507,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
         if do_liquidity:
             summary["liquidity"] = sync_liquidity_snapshot(target_dir)
+
+        if do_market_risk:
+            summary["market_risk"] = sync_market_risk(target_dir)
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Sync failed: {exc}", file=sys.stderr)
         return 1
@@ -528,6 +537,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 f"settlements={lq['settlements_count']}, funding_days={lq['funding_days']}"
             )
             for warn in lq.get("warnings") or ():
+                print(f"  [warn] {warn}", file=sys.stderr)
+        if summary["market_risk"]:
+            mr = summary["market_risk"]
+            print(
+                f"  market_risk   : snapshots={mr['snapshots']}, as_of={mr['latest_as_of']}, "
+                f"vix={mr['vix']}, vix3m={mr['vix3m']}, move={mr['move_index']}, "
+                f"cross={','.join(mr.get('cross_keys') or ()) or 'none'}"
+            )
+            for warn in mr.get("warnings") or ():
                 print(f"  [warn] {warn}", file=sys.stderr)
     return 0
 
@@ -621,6 +639,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--liquidity",
         action="store_true",
         help="Fetch official NY Fed (SOFR/EFFR/RP/SRF), Treasury (TGA/MSPD/Auctions) & FRED H.4.1 into liquidity.json",
+    )
+    p_sync.add_argument(
+        "--market-risk",
+        action="store_true",
+        help="Fetch public Cboe VIX/VIX3M, MOVE, DXY/WTI/Copper/Gold & equal-weight breadth proxies into market_risk.json",
     )
     p_sync.add_argument("--sec-cik", action="append", help="Repeatable SYMBOL=CIK pair for SEC EDGAR fundamentals")
     p_sync.add_argument("--sec-user-agent", help="Contact User-Agent for SEC EDGAR (or SLOPBERG_SEC_USER_AGENT)")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 from itertools import groupby
@@ -20,6 +20,7 @@ from slopberg.core.pit import (
     parse_instant, parse_iso_date,
 )
 from slopberg.core.privacy import PrivacyMode
+from slopberg.core.trend_monitor import build_systematic_triggers
 from slopberg.mcp import McpContext
 from slopberg.signals.runner import evaluation_sort_key
 
@@ -459,36 +460,180 @@ def _recent_vix_inversion(series: Sequence[Mapping[str, Any]], spy: Mapping[str,
     return any(d >= earliest and (ratios.get(d) or 0) >= 1.0 for d in sorted(sessions)[-5:])
 
 
-def _credit_conditions(
-    macro: Mapping[str, Mapping[str, Any]], snapshot: MarketRiskSnapshot | None,
+def _vix_streak_meta(series: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute current contango/inversion streak and most recent regime flip."""
+    dated = [(str(pt["date"]), float(pt["ratio"])) for pt in series if _is_finite_number(pt.get("ratio"))]
+    if not dated:
+        return {"state_zh": None, "state_en": None, "streak_sessions": 0, "streak_start": None, "latest_change": None}
+    state_of = lambda r: "inverted" if r >= 1.0 else "contango"
+    labels = {"inverted": ("倒挂", "Inverted"), "contango": ("升水", "Contango")}
+    cur_state = state_of(dated[-1][1])
+    streak_start = dated[-1][0]
+    streak_sessions = 1
+    latest_change: dict[str, Any] | None = None
+    for idx in range(len(dated) - 2, -1, -1):
+        st = state_of(dated[idx][1])
+        if st == cur_state:
+            streak_sessions += 1
+            streak_start = dated[idx][0]
+        else:
+            b_zh, b_en = labels[st]
+            a_zh, a_en = labels[cur_state]
+            latest_change = {
+                "day": dated[idx + 1][0],
+                "before_zh": b_zh,
+                "after_zh": a_zh,
+                "before_en": b_en,
+                "after_en": a_en,
+            }
+            break
+    s_zh, s_en = labels[cur_state]
+    return {
+        "state_zh": s_zh,
+        "state_en": s_en,
+        "streak_sessions": streak_sessions,
+        "streak_start": streak_start,
+        "latest_change": latest_change,
+    }
+
+
+def _series_stats(
+    points: Sequence[tuple[date, float]],
+    *,
+    is_spread_bp: bool = False,
 ) -> dict[str, Any]:
+    if not points:
+        return {"as_of": None, "change_5d": None, "change_5d_pct": None, "percentile_3y": None, "percentile_5y": None}
+    ordered = sorted(points, key=lambda x: x[0])
+    latest_day, latest_val = ordered[-1]
+    change_5d = None
+    change_5d_pct = None
+    if len(ordered) >= 6:
+        prev_val = ordered[-6][1]
+        diff = latest_val - prev_val
+        if isfinite(diff):
+            change_5d = round(diff, 1 if is_spread_bp else 2)
+        if prev_val > 0 and isfinite(latest_val / prev_val):
+            change_5d_pct = round((latest_val / prev_val - 1.0) * 100.0, 2)
+
+    def _pct_rank(window_days: int, min_obs: int) -> float | None:
+        cutoff_day = _safe_shift_date(latest_day, -window_days)
+        vals = [v for d, v in ordered if d >= cutoff_day]
+        if len(vals) < min_obs:
+            return None
+        below_or_eq = sum(1 for v in vals if v <= latest_val)
+        return round(100.0 * below_or_eq / len(vals), 1)
+
+    return {
+        "as_of": latest_day.isoformat(),
+        "change_5d": change_5d,
+        "change_5d_pct": change_5d_pct,
+        "percentile_3y": _pct_rank(365 * 3, 180),
+        "percentile_5y": _pct_rank(365 * 5, 950),
+    }
+
+
+def _credit_conditions(
+    macro: Mapping[str, Mapping[str, Any]],
+    snapshot: MarketRiskSnapshot | None,
+    *,
+    ctx: McpContext | None = None,
+    resolved_day: date | None = None,
+    cutoff: datetime | None = None,
+    snapshots: Sequence[MarketRiskSnapshot] = (),
+    spy_ret_5d_pct: float | None = None,
+) -> dict[str, Any]:
+    def to_bp(value: float, unit: Any) -> float:
+        if str(unit or "").strip().lower() in {"bp", "bps", "basis points", "basis_points"}:
+            return value
+        return round(value * 100.0, 6)
+
     def spread_bp(series: str, fallback: float | None) -> float | None:
         point = macro.get(series, {})
         value = _as_float(point.get("value"))
         if value is None:
             return fallback
-        # FRED publishes both OAS series in percent. Older local syncs labeled IG as "index".
-        if str(point.get("unit", "")).strip().lower() in {"bp", "bps", "basis points", "basis_points"}:
-            return value
-        return _as_float(round(value * 100, 6))
+        return _as_float(to_bp(value, point.get("unit", "")))
+
+    def load_macro_tape(series_id: str, *, as_bp: bool = False) -> list[tuple[date, float]]:
+        if ctx is None or resolved_day is None or cutoff is None:
+            return []
+        try:
+            raw = ctx.provider.get_macro_series(series_id, as_of=resolved_day, cutoff_instant=cutoff)
+        except (NotImplementedError, OSError, ValueError):
+            return []
+        by_day: dict[date, float] = {}
+        for pt in sorted(raw, key=lambda p: (p.observation_date, p.known_at, p.revision)):
+            if not is_visible(pt.observation_date, pt.known_at, as_of=resolved_day, cutoff_instant=cutoff):
+                continue
+            val = _as_float(pt.value)
+            if val is None:
+                continue
+            by_day[pt.observation_date] = to_bp(val, pt.unit) if as_bp else val
+        return sorted(by_day.items())
 
     hy = spread_bp("BAMLH0A0HYM2", snapshot.hy_oas_bp if snapshot else None)
     ig = spread_bp("BAMLC0A0CM", snapshot.ig_oas_bp if snapshot else None)
     nfci = _as_float(macro.get("NFCI", {}).get("value"))
     if nfci is None and snapshot:
         nfci = snapshot.nfci
-    if hy is None:
-        tone, zh, en = "muted", "高收益债利差暂缺", "HY unavailable"
-    elif hy >= 550:
-        tone, zh, en = "alert", "警戒", "Alert"
-    elif hy >= 400:
-        tone, zh, en = "watch", "观察", "Watch"
+    move_val = snapshot.move_index if snapshot else None
+
+    hy_stats = _series_stats(load_macro_tape("BAMLH0A0HYM2", as_bp=True), is_spread_bp=True)
+    ig_stats = _series_stats(load_macro_tape("BAMLC0A0CM", as_bp=True), is_spread_bp=True)
+    nfci_stats = _series_stats(load_macro_tape("NFCI", as_bp=False), is_spread_bp=False)
+    move_tape = [(s.as_of, float(s.move_index)) for s in snapshots if _is_finite_number(s.move_index)]
+    move_stats = _series_stats(move_tape, is_spread_bp=False)
+
+    hy_5d = hy_stats["change_5d"]
+    ig_5d = ig_stats["change_5d"]
+    move_5d_pct = move_stats["change_5d_pct"]
+    pct_5y_high = any((s["percentile_5y"] or 0.0) >= 80.0 for s in (hy_stats, ig_stats))
+
+    if hy is None and ig is None and move_val is None and nfci is None:
+        tone, status, zh, en = "muted", "unavailable", "高收益债利差暂缺", "HY unavailable"
+    elif (
+        (hy is not None and hy >= 550.0)
+        or (hy_5d is not None and hy_5d >= 30.0)
+        or (ig_5d is not None and ig_5d >= 15.0)
+        or pct_5y_high
+        or (move_val is not None and move_val >= 120.0 and (move_5d_pct or 0.0) >= 10.0)
+    ):
+        tone, status = "alert", "credit_stress"
+        zh, en = "信用利差走阔或债市波动抬升", "Credit Stress / Widening"
+    elif (
+        spy_ret_5d_pct is not None
+        and spy_ret_5d_pct <= -1.0
+        and hy_5d is not None
+        and hy_5d < 0.0
+        and (ig_5d is None or ig_5d < 0.0)
+    ):
+        tone, status = "calm", "unconfirmed_panic"
+        zh, en = "股市回落但信用利差收窄（暂未确认恐慌）", "Unconfirmed Panic (Spreads Tighter)"
+    elif (hy is not None and hy >= 400.0) or (nfci is not None and nfci > 0.0):
+        tone, status = "watch", "watch"
+        zh, en = "观察", "Watch"
+    elif hy is None:
+        tone, status = "muted", "partial"
+        zh, en = "高收益债利差暂缺", "HY unavailable"
     else:
-        tone, zh, en = "calm", "平稳", "Calm"
+        tone, status = "calm", "calm"
+        zh, en = "平稳", "Calm"
+
     return {
-        "hy_oas_bp": hy, "ig_oas_bp": ig, "nfci": nfci,
-        "move_index": snapshot.move_index if snapshot else None,
-        "posture": tone, "tone": tone, "summary_zh": zh, "summary_en": en,
+        "hy_oas_bp": hy,
+        "ig_oas_bp": ig,
+        "nfci": nfci,
+        "move_index": move_val,
+        "hy_detail": {"change_5d_bp": hy_5d, "percentile_3y": hy_stats["percentile_3y"], "percentile_5y": hy_stats["percentile_5y"], "as_of": hy_stats["as_of"]},
+        "ig_detail": {"change_5d_bp": ig_5d, "percentile_3y": ig_stats["percentile_3y"], "percentile_5y": ig_stats["percentile_5y"], "as_of": ig_stats["as_of"]},
+        "move_detail": {"change_5d_pts": move_stats["change_5d"], "change_5d_pct": move_5d_pct, "percentile_3y": move_stats["percentile_3y"], "percentile_5y": move_stats["percentile_5y"], "as_of": move_stats["as_of"]},
+        "nfci_detail": {"change_5d": nfci_stats["change_5d"], "percentile_3y": nfci_stats["percentile_3y"], "percentile_5y": nfci_stats["percentile_5y"], "as_of": nfci_stats["as_of"]},
+        "confirmation_status": status,
+        "posture": tone,
+        "tone": tone,
+        "summary_zh": zh,
+        "summary_en": en,
     }
 
 
@@ -1521,7 +1666,7 @@ def _attach_forward_returns(
     as_of: date,
     *,
     decision_excess_horizons: tuple[int, ...] = (20,),
-) -> None:
+) -> dict[str, tuple[Bar, ...]]:
     """Load each symbol once, bounded by its earliest visible event and the requested close."""
     starts: dict[str, date] = {}
     for rows, key in ((transactions, "trade_date"), (decisions, "as_of")):
@@ -1529,7 +1674,7 @@ def _attach_forward_returns(
             symbol = row["symbol"]
             starts[symbol] = min(starts.get(symbol, as_of), parse_iso_date(row[key]))
     if not starts:
-        return
+        return {}
     starts["SPY"] = min(starts.values())
     cutoff = close_cutoff(as_of)
     prices: dict[str, tuple[Bar, ...]] = {}
@@ -1549,6 +1694,7 @@ def _attach_forward_returns(
             prices[event["symbol"]], spy, day=parse_iso_date(event["as_of"]), side=event["side"],
             excess_horizons=decision_excess_horizons,
         )
+    return prices
 
 
 def _attribution_summary(transactions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1571,54 +1717,106 @@ def _yearly_daily_curves(
     transactions: Sequence[Mapping[str, Any]] | None = None,
     *,
     personal: bool = False,
+    symbol_bars: Mapping[str, tuple[list[str], list[float]]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build per-year daily YTD return curves (plus personal-only YTD realized P&L)."""
-    realized_by_day: dict[str, float] = defaultdict(float)
+    """Build per-year daily YTD return curves (plus personal-only daily FIFO MTM & realized P&L)."""
+    tx_list: list[Mapping[str, Any]] = []
     if personal and transactions:
-        lots: dict[str, deque[tuple[float, float]]] = defaultdict(deque)
-        for tx in transactions:
+        tx_list = sorted(
+            (tx for tx in transactions if tx.get("symbol") and tx.get("action") in ("buy", "sell")),
+            key=lambda tx: (str(tx.get("trade_date", "")), str(tx.get("known_at", ""))),
+        )
+    bars_lookup = symbol_bars or {}
+
+    def _close_on_or_before(sym: str, day_str: str) -> float | None:
+        entry = bars_lookup.get(sym)
+        if not entry:
+            return None
+        dates, closes = entry
+        pos = bisect_right(dates, day_str) - 1
+        return closes[pos] if pos >= 0 else None
+
+    def _mark_lots(open_lots: Mapping[str, deque[tuple[float, float]]], day_str: str) -> tuple[float, float]:
+        total_cost = 0.0
+        total_unrl = 0.0
+        for sym, sym_lots in open_lots.items():
+            if not sym_lots:
+                continue
+            qty_sum = 0.0
+            cost_sum = 0.0
+            for q, basis in sym_lots:
+                qty_sum += q
+                cost_sum += q * basis
+            if qty_sum <= 1e-9:
+                continue
+            total_cost += cost_sum
+            px = _close_on_or_before(sym, day_str)
+            if px is not None:
+                total_unrl += qty_sum * px - cost_sum
+        return total_cost, total_unrl
+
+    lots: dict[str, deque[tuple[float, float]]] = defaultdict(deque)
+    tx_cursor = 0
+
+    def _advance_txs_through(day_str: str, active_year: str | None) -> float:
+        nonlocal tx_cursor
+        realized_delta = 0.0
+        while tx_cursor < len(tx_list) and str(tx_list[tx_cursor]["trade_date"]) <= day_str:
+            tx = tx_list[tx_cursor]
+            tx_cursor += 1
             action = tx.get("action")
             qty = float(tx.get("quantity") or 0.0)
             price = float(tx.get("price") or 0.0)
             fees = float(tx.get("fees") or 0.0)
-            sym = tx.get("symbol")
-            if not sym or qty <= 0 or action not in ("buy", "sell"):
+            sym = str(tx.get("symbol") or "")
+            if not sym or qty <= 0:
                 continue
             if action == "buy":
                 lots[sym].append((qty, price + fees / qty))
                 continue
             unit_proceeds = price - fees / qty
             rem = qty
-            day_pnl = 0.0
+            tx_pnl = 0.0
             while rem > 1e-9 and lots[sym]:
                 avail, basis = lots[sym].popleft()
                 matched = min(rem, avail)
-                day_pnl += matched * (unit_proceeds - basis)
+                tx_pnl += matched * (unit_proceeds - basis)
                 rem -= matched
                 if avail - matched > 1e-9:
                     lots[sym].appendleft((avail - matched, basis))
-            if day_pnl:
-                realized_by_day[str(tx["trade_date"])] += day_pnl
+            if active_year and str(tx["trade_date"]).startswith(f"{active_year}-"):
+                realized_delta += tx_pnl
+        return realized_delta
 
     curves: dict[str, list[dict[str, Any]]] = {}
     prior_nav_end: float | None = None
     prior_bench_end: float | None = None
+    prior_unrl_end: float | None = None
     for year, group in groupby(points, key=lambda pt: int(pt["as_of"][:4])):
         sessions = list(group)
         if not sessions:
             continue
+        year_str = str(year)
         base_nav = prior_nav_end
         if base_nav is None or base_nav <= 0:
             first_nav = _as_float(sessions[0].get("nav_index"))
             base_nav = first_nav if first_nav and first_nav > 0 else 100.0
         base_bench = prior_bench_end if prior_bench_end is not None else 0.0
 
-        year_tx_days = sorted(d for d in realized_by_day if d.startswith(f"{year}-"))
-        tx_idx = 0
+        # Establish prior-year baseline unrealized P&L for true YTD total P&L accounting.
+        year_start_unrl = 0.0
+        if personal:
+            _advance_txs_through(f"{year - 1}-12-31", None)
+            if prior_unrl_end is not None:
+                year_start_unrl = prior_unrl_end
+            elif any(lots.values()):
+                _, year_start_unrl = _mark_lots(lots, f"{year - 1}-12-31")
+
         cum_realized = 0.0
         rows: list[dict[str, Any]] = []
         last_nav = base_nav
         last_bench = prior_bench_end
+        last_unrl = year_start_unrl
         for pt in sessions:
             day = str(pt["as_of"])
             nav = _as_float(pt.get("nav_index"))
@@ -1634,9 +1832,7 @@ def _yearly_daily_curves(
             if bench_cum is not None and base_bench is not None and base_bench > -100:
                 bench_ytd = round(((1.0 + bench_cum / 100.0) / (1.0 + base_bench / 100.0) - 1.0) * 100.0, 4)
                 last_bench = bench_cum
-            while tx_idx < len(year_tx_days) and year_tx_days[tx_idx] <= day:
-                cum_realized += realized_by_day[year_tx_days[tx_idx]]
-                tx_idx += 1
+
             row: dict[str, Any] = {
                 "date": day,
                 "mmdd": day[5:],
@@ -1644,11 +1840,20 @@ def _yearly_daily_curves(
                 "benchmark_ytd_return_pct": bench_ytd,
             }
             if personal:
+                cum_realized += _advance_txs_through(day, year_str)
+                open_cost, unrl = _mark_lots(lots, day)
+                last_unrl = unrl
+                ytd_total = (unrl - year_start_unrl) + cum_realized
                 row["ytd_realized_pnl"] = round(cum_realized, 2)
+                row["unrealized_pnl"] = round(unrl, 2)
+                row["unrealized_return_pct"] = round(unrl / open_cost * 100.0, 4) if open_cost > 1e-9 else None
+                row["ytd_total_pnl"] = round(ytd_total, 2)
             rows.append(row)
-        curves[str(year)] = rows
+        curves[year_str] = rows
         prior_nav_end = last_nav
         prior_bench_end = last_bench
+        if personal:
+            prior_unrl_end = last_unrl
     return curves
 
 
@@ -1687,8 +1892,11 @@ def build_trades_view(
     ledger_status = "redacted_analytics"
     truncated = bool(hist_data.get("truncated"))
     personal = ctx.privacy_mode is PrivacyMode.PERSONAL
+    symbol_bars: dict[str, tuple[list[str], list[float]]] = {}
     if personal:
         resolved = hist_env["as_of"]
+        resolved_day = parse_iso_date(resolved)
+        cutoff = close_cutoff(resolved_day)
         tx_args: dict[str, Any] = {"view": "transactions", "as_of": resolved}
         dec_args: dict[str, Any] = {"event_types": ["decisions"], "as_of": resolved}
         tx_env, all_txs, tx_trunc = _call_mcp_all_pages(
@@ -1705,8 +1913,11 @@ def build_trades_view(
         # Stable sort preserves broker order when execution clocks are tied.
         all_txs.sort(key=lambda tx: (tx["trade_date"], tx["known_at"]))
         realized = _realized_by_symbol(all_txs)
-        _attach_forward_returns(ctx, all_txs, all_decs, parse_iso_date(resolved))
+        fetched_prices = _attach_forward_returns(ctx, all_txs, all_decs, resolved_day)
         attribution = _attribution_summary(all_txs)
+        for sym, sym_bars in fetched_prices.items():
+            if sym_bars:
+                symbol_bars[sym] = ([b.date.isoformat() for b in sym_bars], [float(b.close) for b in sym_bars])
         transactions = list(reversed(all_txs))
         decisions = list(reversed(all_decs))
         ledger_status = "ready" if transactions else "empty"
@@ -1730,7 +1941,12 @@ def build_trades_view(
         },
         "history": points,
         "annual_returns": _annual_returns(points),
-        "yearly_curves": _yearly_daily_curves(points, list(reversed(transactions)) if personal else None, personal=personal),
+        "yearly_curves": _yearly_daily_curves(
+            points,
+            list(reversed(transactions)) if personal else None,
+            personal=personal,
+            symbol_bars=symbol_bars if personal else None,
+        ),
         "realized_by_symbol": realized,
         "attribution_summary": attribution,
         "transactions": transactions,
@@ -2115,15 +2331,39 @@ def build_market_risk_view(
     cutoff = parse_instant(cutoff_instant) if cutoff_instant else close_cutoff(resolved_day)
     snapshots = _market_snapshots(ctx, resolved_day, cutoff)
     snapshot = snapshots[-1] if snapshots else None
-    credit = _credit_conditions(all_macro, snapshot)
     spy_args = {"dataset": "prices", "symbols": ["SPY"], "interval": "1d", **clock}
     spy_env = call_trailing("get_time_series", spy_args, list_key="points", tail_limit=None)
     spy_data = spy_env.get("data") or {}
     spy = {pt["date"]: float(pt["close"]) for pt in spy_data.get("points") or []}
-    sectors = _sector_strength(ctx, resolved_day, cutoff, spy, snapshot)
     spy_closes = list(spy.values())[-220:]
+    spy_ret_5d_pct = (
+        round((spy_closes[-1] / spy_closes[-6] - 1.0) * 100.0, 2)
+        if len(spy_closes) >= 6 and spy_closes[-6] > 0
+        else None
+    )
+    credit = _credit_conditions(
+        all_macro,
+        snapshot,
+        ctx=ctx,
+        resolved_day=resolved_day,
+        cutoff=cutoff,
+        snapshots=snapshots,
+        spy_ret_5d_pct=spy_ret_5d_pct,
+    )
+    sectors = _sector_strength(ctx, resolved_day, cutoff, spy, snapshot)
     spy_last = spy_closes[-1] if spy_closes else None
     spx_est = round(spy_last * 10.0, 2) if spy_last is not None else None
+
+    trigger_bars: dict[str, tuple[Bar, ...]] = {}
+    for sym in ("SPY", "QQQ"):
+        try:
+            raw_b = ctx.provider.get_bars(sym, as_of=resolved_day, cutoff_instant=cutoff)
+            causal_b = filter_causal_bars(raw_b, as_of=resolved_day, cutoff_instant=cutoff)
+            if causal_b:
+                trigger_bars[sym] = causal_b
+        except (NotImplementedError, OSError, ValueError):
+            continue
+    systematic_triggers = build_systematic_triggers(trigger_bars)
 
     macro_vix: list[MacroPoint] = []
     if "VIXCLS" in all_macro:
@@ -2133,6 +2373,7 @@ def build_market_risk_view(
             if is_visible(p.observation_date, p.known_at, as_of=resolved_day, cutoff_instant=cutoff)
         ]
     vix_series = _vix_history(snapshots, macro_vix, spy)
+    vix_streak = _vix_streak_meta(vix_series)
     latest = vix_series[-1] if vix_series else {}
     vix_val = latest.get("vix")
     vix3m_val = snapshot.vix3m if not latest and snapshot else latest.get("vix3m")
@@ -2199,7 +2440,12 @@ def build_market_risk_view(
     gold_val = gold_info["value"]
 
     dxy_series: list[dict[str, Any]] = []
-    if is_demo and dxy_val is not None:
+    for snap in snapshots[-60:]:
+        snap_cross = {k: dict(v) for k, v in snap.cross_market}
+        dxy_pt = _as_float((snap_cross.get("dxy") or {}).get("value"))
+        if dxy_pt is not None:
+            dxy_series.append({"date": snap.as_of.isoformat(), "value": round(dxy_pt, 2)})
+    if not dxy_series and is_demo and dxy_val is not None:
         start_val = dxy_val / (1.0 + (dxy_20d_pct or 0.0) / 100.0)
         day15_val = dxy_val / (1.0 + (dxy_5d_pct or 0.0) / 100.0)
         for i in range(21):
@@ -2210,6 +2456,35 @@ def build_market_risk_view(
                 frac = (i - 15) / 5.0
                 val = day15_val + (dxy_val - day15_val) * frac
             dxy_series.append({"date": _safe_shift_date(resolved_day, -(20 - i)).isoformat(), "value": round(val, 2)})
+
+    def _latest_cross_entry(key: str) -> tuple[str | None, Mapping[str, Any]]:
+        if isinstance(cross.get(key), Mapping):
+            return (snapshot.as_of.isoformat() if snapshot else None), cross[key]
+        for snap in reversed(snapshots[-5:]):
+            snap_cross = {k: dict(v) for k, v in snap.cross_market}
+            if isinstance(snap_cross.get(key), Mapping):
+                return snap.as_of.isoformat(), snap_cross[key]
+        return None, {}
+
+    equal_weight_proxies: list[dict[str, Any]] = []
+    for pair_label, raw_key in (
+        ("RSP / SPY", "rsp_spy"),
+        ("QQQE / QQQ", "qqqe_qqq"),
+    ):
+        ew_as_of, raw_entry = _latest_cross_entry(raw_key)
+        diff5 = _as_float(raw_entry.get("change_5d_pct"))
+        diff20 = _as_float(raw_entry.get("change_20d_pct"))
+        if diff5 is not None or diff20 is not None:
+            equal_weight_proxies.append({
+                "pair": pair_label,
+                "as_of": ew_as_of,
+                "diff_5d_pp": diff5,
+                "diff_20d_pp": diff20,
+                "ew_5d_pct": _as_float(raw_entry.get("ew_5d_pct")),
+                "cap_5d_pct": _as_float(raw_entry.get("cap_5d_pct")),
+                "ew_20d_pct": _as_float(raw_entry.get("ew_20d_pct")),
+                "cap_20d_pct": _as_float(raw_entry.get("cap_20d_pct")),
+            })
 
     spx50 = _as_float(breadth.get("spx_above_sma50_pct"))
     breadth_tone = (
@@ -2307,6 +2582,7 @@ def build_market_risk_view(
             "regime": vix_regime_zh,
             "regime_en": vix_regime_en,
             "tone": vix_tone,
+            **vix_streak,
             "series": vix_series,
             "rules": _VIX_RULES,
         },
@@ -2325,7 +2601,9 @@ def build_market_risk_view(
             "ndx_above_sma200_pct": _as_float(breadth.get("ndx_above_sma200_pct")),
             "gamma_direction": gamma_dir,
             "gamma_flip_spx": gamma_flip_spx,
+            "equal_weight": equal_weight_proxies,
         },
+        "systematic_triggers": systematic_triggers,
         "cross_market": {
             "wti_oil": oil_val,
             "wti_5d_pct": wti_info["change_5d_pct"],
@@ -3505,6 +3783,11 @@ def build_onboarding_view(
                     "label_zh": "同步完整流动性监控（免密钥，直连纽约联储 SOFR/EFFR/SRF + 美国财政部 TGA/MSPD/国债拍卖 + FRED 准备金与八周前瞻）",
                     "label_en": "Sync full Liquidity Monitor (free, no key: NY Fed SOFR/EFFR/SRF + US Treasury TGA/MSPD/Auctions + FRED H.4.1 & 8W Outlook)",
                     "code": "slopberg sync --data-dir ./local/data --liquidity",
+                },
+                {
+                    "label_zh": "同步市场风险公开数据（免密钥，直连 Cboe VIX/VIX3M + Yahoo MOVE/美元/原油/铜/黄金 + 等权/市值加权广度代理）",
+                    "label_en": "Sync public Market Risk snapshot (free, no key: Cboe VIX/VIX3M + Yahoo MOVE/DXY/WTI/Copper/Gold + RSP/SPY breadth proxy)",
+                    "code": "slopberg sync --data-dir ./local/data --market-risk",
                 },
             ],
             "template": {

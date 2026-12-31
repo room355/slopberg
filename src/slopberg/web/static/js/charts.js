@@ -325,7 +325,7 @@ export function svgLiquidityForward(weeks, { scenario = "base", showCum = true, 
  * Dual-line SVG chart (e.g., Portfolio Cumulative Return vs SPY Benchmark, or VIX vs Ratio).
  */
 export function svgDualLineChart(points, {
-  keyA, keyB, dateKey, colorA = "#ffb000", colorB = "#38bdf8", unit = "%", ratioAxis = false,
+  keyA, keyB, dateKey, colorA = "#ffb000", colorB = "#38bdf8", unit = "%", ratioAxis = false, onInspect = null,
 } = {}) {
   const W = 720;
   const H = 200;
@@ -403,6 +403,50 @@ export function svgDualLineChart(points, {
     svg.appendChild(
       svgEl("text", { x: xAt(idx), y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, valid[idx][dateKey] || ""),
     );
+  }
+
+  if (typeof onInspect === "function") {
+    const cursor = svgEl("line", {
+      x1: xAt(valid.length - 1).toFixed(1),
+      x2: xAt(valid.length - 1).toFixed(1),
+      y1: padT,
+      y2: padT + plotH,
+      stroke: "#ffd166",
+      "stroke-dasharray": "3 3",
+    });
+    const dotA = svgEl("circle", { r: 4, fill: colorA, stroke: "#0c0e12", "stroke-width": 1.4 });
+    const dotB = svgEl("circle", { r: 3.8, fill: colorB, stroke: "#0c0e12", "stroke-width": 1.4, visibility: "hidden" });
+    svg.append(cursor, dotB, dotA);
+
+    const setScrubIndex = (rawIdx) => {
+      const idx = Math.max(0, Math.min(valid.length - 1, Number(rawIdx) || 0));
+      const x = xAt(idx).toFixed(1);
+      cursor.setAttribute("x1", x);
+      cursor.setAttribute("x2", x);
+      dotA.setAttribute("cx", x);
+      dotA.setAttribute("cy", yAt(valid[idx][keyA]).toFixed(1));
+      if (keyB && Number.isFinite(valid[idx][keyB])) {
+        const yb = ratioAxis ? yRatio(valid[idx][keyB]) : yAt(valid[idx][keyB]);
+        dotB.setAttribute("cx", x);
+        dotB.setAttribute("cy", yb.toFixed(1));
+        dotB.setAttribute("visibility", "visible");
+      } else {
+        dotB.setAttribute("visibility", "hidden");
+      }
+      return idx;
+    };
+    const handlePointer = (event) => {
+      const box = svg.getBoundingClientRect?.();
+      if (!box || !box.width) return;
+      const svgX = ((event.clientX - box.left) / box.width) * W;
+      const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+      onInspect(Math.round(frac * (valid.length - 1)));
+    };
+    svg.onpointermove = handlePointer;
+    svg.onpointerdown = handlePointer;
+    setScrubIndex(valid.length - 1);
+    svg.scrubPoints = valid;
+    svg.setScrubIndex = setScrubIndex;
   }
   return svg;
 }
@@ -610,11 +654,18 @@ export function svgAllocationDonut(entries, centerMain, centerSub, { activeIndex
 export function svgSingleYearCurve(
   currentRows,
   priorRows,
-  { valueKey = "ytd_return_pct", unit = "%", showPrior = true, yearLabel = "", priorLabel = "" } = {},
+  {
+    valueKey = "ytd_return_pct",
+    unit = "%",
+    showPrior = true,
+    yearLabel = "",
+    priorLabel = "",
+    onInspect = null,
+  } = {},
 ) {
   const W = 760;
   const H = 220;
-  const padL = 62;
+  const padL = 68;
   const padR = 16;
   const padT = 26;
   const padB = 26;
@@ -626,20 +677,23 @@ export function svgSingleYearCurve(
   const rows = (currentRows || []).filter((r) => Number.isFinite(r?.[valueKey]));
   if (rows.length < 2) {
     svg.appendChild(svgEl("text", { x: 24, y: H / 2, fill: "#a69e8e", "font-size": 12 }, pick("该年度样本不足（需至少 2 个交易日）", "Insufficient sessions for this year")));
+    svg.scrubRows = rows;
+    svg.alignedPriorRows = [];
+    svg.setScrubIndex = () => 0;
     return svg;
   }
 
   // Align prior-year observations by calendar month-day (MM-DD) without look-ahead
   const prior = showPrior && Array.isArray(priorRows) && priorRows.length ? priorRows : [];
   let pIdx = 0;
-  const alignedPrior = rows.map((row) => {
+  const alignedPriorRows = rows.map((row) => {
     const mmdd = row.mmdd || String(row.date || "").slice(5);
     while (pIdx < prior.length && (prior[pIdx].mmdd || String(prior[pIdx].date || "").slice(5)) <= mmdd) {
       pIdx++;
     }
-    const matched = pIdx > 0 ? prior[pIdx - 1] : null;
-    return matched && Number.isFinite(matched[valueKey]) ? matched[valueKey] : null;
+    return pIdx > 0 ? prior[pIdx - 1] : null;
   });
+  const alignedPrior = alignedPriorRows.map((m) => (m && Number.isFinite(m[valueKey]) ? m[valueKey] : null));
 
   const vals = [0, ...rows.map((r) => r[valueKey]), ...alignedPrior.filter(Number.isFinite)];
   const minV = Math.min(...vals);
@@ -667,13 +721,13 @@ export function svgSingleYearCurve(
   const zeroY = yAt(0);
   svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: zeroY, y2: zeroY, stroke: "#6c6558" }));
 
-  // Prior year overlay (dashed blue)
+  // Prior year overlay (dashed cyan-blue matching personal Slopberg)
   const priorPts = [];
   alignedPrior.forEach((v, i) => {
     if (Number.isFinite(v)) priorPts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
   });
   if (priorPts.length >= 2) {
-    svg.appendChild(svgEl("polyline", { fill: "none", stroke: "#38bdf8", "stroke-width": 1.5, "stroke-dasharray": "5 4", points: priorPts.join(" ") }));
+    svg.appendChild(svgEl("polyline", { fill: "none", stroke: "#62cef5", "stroke-width": 1.65, "stroke-dasharray": "6 4", points: priorPts.join(" ") }));
   }
 
   // Current year line + subtle zero-anchored area fill
@@ -686,12 +740,73 @@ export function svgSingleYearCurve(
     svgEl("polyline", { fill: "none", stroke: strokeCol, "stroke-width": 2.1, points: curPts.join(" ") }),
   );
 
+  // Interactive pure-SVG crosshair & focus dots (zero inline style attributes)
+  const cursor = svgEl("line", {
+    class: "pnl-cursor",
+    x1: xAt(rows.length - 1).toFixed(1),
+    x2: xAt(rows.length - 1).toFixed(1),
+    y1: padT,
+    y2: padT + plotH,
+    stroke: "#ffd166",
+    "stroke-dasharray": "3 3",
+  });
+  const priorDot = svgEl("circle", {
+    r: 4,
+    fill: "#62cef5",
+    stroke: "#0c0e12",
+    "stroke-width": 1.5,
+    visibility: "hidden",
+  });
+  const curDot = svgEl("circle", {
+    r: 4.5,
+    fill: strokeCol,
+    stroke: "#0c0e12",
+    "stroke-width": 1.5,
+  });
+  svg.append(cursor, priorDot, curDot);
+
   // Date axis labels
   for (const [idx, anchor] of [[0, "start"], [Math.floor(rows.length / 2), "middle"], [rows.length - 1, "end"]]) {
     svg.appendChild(
       svgEl("text", { x: xAt(idx), y: H - 6, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace" }, rows[idx].date || ""),
     );
   }
+
+  function setScrubIndex(rawIndex) {
+    const idx = Math.max(0, Math.min(rows.length - 1, Number(rawIndex) || 0));
+    const x = xAt(idx).toFixed(1);
+    const y = yAt(rows[idx][valueKey]).toFixed(1);
+    cursor.setAttribute("x1", x);
+    cursor.setAttribute("x2", x);
+    curDot.setAttribute("cx", x);
+    curDot.setAttribute("cy", y);
+    const pv = alignedPrior[idx];
+    if (Number.isFinite(pv)) {
+      priorDot.setAttribute("cx", x);
+      priorDot.setAttribute("cy", yAt(pv).toFixed(1));
+      priorDot.setAttribute("visibility", "visible");
+    } else {
+      priorDot.setAttribute("visibility", "hidden");
+    }
+    return idx;
+  }
+
+  if (typeof onInspect === "function") {
+    const handlePointer = (event) => {
+      const box = svg.getBoundingClientRect?.();
+      if (!box || !box.width) return;
+      const svgX = ((event.clientX - box.left) / box.width) * W;
+      const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+      onInspect(Math.round(frac * (rows.length - 1)));
+    };
+    svg.onpointermove = handlePointer;
+    svg.onpointerdown = handlePointer;
+  }
+
+  setScrubIndex(rows.length - 1);
+  svg.scrubRows = rows;
+  svg.alignedPriorRows = alignedPriorRows;
+  svg.setScrubIndex = setScrubIndex;
   return svg;
 }
 

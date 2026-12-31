@@ -32,6 +32,13 @@ function riskPeriods(label, values, stateKey, redraw) {
   return el("div", { class: "mr-periods", role: "group", "aria-label": label }, ...buttons);
 }
 
+function fmtPctile(detail) {
+  if (!detail) return "—";
+  if (Number.isFinite(detail.percentile_5y)) return `${fmtNum(detail.percentile_5y, 1)}% (${pick("5年", "5Y")})`;
+  if (Number.isFinite(detail.percentile_3y)) return `${fmtNum(detail.percentile_3y, 1)}% (${pick("近3年", "3Y")})`;
+  return "—";
+}
+
 function creditCard(credit, metrics) {
   const empty = metrics.every(([, value]) => value === "—");
   return el("section", { class: "card card-pad mr-context mr-credit", "data-guide-target": "mr-credit" },
@@ -39,12 +46,157 @@ function creditCard(credit, metrics) {
       el("h2", {}, pick("信用利差与金融条件", "Credit Spreads & Financial Conditions")),
       el("span", { class: `mr-overview-posture mr-tone-${credit.tone || "muted"}` },
         pick(credit.summary_zh, credit.summary_en) || pick("暂无数据", "Unavailable"))),
-    el("div", { class: "mr-factors" }, ...metrics.map(([name, value]) =>
-      el("article", {}, el("h3", {}, name), el("strong", {}, value)))),
+    el("div", { class: "mr-factors" }, ...metrics.map(([name, value, deltaText, pctileText]) =>
+      el(
+        "article",
+        {},
+        el("h3", {}, name),
+        el("strong", {}, value),
+        (deltaText || pctileText)
+          ? el(
+              "dl",
+              {},
+              deltaText ? el("div", {}, el("dt", {}, pick("5D 变化", "5D Chg")), el("dd", {}, deltaText)) : null,
+              pctileText && pctileText !== "—" ? el("div", {}, el("dt", {}, pick("历史分位", "Pctile")), el("dd", {}, pctileText)) : null,
+            )
+          : null,
+      ))),
     empty ? el("p", { class: "caption" }, pick(
       "可同步 FRED 的 BAMLH0A0HYM2、BAMLC0A0CM、NFCI，或导入 market_risk.json。",
       "Sync BAMLH0A0HYM2, BAMLC0A0CM and NFCI from FRED or import market_risk.json.",
     )) : null);
+}
+
+function systematicTriggersSection(sys, trend, gammaDir) {
+  const hasSys = sys?.status === "available" && Array.isArray(sys.nearest_triggers) && sys.nearest_triggers.length > 0;
+  const crossProj = sys?.crossover_projection;
+  const gammaChip = gammaDir === "positive"
+    ? pick("波动环境 · 正 Gamma（缓冲）", "Vol Env · Positive Gamma")
+    : gammaDir === "negative"
+      ? pick("波动环境 · 负 Gamma（放大）", "Vol Env · Negative Gamma")
+      : null;
+
+  if (!hasSys) {
+    return el(
+      "section",
+      { class: "card card-pad mr-monitor", "data-guide-target": "mr-triggers" },
+      el("header", {}, el("h2", {}, pick("大盘趋势与系统化交易触发位", "Index Trend & Systematic Triggers")), el("span", { class: "oss-pill" }, `${trend.symbol || "SPY"} · ${pick(trend.regime_label, trend.regime_label_en || trend.regime_label) || "—"}`)),
+      el(
+        "div",
+        { class: "mr-table-scroll" },
+        el(
+          "table",
+          {},
+          el("thead", {}, el("tr", {}, el("th", {}, pick("均线", "Line")), el("th", {}, pick("现价", "Close")), el("th", {}, pick("均线位置", "Level")), el("th", {}, pick("偏离幅度", "Distance")))),
+          el(
+            "tbody",
+            {},
+            ...(trend.lines || []).map((ln) =>
+              el("tr", {}, el("th", { scope: "row" }, ln.name), el("td", {}, fmtNum(trend.close, 2)), el("td", {}, fmtNum(ln.level, 2)), el("td", {}, fmtSigned(ln.distance_pct, 2, "%"))),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  const mainRows = [];
+  const extraRows = [];
+  for (const row of sys.nearest_triggers) {
+    (["SMA20", "SMA50", "SMA200"].includes(row.line) ? mainRows : extraRows).push(row);
+  }
+
+  const buildTriggerTable = (caption, rows) => el(
+    "div",
+    { class: "mr-table-scroll" },
+    el(
+      "table",
+      {},
+      el("caption", {}, caption),
+      el("thead", {}, el("tr", {},
+        el("th", {}, pick("指数", "Index")),
+        el("th", {}, pick("观察线", "Line")),
+        el("th", {}, pick("当前位置", "Position")),
+        el("th", {}, pick("下一收盘触发价", "Next-Close Trigger")),
+        el("th", {}, pick("所需涨跌", "Req. Move")),
+        el("th", {}, pick("5 日横盘触发价", "5D Flat Trigger")),
+      )),
+      el(
+        "tbody",
+        {},
+        ...rows.map((r) => {
+          const flatBadge = r.flat_crosses_next
+            ? el("span", { class: "mr-usd-chip" }, r.state === "below" ? pick("横盘即收复", "Flat Reclaim") : pick("横盘即破", "Flat Break"))
+            : null;
+          return el(
+            "tr",
+            {},
+            el("th", { scope: "row" }, r.symbol),
+            el("td", {}, r.line),
+            el("td", {}, fmtSigned(r.distance_pct, 2, "%"), " ", el("span", { class: "mr-trigger-direction" }, pick(r.direction_zh, r.direction_en)), flatBadge ? " " : null, flatBadge),
+            el("td", {}, fmtNum(r.next_close_trigger, 2)),
+            el("td", {}, fmtSigned(r.next_close_move_pct, 2, "%")),
+            el("td", {}, fmtNum(r.fifth_close_trigger, 2)),
+          );
+        }),
+      ),
+    ),
+  );
+
+  const rvRows = Object.values(sys.instruments || {})
+    .filter((inst) => inst?.status === "available" && inst.rv20)
+    .map((inst) => el(
+      "tr",
+      {},
+      el("th", { scope: "row" }, inst.symbol),
+      el("td", {}, `${fmtNum(inst.rv20.current_pct, 2)}%`),
+      el("td", {}, `${fmtNum(inst.rv20.after_1d_flat_pct, 2)}%`),
+      el("td", {}, `${fmtNum(inst.rv20.after_5d_flat_pct, 2)}%`),
+    ));
+
+  return el(
+    "section",
+    { class: "card card-pad mr-context mr-monitor", "data-guide-target": "mr-triggers" },
+    el(
+      "header",
+      {},
+      el("h2", {}, pick("大盘趋势与系统化交易触发位", "Index Trend & Systematic Triggers")),
+      el("span", { class: "oss-pill" }, `${trend.symbol || "SPY"} · ${pick(trend.regime_label, trend.regime_label_en || trend.regime_label) || "—"}`),
+      gammaChip ? el("span", { class: "mr-usd-chip" }, gammaChip) : null,
+      crossProj ? el("span", { class: "mr-usd-chip" }, pick(crossProj.label_zh, crossProj.label_en)) : null,
+    ),
+    mainRows.length ? buildTriggerTable(pick("收盘价与均线相等时的临界点（CTA 趋势敏感带）", "Moving-Average Equality Thresholds (CTA Trend Triggers)"), mainRows) : null,
+    extraRows.length
+      ? el(
+          "details",
+          {},
+          el("summary", {}, pick("更多均线周期（SMA100 / QQQ SMA30）", "Additional Windows (SMA100 / QQQ SMA30)")),
+          buildTriggerTable(pick("其他观察线", "Other Trigger Lines"), extraRows),
+        )
+      : null,
+    rvRows.length
+      ? el(
+          "div",
+          { class: "mr-table-scroll" },
+          el(
+            "table",
+            {},
+            el("caption", {}, pick("20 日实现波动率（RV20 · 横盘零涨跌移出推演）", "20-Day Realized Volatility (RV20 Flat-Close Projection)")),
+            el("thead", {}, el("tr", {},
+              el("th", {}, pick("指数", "Index")),
+              el("th", {}, pick("当前 RV20", "Current RV20")),
+              el("th", {}, pick("1 日后（横盘）", "After 1D Flat")),
+              el("th", {}, pick("5 日后（横盘）", "After 5D Flat")),
+            )),
+            el("tbody", {}, ...rvRows),
+          ),
+        )
+      : null,
+    el("p", { class: "caption" }, pick(
+      "基于公开收盘价计算趋势临界点与实现波动率变化（供观察 CTA 与波动率控仓资金的价格敏感带）。",
+      "Computed solely from public daily closes to highlight moving-average pivot levels and RV20 rolloff.",
+    )),
+  );
 }
 
 function sectorCard(sectors) {
@@ -142,26 +294,116 @@ export async function renderMarketRiskView(root, gen) {
   );
 
   const vixPlot = el("div", { class: "oss-svg-box mr-vix-plot" });
+  const vixInspect = el("div", { class: "mr-inspect" });
+  const hasSpxInSeries = (vix.series || []).some((pt) => Number.isFinite(pt.spx));
+  let vixMode = state.mrVixChartMode === "spx" && hasSpxInSeries ? "spx" : "vix";
+  const modeButtons = hasSpxInSeries
+    ? [
+        ["vix", pick("VIX + 期限比率 R", "VIX + Term Ratio R")],
+        ["spx", pick("标普 500 + 期限比率 R", "SPX + Term Ratio R")],
+      ].map(([mode, label]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-small",
+            "aria-pressed": String(vixMode === mode),
+            onclick: () => {
+              vixMode = mode;
+              state.mrVixChartMode = mode;
+              modeButtons.forEach((btn, i) => btn.setAttribute("aria-pressed", String((i === 0 ? "vix" : "spx") === mode)));
+              drawVix();
+            },
+          },
+          label,
+        ),
+      )
+    : [];
+
   function drawVix() {
     const history = (vix.series || []).slice(-state.mrVixWindow);
-    const hasRatio = history.some(point => Number.isFinite(point.ratio));
-    const chart = svgDualLineChart(history, {
-      keyA: "vix", keyB: "ratio", dateKey: "date", unit: "", ratioAxis: hasRatio,
+    const hasRatio = history.some((point) => Number.isFinite(point.ratio));
+    const useSpx = vixMode === "spx" && history.some((point) => Number.isFinite(point.spx));
+    const keyA = useSpx ? "spx" : "vix";
+    const selectionText = el("span", {});
+    let slider = null;
+    let chart = null;
+
+    const inspectPoint = (rawIdx) => {
+      if (!chart?.scrubPoints?.length) return;
+      const idx = chart.setScrubIndex(rawIdx);
+      const pt = chart.scrubPoints[idx];
+      if (slider) {
+        slider.value = String(idx);
+        slider.setAttribute("aria-valuetext", `${pt.date} ${keyA} ${pt[keyA]}`);
+      }
+      const parts = [pt.date];
+      if (Number.isFinite(pt.spx)) parts.push(`${pick("标普", "SPX")} ${fmtNum(pt.spx, 1)}`);
+      if (Number.isFinite(pt.vix)) parts.push(`VIX ${fmtNum(pt.vix, 2)}`);
+      if (Number.isFinite(pt.ratio)) {
+        const st = pt.ratio >= 1.0 ? pick("倒挂", "Inverted") : pick("升水", "Contango");
+        parts.push(`R ${fmtNum(pt.ratio, 3)} · ${st}`);
+      }
+      selectionText.textContent = parts.join(" · ");
+    };
+
+    chart = svgDualLineChart(history, {
+      keyA,
+      keyB: "ratio",
+      dateKey: "date",
+      unit: "",
+      ratioAxis: hasRatio,
+      onInspect: inspectPoint,
     });
-    const legend = el("div", { class: "mr-vix-legend" },
-      el("span", {}, hasRatio ? pick("VIX（左轴）", "VIX (left)") : "VIX"),
-      hasRatio ? el("span", {}, pick("VIX / VIX3M（右轴）· 点线为 1.00", "VIX / VIX3M (right) · dotted line at 1.00")) : null);
+    const leftLegend = useSpx
+      ? (hasRatio ? pick("标普 500（左轴）", "SPX (left)") : pick("标普 500", "SPX"))
+      : (hasRatio ? pick("VIX（左轴）", "VIX (left)") : "VIX");
+    const legend = el(
+      "div",
+      { class: "mr-vix-legend" },
+      el("span", {}, leftLegend),
+      hasRatio ? el("span", {}, pick("VIX / VIX3M（右轴）· 点线为 1.00", "VIX / VIX3M (right) · dotted line at 1.00")) : null,
+    );
     chart.setAttribute("role", "img");
     chart.setAttribute("aria-label", `${state.mrVixWindow}D · ${legend.textContent}`);
     vixPlot.replaceChildren(legend, chart);
+
+    if (chart.scrubPoints?.length >= 2) {
+      slider = el("input", {
+        type: "range",
+        min: "0",
+        max: String(chart.scrubPoints.length - 1),
+        step: "1",
+        value: String(chart.scrubPoints.length - 1),
+        "aria-label": pick("查看交易日收盘", "Inspect session close"),
+        oninput: () => inspectPoint(Number(slider.value)),
+      });
+      inspectPoint(chart.scrubPoints.length - 1);
+      vixInspect.replaceChildren(selectionText, slider);
+    } else {
+      vixInspect.replaceChildren();
+    }
   }
   drawVix();
+
+  const changeInfo = vix.latest_change;
+  const changeLine = changeInfo
+    ? `${changeInfo.day} · ${pick(changeInfo.before_zh, changeInfo.before_en)} → ${pick(changeInfo.after_zh, changeInfo.after_en)}`
+    : null;
+  const streakLine = vix.streak_sessions > 0
+    ? `${pick("当前", "Current")} ${pick(vix.state_zh, vix.state_en)} · ${pick("起始", "Since")} ${vix.streak_start} · ${pick("连续", "Streak")} ${vix.streak_sessions} ${pick("个交易日", "sessions")}`
+    : null;
+
   stack.appendChild(
     el(
       "section",
       { class: "card mr-summary", "data-guide-target": "mr-vix" },
-      el("header", {}, el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")),
-        riskPeriods(pick("VIX 时间范围", "VIX window"), [21, 63, 126], "mrVixWindow", drawVix)),
+      el(
+        "header",
+        {},
+        el("h2", {}, pick("VIX 期限结构与波动率环境", "VIX Term Structure & Volatility Regime")),
+        riskPeriods(pick("VIX 时间范围", "VIX window"), [21, 63, 126], "mrVixWindow", drawVix),
+      ),
       el(
         "div",
         { class: "mr-metrics" },
@@ -169,7 +411,17 @@ export async function renderMarketRiskView(root, gen) {
         el("div", {}, el("span", {}, "VIX"), el("strong", {}, fmtNum(vix.vix, 2))),
         el("div", {}, el("span", {}, "VIX3M"), el("strong", {}, fmtNum(vix.vix3m, 2))),
       ),
+      (streakLine || changeLine)
+        ? el(
+            "div",
+            { class: "mr-reading" },
+            streakLine ? el("div", {}, el("span", {}, pick("连续状态", "Structure Streak")), el("p", {}, streakLine)) : null,
+            changeLine ? el("div", {}, el("span", {}, pick("最近结构切换", "Latest Regime Shift")), el("p", {}, changeLine)) : null,
+          )
+        : null,
+      modeButtons.length ? el("div", { class: "trade-filters mr-vix-mode", role: "group", "aria-label": pick("图表视角", "Chart series") }, ...modeButtons) : null,
       vixPlot,
+      vixInspect,
       el(
         "details",
         { class: "mr-rules" },
@@ -181,7 +433,7 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Expected moves (±1σ) + Index trend
+  // Expected moves (±1σ)
   stack.appendChild(
     el(
       "section",
@@ -213,7 +465,12 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Market Breadth + Gamma
+  // Systematic Trading Triggers (CTA + RV20)
+  stack.appendChild(systematicTriggersSection(doc.systematic_triggers, trend, breadth.gamma_direction));
+
+  // Market Breadth + Gamma (with equal-weight proxy strip & clear import note when constituent data is absent)
+  const ewProxies = Array.isArray(breadth.equal_weight) ? breadth.equal_weight : [];
+  const breadthMissing = breadth.spx_above_sma50_pct == null && breadth.ndx_above_sma50_pct == null && breadth.gamma_direction == null;
   stack.appendChild(
     el(
       "section",
@@ -224,14 +481,14 @@ export async function renderMarketRiskView(root, gen) {
         { class: "mr-micro-hero" },
         el(
           "article",
-          { class: "mr-tone-calm" },
+          { class: breadth.spx_above_sma50_pct != null ? "mr-tone-calm" : "mr-tone-muted" },
           el("h3", {}, "SPX > SMA50 / SMA200"),
           el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.spx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.spx_above_sma200_pct, 1)}%`),
           svgBreadthGauge(breadth.spx_above_sma50_pct),
         ),
         el(
           "article",
-          { class: "mr-tone-calm" },
+          { class: breadth.ndx_above_sma50_pct != null ? "mr-tone-calm" : "mr-tone-muted" },
           el("h3", {}, "NDX > SMA50 / SMA200"),
           el("div", { class: "mr-micro-number" }, el("strong", {}, `${fmtNum(breadth.ndx_above_sma50_pct, 1)}%`), ` / ${fmtNum(breadth.ndx_above_sma200_pct, 1)}%`),
           svgBreadthGauge(breadth.ndx_above_sma50_pct),
@@ -244,8 +501,60 @@ export async function renderMarketRiskView(root, gen) {
           el("small", {}, breadth.gamma_flip_spx != null ? `Gamma Flip ≈ SPX ${fmtNum(breadth.gamma_flip_spx, 0)}` : "—"),
         ),
       ),
+      ewProxies.length
+        ? el(
+            "div",
+            { class: "mr-table-scroll" },
+            el(
+              "table",
+              {},
+              el("caption", {}, pick("公开等权 vs 市值加权广度代理（差值 = 等权 − 市值加权）", "Public Equal-Weight vs Cap-Weight Breadth Proxy (EW − Cap)")),
+              el("thead", {}, el("tr", {},
+                el("th", {}, pick("指数对", "Pair")),
+                el("th", {}, pick("5D 等权", "5D EW")),
+                el("th", {}, pick("5D 加权", "5D Cap")),
+                el("th", {}, pick("5D 差值", "5D Diff")),
+                el("th", {}, pick("20D 差值", "20D Diff")),
+              )),
+              el(
+                "tbody",
+                {},
+                ...ewProxies.map((row) => el(
+                  "tr",
+                  {},
+                  el("th", { scope: "row" }, row.pair),
+                  el("td", {}, fmtSigned(row.ew_5d_pct, 2, "%")),
+                  el("td", {}, fmtSigned(row.cap_5d_pct, 2, "%")),
+                  el("td", { class: row.diff_5d_pp > 0 ? "up" : row.diff_5d_pp < 0 ? "down" : "" }, fmtSigned(row.diff_5d_pp, 2, " pp")),
+                  el("td", { class: row.diff_20d_pp > 0 ? "up" : row.diff_20d_pp < 0 ? "down" : "" }, fmtSigned(row.diff_20d_pp, 2, " pp")),
+                )),
+              ),
+            ),
+          )
+        : null,
+      breadthMissing
+        ? el("p", { class: "caption" }, pick(
+            "成分股均线宽度（SPX/NDX > SMA50）与期权 Gamma（GEX）无免费官方源，需在 market_risk.json 自行导入；可先运行 slopberg sync --market-risk 获取免费等权广度代理（RSP/SPY、QQQE/QQQ）。",
+            "Constituent breadth (>SMA50) and dealer GEX require custom market_risk.json imports; run slopberg sync --market-risk for free equal-weight breadth proxies (RSP/SPY, QQQE/QQQ).",
+          ))
+        : null,
     ),
   );
+
+  // Credit Spreads & Financial Conditions (enhanced 4-tile with 5D delta + 3Y/5Y percentile + confirmation)
+  const spread = value => Number.isFinite(value) ? `${value} bp` : "—";
+  const hyDet = credit.hy_detail || {};
+  const igDet = credit.ig_detail || {};
+  const moveDet = credit.move_detail || {};
+  const nfciDet = credit.nfci_detail || {};
+  const creditMetrics = [
+    ["HY OAS", spread(credit.hy_oas_bp), Number.isFinite(hyDet.change_5d_bp) ? fmtSigned(hyDet.change_5d_bp, 1, " bp") : null, fmtPctile(hyDet)],
+    ["IG OAS", spread(credit.ig_oas_bp), Number.isFinite(igDet.change_5d_bp) ? fmtSigned(igDet.change_5d_bp, 1, " bp") : null, fmtPctile(igDet)],
+    ["MOVE Index", fmtNum(credit.move_index, 2), Number.isFinite(moveDet.change_5d_pts) ? fmtSigned(moveDet.change_5d_pts, 1, pick(" 点", " pts")) : null, fmtPctile(moveDet)],
+    ["NFCI", fmtNum(credit.nfci, 2), Number.isFinite(nfciDet.change_5d) ? fmtSigned(nfciDet.change_5d, 2, "") : null, fmtPctile(nfciDet)],
+  ];
+  const creditReading = creditMetrics.map(([label, value]) => `${label} ${value}`).join(" · ");
+  stack.appendChild(creditCard(credit, creditMetrics));
 
   // Cross-market 4 factors (Oil, DXY with 5D/20D trend + sparkline, Copper/Gold, Rates)
   const metalIsGold = cross.copper == null && cross.gold != null;
@@ -306,41 +615,8 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Use the same precision on the card and guide, especially around posture thresholds.
-  const spread = value => Number.isFinite(value) ? `${value} bp` : "—";
-  const creditMetrics = [
-    ["HY OAS", spread(credit.hy_oas_bp)],
-    ["IG OAS", spread(credit.ig_oas_bp)],
-    ["MOVE Index", fmtNum(credit.move_index, 2)],
-    ["NFCI", fmtNum(credit.nfci, 2)],
-  ];
-  const creditReading = creditMetrics.map(([label, value]) => `${label} ${value}`).join(" · ");
-  stack.append(creditCard(credit, creditMetrics), sectorCard(sectors));
-
-  // Index Trend Monitor
-  stack.appendChild(
-    el(
-      "section",
-      { class: "card card-pad mr-monitor" },
-      el("header", {}, el("h2", {}, pick("大盘指数趋势与均线触发位", "Index Trend & Moving-Average Triggers")), el("span", { class: "oss-pill" }, `${trend.symbol || "SPY"} · ${pick(trend.regime_label, trend.regime_label_en || trend.regime_label) || "—"}`)),
-      el(
-        "div",
-        { class: "mr-table-scroll" },
-        el(
-          "table",
-          {},
-          el("thead", {}, el("tr", {}, el("th", {}, pick("均线", "Line")), el("th", {}, pick("现价", "Close")), el("th", {}, pick("均线位置", "Level")), el("th", {}, pick("偏离幅度", "Distance")))),
-          el(
-            "tbody",
-            {},
-            ...(trend.lines || []).map((ln) =>
-              el("tr", {}, el("th", { scope: "row" }, ln.name), el("td", {}, fmtNum(trend.close, 2)), el("td", {}, fmtNum(ln.level, 2)), el("td", {}, fmtSigned(ln.distance_pct, 2, "%"))),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
+  // 11-Sector Relative Strength vs SPY
+  stack.appendChild(sectorCard(sectors));
 
   const guidedMr = wrapWithGuide(stack, {
     storageKey: "market-risk",
