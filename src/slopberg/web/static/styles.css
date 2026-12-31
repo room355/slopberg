@@ -146,8 +146,8 @@ button,select {
   background:#0e0b03;
 }
 .brand-alpaca {
-  width:48px;
-  height:56px;
+  width:54px;
+  height:54px;
   flex:none;
   display:block;
   color:var(--amber-bright);
