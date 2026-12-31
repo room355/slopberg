@@ -9,12 +9,24 @@ import tempfile
 import unittest
 
 from slopberg.core.config import SlopbergConfig
+from slopberg.core.market_analytics import (
+    compute_cross_asset_linkages,
+    compute_policy_rate,
+    compute_rate_regime,
+    compute_usd_richness,
+    series_cadence_stats,
+)
 from slopberg.core.pit import Bar, close_cutoff
 from slopberg.core.privacy import PrivacyMode
 from slopberg.core.trend_monitor import build_systematic_triggers
 from slopberg.mcp import McpContext
 from slopberg.providers.local import LocalCompositeProvider
-from slopberg.providers.market_risk_public import parse_cboe_history_csv, sync_market_risk
+from slopberg.providers.market_risk_public import (
+    parse_cboe_history_csv,
+    parse_nyfed_effr_targets,
+    parse_treasury_yield_csv,
+    sync_market_risk,
+)
 from slopberg.signals import EngineRegistry
 from slopberg.web.server import WebApp
 from slopberg.web.terminal_data import _yearly_daily_curves
@@ -107,6 +119,9 @@ class TestPublicMarketRiskSync(unittest.TestCase):
             "CL%3DF": [70.0 + i * 0.2 for i in range(len(days))],
             "HG%3DF": [4.1 + i * 0.01 for i in range(len(days))],
             "GC%3DF": [2650.0 + i * 2.0 for i in range(len(days))],
+            "GLD": [240.0 + i * 0.5 for i in range(len(days))],
+            "JPY%3DX": [155.0 - i * 0.2 for i in range(len(days))],
+            "BTC-USD": [90000.0 + i * 200.0 for i in range(len(days))],
             "RSP": [180.0 + i * 0.3 for i in range(len(days))],
             "SPY": [600.0 + i * 0.6 for i in range(len(days))],
             "QQQE": [90.0 + i * 0.2 for i in range(len(days))],
@@ -173,6 +188,65 @@ class TestPublicMarketRiskSync(unittest.TestCase):
             self.assertGreaterEqual(len(payload["cross_market"]["dxy_series"]), 20)
             self.assertEqual(payload["vix"]["state_en"], "Contango")
             self.assertGreater(payload["vix"]["streak_sessions"], 0)
+            self.assertEqual(len(payload["overview"]["tiles"]), 5)
+            self.assertIsNotNone(payload["usd_richness"])
+            self.assertIsNotNone(payload["cross_asset_linkages"])
+
+
+class TestMarketAnalytics(unittest.TestCase):
+    def test_treasury_csv_effr_rate_regime_and_weekly_cadence_percentile(self) -> None:
+        nom_csv = 'Date,"2 Yr","10 Yr","30 Yr"\n12/29/2026,4.80,5.00,5.40\n12/30/2026,4.83,5.06,5.47\n'
+        parsed_nom = parse_treasury_yield_csv(nom_csv, {"DGS2": "2 Yr", "DGS10": "10 Yr", "DGS30": "30 Yr"})
+        self.assertAlmostEqual(parsed_nom["DGS10"][date(2026, 12, 30)], 5.06)
+
+        effr_json = json.dumps({"refRates": [{"effectiveDate": "2026-12-29", "targetRateFrom": 4.0, "targetRateTo": 4.25}]})
+        lo, hi = parse_nyfed_effr_targets(effr_json)
+        self.assertEqual((lo[date(2026, 12, 29)], hi[date(2026, 12, 29)]), (4.0, 4.25))
+
+        # Weekly NFCI over 5.5 years (~286 weekly points) should compute both 3Y & 5Y percentiles
+        weekly_nfci = [(date(2021, 6, 1) + timedelta(days=7 * i), -0.6 + 0.002 * i) for i in range(286)]
+        stats = series_cadence_stats(weekly_nfci)
+        self.assertIsNotNone(stats["percentile_3y"])
+        self.assertIsNotNone(stats["percentile_5y"])
+
+        # Rate regime & cross-asset linkages
+        days = [d for d in (date(2026, 9, 1) + timedelta(days=i) for i in range(110)) if d.weekday() < 5][:70]
+        macro_tapes = {
+            "DGS2": [(d, 4.20 + i * 0.005 + (0.01 if i % 3 == 0 else 0.0)) for i, d in enumerate(days)],
+            "DGS10": [(d, 4.40 + i * 0.008 + (0.015 if i % 2 else -0.005)) for i, d in enumerate(days)],
+            "DGS30": [(d, 4.70 + i * 0.009) for i, d in enumerate(days)],
+            "DFII10": [(d, 2.00 + i * 0.010 + (0.01 if i % 2 else -0.004)) for i, d in enumerate(days)],
+            "T10YIE": [(d, 2.40 + i * 0.002) for i, d in enumerate(days)],
+            "DFEDTARL": [(d, 4.0) for d in days],
+            "DFEDTARU": [(d, 4.25) for d in days],
+            "USDJPY": [(d, 155.0 - (0.0 if i < 64 else (i - 63) * 1.0)) for i, d in enumerate(days)],
+            "GLD": [(d, 230.0 + i * 0.4) for i, d in enumerate(days)],
+            "BTCUSD": [(d, 85000.0 + i * 150.0) for i, d in enumerate(days)],
+        }
+        spy_map = {d: 600.0 + i * 0.5 + (0.4 if i % 2 else -0.3) for i, d in enumerate(days)}
+        dxy_tape = [(d, 102.0 + i * 0.10) for i, d in enumerate(days)]
+
+        regime = compute_rate_regime(macro_tapes, spy_map)
+        self.assertIsNotNone(regime)
+        assert regime is not None
+        self.assertEqual(regime["driver"]["20d"]["code"], "real_rate_driven")
+        self.assertIsNotNone(regime["correlations"]["spx_vs_dgs10"]["20d"])
+
+        pol = compute_policy_rate(macro_tapes)
+        self.assertIsNotNone(pol)
+        assert pol is not None
+        self.assertEqual((pol["target_low"], pol["target_high"]), (4.0, 4.25))
+
+        usd = compute_usd_richness(macro_tapes, dxy_tape)
+        self.assertIsNotNone(usd)
+        assert usd is not None
+        self.assertEqual(usd["dxy"]["trend_zh"], "短中期走强")
+
+        linkages = compute_cross_asset_linkages(macro_tapes, spy_map, dxy_tape)
+        self.assertIsNotNone(linkages)
+        assert linkages is not None
+        self.assertTrue(linkages["usdjpy"]["yen_surge_flag"])
+        self.assertTrue(linkages["gld_dfii10"]["same_direction_flag"])
 
 
 class TestYearlyDailyCurvesFifo(unittest.TestCase):

@@ -487,7 +487,7 @@ class TestWebTerminal(unittest.TestCase):
         st_mr, _, b_mr = app_r.dispatch("GET", "/api/terminal/market-risk")
         self.assertEqual(st_mr, 200)
         mr = json.loads(b_mr)
-        self.assertEqual(len(mr["overview"]["tiles"]), 4)
+        self.assertEqual(len(mr["overview"]["tiles"]), 5)
         self.assertEqual(len(mr["expected_moves"]["horizons"]), 3)
         self.assertIsNotNone(mr["cross_market"]["dxy_5d_pct"])
         self.assertIsNotNone(mr["cross_market"]["dxy_20d_pct"])

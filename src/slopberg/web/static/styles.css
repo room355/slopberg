@@ -3094,16 +3094,13 @@ dialog>header h2 {
   gap:12px;
   align-items:start;
 }
-.mr-sector-layout .oss-svg-box { max-width:680px; justify-self:center; }
+.mr-sector-layout .oss-svg-box { max-width:680px; justify-self:start; width:100%; }
 .mr-sector-layout svg { min-width:410px; }
 .mr-sectors .mr-sector-layout .mr-table-scroll { margin-top:0; }
 .mr-sectors .mr-table-scroll :is(th,td) { padding:5px; font:12px/1.5 var(--num); }
 .mr-sectors .mr-table-scroll th span { margin-left:6px; color:var(--muted); font-family:var(--sans); }
 .mr-sectors .up { color:#00d97e; }
 .mr-sectors .down { color:#ff6b6b; }
-@container monitor (min-width:1000px) {
-  .mr-sector-layout { grid-template-columns:repeat(2,minmax(0,1fr)); }
-}
 .mr-micro-hero svg,.holdings-card svg {
   max-width:100%;
   height:auto;

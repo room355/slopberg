@@ -1,18 +1,27 @@
 """Zero-dependency public market-risk data collector (no API keys required).
 
-Syncs official/public market-risk series into `<data_dir>/market_risk.json`:
-  - Cboe VIX and VIX3M daily history CSVs
-  - Yahoo Finance daily closes for MOVE (`^MOVE`), DXY (`DX-Y.NYB`), WTI (`CL=F`),
-    Copper (`HG=F`), Gold (`GC=F`), and equal-weight vs cap-weight breadth proxies
-    (`RSP` vs `SPY`, `QQQE` vs `QQQ`)
+Syncs official/public market-risk series into `<data_dir>/market_risk.json`
+and supporting `<data_dir>/macro/*.json` histories:
+  - Cboe VIX and VIX3M daily history CSVs (with Yahoo index fallback for latest close)
+  - Yahoo Finance daily closes:
+      * 5Y `^MOVE` (ICE BofA MOVE Bond Volatility — saved to macro/MOVE.json for 5Y percentile)
+      * 2Y `DX-Y.NYB` (DXY — saved to macro/DXY.json for 20D/60D correlation & sparkline)
+      * 2Y `CL=F` (WTI), `HG=F` (Copper), `GC=F` (Gold), `GLD` (macro/GLD.json)
+      * 2Y `JPY=X` (USD/JPY — macro/USDJPY.json), `BTC-USD` (macro/BTCUSD.json)
+      * 1Y `RSP`/`SPY` and `QQQE`/`QQQ` equal-weight vs cap-weight breadth proxies
+  - Optional FRED public CSV macro rates & USD richness series (non-fatal):
+      `DGS2`, `DGS10`, `DGS30`, `T10Y2Y`, `DFII10`, `T10YIE`,
+      `DFEDTARL`, `DFEDTARU`, `RTWEXBGS`, `DTWEXBGS`,
+      `BAMLH0A0HYM2`, `BAMLC0A0CM`, `NFCI`, `UNRATE`, `CPIAUCSL`
 
 Preserves any existing user-imported constituent breadth (`spx_above_sma50_pct`, etc.),
-dealer Gamma (`gamma_direction`, `gamma_flip_spx`), or credit metrics already present
+dealer Gamma (`gamma_direction`, `gamma_flip_spx`), or custom overrides already present
 in `<data_dir>/market_risk.json`.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import date, datetime, timezone
 from io import StringIO
@@ -23,14 +32,28 @@ from typing import Any, Mapping
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from slopberg.core.pit import close_cutoff, parse_iso_date
-from slopberg.providers.fetchers import HttpGetter, default_http_get, parse_yahoo_chart_json
+from slopberg.core.pit import MacroPoint, close_cutoff, parse_instant, parse_iso_date
+from slopberg.providers.fetchers import (
+    HttpGetter,
+    default_http_get,
+    parse_yahoo_chart_json,
+)
+from slopberg.providers.local import save_macro_json
 
 _MARKET_TZ = ZoneInfo("America/New_York")
 _USER_AGENT = "Slopberg/0.1 (+https://github.com/slopberg)"
 
 CBOE_VIX_CSV_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
 CBOE_VIX3M_CSV_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX3M_History.csv"
+TREASURY_NOMINAL_URL_TMPL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+    "daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+)
+TREASURY_REAL_URL_TMPL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+    "daily-treasury-rates.csv/{year}/all?type=daily_treasury_real_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+)
+NYFED_EFFR_TARGET_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/60.json"
 
 _PRESERVED_FIELDS = (
     "spx_above_sma50_pct",
@@ -116,8 +139,11 @@ def _build_factor_series(closes: Mapping[date, float], unit: str) -> dict[date, 
     out: dict[date, dict[str, Any]] = {}
     for idx, day in enumerate(days):
         entry: dict[str, Any] = {"value": float(closes[day]), "unit": unit}
+        c1 = _pct_change_sessions(days, closes, idx, 1)
         c5 = _pct_change_sessions(days, closes, idx, 5)
         c20 = _pct_change_sessions(days, closes, idx, 20)
+        if c1 is not None:
+            entry["change_1d_pct"] = float(c1)
         if c5 is not None:
             entry["change_5d_pct"] = float(c5)
         if c20 is not None:
@@ -179,15 +205,119 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _merge_save_macro(data_dir: Path, series_id: str, closes: Mapping[date, float], unit: str) -> int:
+    if not closes:
+        return 0
+    path = Path(data_dir) / "macro" / f"{series_id}.json"
+    merged: dict[date, MacroPoint] = {}
+    if path.is_file() and not path.is_symlink():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            rows = raw.get("points", raw) if isinstance(raw, dict) else raw
+            if isinstance(rows, list):
+                for r in rows:
+                    if not isinstance(r, dict) or not r.get("observation_date"):
+                        continue
+                    try:
+                        d = parse_iso_date(str(r["observation_date"]))
+                        v = float(r["value"])
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if not isfinite(v):
+                        continue
+                    known = parse_instant(r["known_at"]) if r.get("known_at") else close_cutoff(d)
+                    merged[d] = MacroPoint(
+                        series_id=series_id,
+                        observation_date=d,
+                        known_at=known,
+                        value=v,
+                        unit=str(r.get("unit") or unit),
+                        revision=int(r.get("revision") or 1),
+                    )
+        except (OSError, ValueError):
+            pass
+    for day, val in closes.items():
+        if not isfinite(val):
+            continue
+        merged[day] = MacroPoint(
+            series_id=series_id,
+            observation_date=day,
+            known_at=close_cutoff(day),
+            value=round(float(val), 4),
+            unit=unit,
+            revision=1,
+        )
+    ordered = tuple(merged[d] for d in sorted(merged))
+    save_macro_json(path, ordered)
+    return len(ordered)
+
+
+def parse_treasury_yield_csv(payload: bytes | str, column_map: Mapping[str, str]) -> dict[str, dict[date, float]]:
+    """Parse official US Treasury daily par/real yield curve CSV."""
+    text = payload.decode("utf-8-sig", errors="replace") if isinstance(payload, bytes) else payload
+    reader = csv.DictReader(StringIO(text))
+    if not reader.fieldnames:
+        return {}
+    fields_norm = {c.strip().lower(): c for c in reader.fieldnames if c}
+    date_col = fields_norm.get("date")
+    if not date_col:
+        return {}
+    resolved_cols = {
+        sid: fields_norm[col_key.lower()]
+        for sid, col_key in column_map.items()
+        if col_key.lower() in fields_norm
+    }
+    out: dict[str, dict[date, float]] = {sid: {} for sid in resolved_cols}
+    for row in reader:
+        day = _parse_cboe_date(str(row.get(date_col) or ""))
+        if day is None:
+            continue
+        for sid, col in resolved_cols.items():
+            raw_v = str(row.get(col) or "").strip()
+            if not raw_v or raw_v.upper() == "N/A":
+                continue
+            try:
+                val = float(raw_v)
+            except ValueError:
+                continue
+            if isfinite(val):
+                out[sid][day] = round(val, 4)
+    return out
+
+
+def parse_nyfed_effr_targets(payload: bytes | str) -> tuple[dict[date, float], dict[date, float]]:
+    doc = json.loads(payload.decode("utf-8") if isinstance(payload, bytes) else payload)
+    lows: dict[date, float] = {}
+    highs: dict[date, float] = {}
+    for row in doc.get("refRates") or ():
+        if not isinstance(row, dict):
+            continue
+        raw_day = row.get("effectiveDate")
+        lo, hi = row.get("targetRateFrom"), row.get("targetRateTo")
+        if not raw_day or lo is None or hi is None:
+            continue
+        try:
+            day = parse_iso_date(str(raw_day))
+            lo_f, hi_f = float(lo), float(hi)
+        except (ValueError, TypeError):
+            continue
+        if isfinite(lo_f) and isfinite(hi_f):
+            lows[day] = round(lo_f, 4)
+            highs[day] = round(hi_f, 4)
+    return lows, highs
+
+
 def sync_market_risk(
     data_dir: Path,
     *,
     max_sessions: int = 504,
+    include_official_rates: bool = True,
     http_get: HttpGetter | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch public VIX/VIX3M, MOVE, cross-market, and equal-weight breadth proxies into market_risk.json."""
-    getter = http_get or default_http_get
+    """Fetch public VIX/VIX3M, MOVE (5Y), cross-market, FX/BTC/GLD, breadth proxies & Treasury/NY Fed rates."""
+    use_parallel = http_get is None
+    getter = http_get or (lambda url, headers: default_http_get(url, headers, timeout=12.0))
     now_utc = now or datetime.now(timezone.utc)
     warnings: list[str] = []
 
@@ -212,23 +342,121 @@ def sync_market_risk(
             warnings.append(f"{label}: {exc}")
             return {}
 
-    vix_map = _safe_cboe(CBOE_VIX_CSV_URL, "Cboe VIX")
-    vix3m_map = _safe_cboe(CBOE_VIX3M_CSV_URL, "Cboe VIX3M")
-    # Supplement any latest session not yet posted to Cboe's overnight CSV with Yahoo index closes.
-    for day, val in _safe_yahoo("^VIX", "Yahoo ^VIX", range_str="1mo" if vix_map else "2y").items():
+    yahoo_tasks: list[tuple[str, str, str, str]] = [
+        ("move", "^MOVE", "Yahoo ^MOVE", "5y"),
+        ("dxy", "DX-Y.NYB", "Yahoo DXY", "2y"),
+        ("wti", "CL=F", "Yahoo WTI", "2y"),
+        ("copper", "HG=F", "Yahoo Copper", "2y"),
+        ("gold", "GC=F", "Yahoo Gold", "2y"),
+        ("gld", "GLD", "Yahoo GLD", "2y"),
+        ("usdjpy", "JPY=X", "Yahoo USD/JPY", "2y"),
+        ("btc", "BTC-USD", "Yahoo BTC-USD", "2y"),
+        ("rsp", "RSP", "Yahoo RSP", "1y"),
+        ("spy", "SPY", "Yahoo SPY", "1y"),
+        ("qqqe", "QQQE", "Yahoo QQQE", "1y"),
+        ("qqq", "QQQ", "Yahoo QQQ", "1y"),
+        ("vix_y", "^VIX", "Yahoo ^VIX", "2y"),
+        ("vix3m_y", "^VIX3M", "Yahoo ^VIX3M", "2y"),
+    ]
+
+    results: dict[str, dict[date, float]] = {}
+    if use_parallel:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_vix = pool.submit(_safe_cboe, CBOE_VIX_CSV_URL, "Cboe VIX")
+            f_vix3m = pool.submit(_safe_cboe, CBOE_VIX3M_CSV_URL, "Cboe VIX3M")
+            f_yahoo = {key: pool.submit(_safe_yahoo, sym, lbl, rng) for key, sym, lbl, rng in yahoo_tasks}
+            vix_map = f_vix.result()
+            vix3m_map = f_vix3m.result()
+            for key, fut in f_yahoo.items():
+                results[key] = fut.result()
+    else:
+        vix_map = _safe_cboe(CBOE_VIX_CSV_URL, "Cboe VIX")
+        vix3m_map = _safe_cboe(CBOE_VIX3M_CSV_URL, "Cboe VIX3M")
+        for key, sym, lbl, rng in yahoo_tasks:
+            results[key] = _safe_yahoo(sym, lbl, rng)
+
+    for day, val in results.get("vix_y", {}).items():
         vix_map.setdefault(day, val)
-    for day, val in _safe_yahoo("^VIX3M", "Yahoo ^VIX3M", range_str="1mo" if vix3m_map else "2y").items():
+    for day, val in results.get("vix3m_y", {}).items():
         vix3m_map.setdefault(day, val)
 
-    move_map = _safe_yahoo("^MOVE", "Yahoo ^MOVE")
-    dxy_map = _safe_yahoo("DX-Y.NYB", "Yahoo DXY")
-    wti_map = _safe_yahoo("CL=F", "Yahoo WTI")
-    copper_map = _safe_yahoo("HG=F", "Yahoo Copper")
-    gold_map = _safe_yahoo("GC=F", "Yahoo Gold")
-    rsp_map = _safe_yahoo("RSP", "Yahoo RSP", range_str="1y")
-    spy_map = _safe_yahoo("SPY", "Yahoo SPY", range_str="1y")
-    qqqe_map = _safe_yahoo("QQQE", "Yahoo QQQE", range_str="1y")
-    qqq_map = _safe_yahoo("QQQ", "Yahoo QQQ", range_str="1y")
+    move_map = results.get("move", {})
+    dxy_map = results.get("dxy", {})
+    wti_map = results.get("wti", {})
+    copper_map = results.get("copper", {})
+    gold_map = results.get("gold", {})
+    gld_map = results.get("gld", {})
+    usdjpy_map = results.get("usdjpy", {})
+    btc_map = results.get("btc", {})
+    rsp_map = results.get("rsp", {})
+    spy_map = results.get("spy", {})
+    qqqe_map = results.get("qqqe", {})
+    qqq_map = results.get("qqq", {})
+
+    # Persist multi-year public cross-asset histories as macro JSON for 5Y percentiles & 60D correlations.
+    saved_aux: dict[str, int] = {}
+    for sid, cmap, unit in (
+        ("MOVE", move_map, "index"),
+        ("DXY", dxy_map, "index"),
+        ("GLD", gld_map, "usd"),
+        ("USDJPY", usdjpy_map, "jpy_per_usd"),
+        ("BTCUSD", btc_map, "usd"),
+    ):
+        cnt = _merge_save_macro(data_dir, sid, cmap, unit)
+        if cnt:
+            saved_aux[sid] = cnt
+
+    # Fetch fast, zero-key official US Treasury par/real yield curves & NY Fed EFFR target range.
+    rates_synced: list[str] = []
+    if include_official_rates and http_get is None:
+        cur_yr = now_utc.astimezone(_MARKET_TZ).year
+        rate_maps: dict[str, dict[date, float]] = {
+            "DGS2": {}, "DGS10": {}, "DGS30": {}, "DFII10": {}, "DFEDTARL": {}, "DFEDTARU": {},
+        }
+
+        def _fetch_url_safe(url: str, label: str) -> bytes | None:
+            try:
+                return getter(url, {"User-Agent": _USER_AGENT})
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"{label}: {exc}")
+                return None
+
+        years_nom = (cur_yr - 1, cur_yr)
+        years_real = tuple(range(cur_yr - 9, cur_yr + 1))  # 10Y real yield history for DFII10 10Y percentile!
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            nom_futs = {yr: pool.submit(_fetch_url_safe, TREASURY_NOMINAL_URL_TMPL.format(year=yr), f"Treasury Nominal {yr}") for yr in years_nom}
+            real_futs = {yr: pool.submit(_fetch_url_safe, TREASURY_REAL_URL_TMPL.format(year=yr), f"Treasury Real {yr}") for yr in years_real}
+            effr_fut = pool.submit(_fetch_url_safe, NYFED_EFFR_TARGET_URL, "NY Fed EFFR Target")
+
+            for yr in years_nom:
+                raw = nom_futs[yr].result()
+                if raw:
+                    parsed = parse_treasury_yield_csv(raw, {"DGS2": "2 Yr", "DGS10": "10 Yr", "DGS30": "30 Yr"})
+                    for sid, vals in parsed.items():
+                        rate_maps[sid].update(vals)
+            for yr in years_real:
+                raw = real_futs[yr].result()
+                if raw:
+                    parsed = parse_treasury_yield_csv(raw, {"DFII10": "10 YR"})
+                    rate_maps["DFII10"].update(parsed.get("DFII10", {}))
+            raw_effr = effr_fut.result()
+            if raw_effr:
+                lo_m, hi_m = parse_nyfed_effr_targets(raw_effr)
+                rate_maps["DFEDTARL"].update(lo_m)
+                rate_maps["DFEDTARU"].update(hi_m)
+
+        # Derive exact T10Y2Y (10Y - 2Y) and T10YIE (10Y nominal - 10Y real) on aligned Treasury sessions.
+        rate_maps["T10Y2Y"] = {
+            d: round(rate_maps["DGS10"][d] - rate_maps["DGS2"][d], 4)
+            for d in sorted(rate_maps["DGS10"].keys() & rate_maps["DGS2"].keys())
+        }
+        rate_maps["T10YIE"] = {
+            d: round(rate_maps["DGS10"][d] - rate_maps["DFII10"][d], 4)
+            for d in sorted(rate_maps["DGS10"].keys() & rate_maps["DFII10"].keys())
+        }
+        for sid, cmap in rate_maps.items():
+            if _merge_save_macro(data_dir, sid, cmap, "percent"):
+                rates_synced.append(sid)
 
     dxy_series = _build_factor_series(dxy_map, "index")
     wti_series = _build_factor_series(wti_map, "usd/bbl")
@@ -252,8 +480,6 @@ def sync_market_risk(
         raise RuntimeError("No public market-risk observations could be fetched; existing dataset left untouched.")
     selected_days = all_days[-max(1, max_sessions) :]
 
-    # Forward-fill last known slow/holiday-mismatched cross-market factor by at most 1 calendar session? No:
-    # Keep strictly same-session observations so PIT & alignment stay exact, falling back only to existing snapshot fields.
     snapshots: list[dict[str, Any]] = []
     for day in selected_days:
         prev = existing.get(day, {})
@@ -305,5 +531,7 @@ def sync_market_risk(
         "vix3m": latest.get("vix3m"),
         "move_index": latest.get("move_index"),
         "cross_keys": sorted(latest_cross.keys()),
+        "aux_series": saved_aux,
+        "rates_synced": sorted(rates_synced),
         "warnings": warnings,
     }

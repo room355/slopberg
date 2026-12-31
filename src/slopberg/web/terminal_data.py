@@ -19,6 +19,13 @@ from slopberg.core.pit import (
     SECTOR_ETFS, Bar, MacroPoint, MarketRiskSnapshot, close_cutoff, filter_causal_bars, is_visible,
     parse_instant, parse_iso_date,
 )
+from slopberg.core.market_analytics import (
+    compute_cross_asset_linkages,
+    compute_policy_rate,
+    compute_rate_regime,
+    compute_usd_richness,
+    series_cadence_stats,
+)
 from slopberg.core.privacy import PrivacyMode
 from slopberg.core.trend_monitor import build_systematic_triggers
 from slopberg.mcp import McpContext
@@ -497,40 +504,29 @@ def _vix_streak_meta(series: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _series_stats(
-    points: Sequence[tuple[date, float]],
+def _load_visible_macro_tape(
+    ctx: McpContext,
+    series_id: str,
+    resolved_day: date,
+    cutoff: datetime,
     *,
-    is_spread_bp: bool = False,
-) -> dict[str, Any]:
-    if not points:
-        return {"as_of": None, "change_5d": None, "change_5d_pct": None, "percentile_3y": None, "percentile_5y": None}
-    ordered = sorted(points, key=lambda x: x[0])
-    latest_day, latest_val = ordered[-1]
-    change_5d = None
-    change_5d_pct = None
-    if len(ordered) >= 6:
-        prev_val = ordered[-6][1]
-        diff = latest_val - prev_val
-        if isfinite(diff):
-            change_5d = round(diff, 1 if is_spread_bp else 2)
-        if prev_val > 0 and isfinite(latest_val / prev_val):
-            change_5d_pct = round((latest_val / prev_val - 1.0) * 100.0, 2)
-
-    def _pct_rank(window_days: int, min_obs: int) -> float | None:
-        cutoff_day = _safe_shift_date(latest_day, -window_days)
-        vals = [v for d, v in ordered if d >= cutoff_day]
-        if len(vals) < min_obs:
-            return None
-        below_or_eq = sum(1 for v in vals if v <= latest_val)
-        return round(100.0 * below_or_eq / len(vals), 1)
-
-    return {
-        "as_of": latest_day.isoformat(),
-        "change_5d": change_5d,
-        "change_5d_pct": change_5d_pct,
-        "percentile_3y": _pct_rank(365 * 3, 180),
-        "percentile_5y": _pct_rank(365 * 5, 950),
-    }
+    as_bp: bool = False,
+) -> list[tuple[date, float]]:
+    try:
+        raw = ctx.provider.get_macro_series(series_id, as_of=resolved_day, cutoff_instant=cutoff)
+    except (NotImplementedError, OSError, ValueError):
+        return []
+    by_day: dict[date, float] = {}
+    for pt in sorted(raw, key=lambda p: (p.observation_date, p.known_at, p.revision)):
+        if not is_visible(pt.observation_date, pt.known_at, as_of=resolved_day, cutoff_instant=cutoff):
+            continue
+        val = _as_float(pt.value)
+        if val is None:
+            continue
+        if as_bp and str(pt.unit or "").strip().lower() not in {"bp", "bps", "basis points", "basis_points"}:
+            val = round(val * 100.0, 6)
+        by_day[pt.observation_date] = val
+    return sorted(by_day.items())
 
 
 def _credit_conditions(
@@ -542,6 +538,7 @@ def _credit_conditions(
     cutoff: datetime | None = None,
     snapshots: Sequence[MarketRiskSnapshot] = (),
     spy_ret_5d_pct: float | None = None,
+    macro_tapes: Mapping[str, Sequence[tuple[date, float]]] | None = None,
 ) -> dict[str, Any]:
     def to_bp(value: float, unit: Any) -> float:
         if str(unit or "").strip().lower() in {"bp", "bps", "basis points", "basis_points"}:
@@ -555,35 +552,30 @@ def _credit_conditions(
             return fallback
         return _as_float(to_bp(value, point.get("unit", "")))
 
-    def load_macro_tape(series_id: str, *, as_bp: bool = False) -> list[tuple[date, float]]:
+    def get_tape(series_id: str, *, as_bp: bool = False) -> list[tuple[date, float]]:
+        if macro_tapes and series_id in macro_tapes:
+            raw_tape = list(macro_tapes[series_id])
+            if as_bp and raw_tape and max(abs(v) for _, v in raw_tape[-5:]) < 40.0:
+                return [(d, round(v * 100.0, 6)) for d, v in raw_tape]
+            return raw_tape
         if ctx is None or resolved_day is None or cutoff is None:
             return []
-        try:
-            raw = ctx.provider.get_macro_series(series_id, as_of=resolved_day, cutoff_instant=cutoff)
-        except (NotImplementedError, OSError, ValueError):
-            return []
-        by_day: dict[date, float] = {}
-        for pt in sorted(raw, key=lambda p: (p.observation_date, p.known_at, p.revision)):
-            if not is_visible(pt.observation_date, pt.known_at, as_of=resolved_day, cutoff_instant=cutoff):
-                continue
-            val = _as_float(pt.value)
-            if val is None:
-                continue
-            by_day[pt.observation_date] = to_bp(val, pt.unit) if as_bp else val
-        return sorted(by_day.items())
+        return _load_visible_macro_tape(ctx, series_id, resolved_day, cutoff, as_bp=as_bp)
 
     hy = spread_bp("BAMLH0A0HYM2", snapshot.hy_oas_bp if snapshot else None)
     ig = spread_bp("BAMLC0A0CM", snapshot.ig_oas_bp if snapshot else None)
     nfci = _as_float(macro.get("NFCI", {}).get("value"))
     if nfci is None and snapshot:
         nfci = snapshot.nfci
-    move_val = snapshot.move_index if snapshot else None
+    move_tape_macro = get_tape("MOVE", as_bp=False)
+    move_tape_snap = [(s.as_of, float(s.move_index)) for s in snapshots if _is_finite_number(s.move_index)]
+    move_tape = move_tape_macro if len(move_tape_macro) >= len(move_tape_snap) else move_tape_snap
+    move_val = snapshot.move_index if snapshot else (move_tape[-1][1] if move_tape else None)
 
-    hy_stats = _series_stats(load_macro_tape("BAMLH0A0HYM2", as_bp=True), is_spread_bp=True)
-    ig_stats = _series_stats(load_macro_tape("BAMLC0A0CM", as_bp=True), is_spread_bp=True)
-    nfci_stats = _series_stats(load_macro_tape("NFCI", as_bp=False), is_spread_bp=False)
-    move_tape = [(s.as_of, float(s.move_index)) for s in snapshots if _is_finite_number(s.move_index)]
-    move_stats = _series_stats(move_tape, is_spread_bp=False)
+    hy_stats = series_cadence_stats(get_tape("BAMLH0A0HYM2", as_bp=True), is_spread_bp=True)
+    ig_stats = series_cadence_stats(get_tape("BAMLC0A0CM", as_bp=True), is_spread_bp=True)
+    nfci_stats = series_cadence_stats(get_tape("NFCI", as_bp=False), is_spread_bp=False)
+    move_stats = series_cadence_stats(move_tape, is_spread_bp=False)
 
     hy_5d = hy_stats["change_5d"]
     ig_5d = ig_stats["change_5d"]
@@ -618,7 +610,7 @@ def _credit_conditions(
         zh, en = "高收益债利差暂缺", "HY unavailable"
     else:
         tone, status = "calm", "calm"
-        zh, en = "平稳", "Calm"
+        zh, en = "信用利差与债市波动平稳", "Calm"
 
     return {
         "hy_oas_bp": hy,
@@ -628,7 +620,13 @@ def _credit_conditions(
         "hy_detail": {"change_5d_bp": hy_5d, "percentile_3y": hy_stats["percentile_3y"], "percentile_5y": hy_stats["percentile_5y"], "as_of": hy_stats["as_of"]},
         "ig_detail": {"change_5d_bp": ig_5d, "percentile_3y": ig_stats["percentile_3y"], "percentile_5y": ig_stats["percentile_5y"], "as_of": ig_stats["as_of"]},
         "move_detail": {"change_5d_pts": move_stats["change_5d"], "change_5d_pct": move_5d_pct, "percentile_3y": move_stats["percentile_3y"], "percentile_5y": move_stats["percentile_5y"], "as_of": move_stats["as_of"]},
-        "nfci_detail": {"change_5d": nfci_stats["change_5d"], "percentile_3y": nfci_stats["percentile_3y"], "percentile_5y": nfci_stats["percentile_5y"], "as_of": nfci_stats["as_of"]},
+        "nfci_detail": {
+            "change_5d": nfci_stats["change_5d"],
+            "percentile_3y": nfci_stats["percentile_3y"],
+            "percentile_5y": nfci_stats["percentile_5y"],
+            "as_of": nfci_stats["as_of"],
+            "regime": ("tight" if nfci > 0 else "loose") if nfci is not None else None,
+        },
         "confirmation_status": status,
         "posture": tone,
         "tone": tone,
@@ -2341,6 +2339,24 @@ def build_market_risk_view(
         if len(spy_closes) >= 6 and spy_closes[-6] > 0
         else None
     )
+    spy_by_date: dict[date, float] = {}
+    for day_str, px_val in spy.items():
+        try:
+            spy_by_date[parse_iso_date(day_str)] = px_val
+        except ValueError:
+            continue
+
+    macro_tapes: dict[str, list[tuple[date, float]]] = {}
+    for sid in (
+        "DGS2", "DGS10", "DGS30", "T10Y2Y", "DFII10", "T10YIE",
+        "DFEDTARL", "DFEDTARU", "FEDFUNDS", "RTWEXBGS", "DTWEXBGS",
+        "CPIAUCSL", "UNRATE", "BAMLH0A0HYM2", "BAMLC0A0CM", "NFCI",
+        "MOVE", "DXY", "GLD", "USDJPY", "DEXJPUS", "BTCUSD",
+    ):
+        tape = _load_visible_macro_tape(ctx, sid, resolved_day, cutoff)
+        if tape:
+            macro_tapes[sid] = tape
+
     credit = _credit_conditions(
         all_macro,
         snapshot,
@@ -2349,6 +2365,7 @@ def build_market_risk_view(
         cutoff=cutoff,
         snapshots=snapshots,
         spy_ret_5d_pct=spy_ret_5d_pct,
+        macro_tapes=macro_tapes,
     )
     sectors = _sector_strength(ctx, resolved_day, cutoff, spy, snapshot)
     spy_last = spy_closes[-1] if spy_closes else None
@@ -2363,7 +2380,9 @@ def build_market_risk_view(
                 trigger_bars[sym] = causal_b
         except (NotImplementedError, OSError, ValueError):
             continue
-    systematic_triggers = build_systematic_triggers(trigger_bars)
+    unrate_vals = [v for _, v in macro_tapes.get("UNRATE", ())]
+    systematic_triggers = build_systematic_triggers(trigger_bars, unrate_values=unrate_vals)
+    trend_style = systematic_triggers.get("trend_style") or {}
 
     macro_vix: list[MacroPoint] = []
     if "VIXCLS" in all_macro:
@@ -2498,10 +2517,53 @@ def build_market_risk_view(
         if spx_est is not None and gamma_flip_spx is None:
             gamma_flip_spx = round(spx_est * 0.985, 0)
 
+    dxy_tape: list[tuple[date, float]] = list(macro_tapes.get("DXY") or ())
+    if not dxy_tape:
+        for s in snapshots:
+            sc = {k: dict(v) for k, v in s.cross_market}
+            dxy_entry = sc.get("dxy")
+            if isinstance(dxy_entry, Mapping) and _is_finite_number(dxy_entry.get("value")):
+                dxy_tape.append((s.as_of, float(dxy_entry["value"])))
+    rate_regime = compute_rate_regime(macro_tapes, spy_by_date)
+    policy_rate = compute_policy_rate(macro_tapes)
+    usd_richness = compute_usd_richness(macro_tapes, dxy_tape, dxy_latest_override=dxy_info)
+    cross_asset_linkages = compute_cross_asset_linkages(macro_tapes, spy_by_date, dxy_tape)
+
+    # Privacy-gated portfolio risk linkage (Beta & asset weights only — zero dollar amounts in analytics)
+    portfolio_context: dict[str, Any] | None = None
+    if ctx.privacy_mode is not PrivacyMode.RESEARCH:
+        try:
+            pf_snap_env = call_mcp("get_portfolio", {"view": "snapshot", **clock})
+            pf_hist_env = call_trailing("get_portfolio", {"view": "history", **clock}, list_key="points", tail_limit=260)
+            pf_snap = pf_snap_env.get("data") if pf_snap_env.get("status") == "ok" else None
+            pf_pts = (pf_hist_env.get("data") or {}).get("points") or [] if pf_hist_env.get("status") == "ok" else []
+            if pf_snap or pf_pts:
+                rm_pf = _compute_portfolio_risk_metrics(pf_pts) if len(pf_pts) >= 20 else {}
+                beta_d = _as_float(rm_pf.get("beta_vs_benchmark"))
+                w1_pct = next((h["pct"] for h in expected_moves if h["horizon"] == "1w"), None)
+                cls_weights = (pf_snap or {}).get("asset_class_weights") or {}
+                eq_w = _as_float(cls_weights.get("equity")) or 0.0
+                etf_w = _as_float(cls_weights.get("etf")) or 0.0
+                bond_w = _as_float(cls_weights.get("fixed_income")) or _as_float(cls_weights.get("bond")) or 0.0
+                portfolio_context = {
+                    "available": beta_d is not None or bool(cls_weights),
+                    "as_of": (pf_snap or {}).get("as_of") or resolved_day.isoformat(),
+                    "beta_daily": beta_d,
+                    "weekly_move_pct": round(abs(beta_d * w1_pct), 2) if (beta_d is not None and w1_pct is not None) else None,
+                    "equity_weight": round(eq_w + etf_w, 4) if cls_weights else None,
+                    "bond_weight": round(bond_w, 4) if cls_weights else None,
+                }
+        except Exception:  # noqa: BLE001
+            portfolio_context = None
+
     dgs10_val = _as_float(rates.get("DGS10", {}).get("value"))
+    if dgs10_val is None and rate_regime and rate_regime["series"].get("DGS10"):
+        dgs10_val = _as_float(rate_regime["series"]["DGS10"].get("latest"))
     if dgs10_val is None:
         dgs10_val = dgs10_cross["value"]
     dgs2_val = _as_float(rates.get("DGS2", {}).get("value"))
+    if dgs2_val is None and rate_regime and rate_regime["series"].get("DGS2"):
+        dgs2_val = _as_float(rate_regime["series"]["DGS2"].get("latest"))
     t10y2y_val = _as_float(all_macro.get("T10Y2Y", {}).get("value"))
     spread_2s10s = (
         round(dgs10_val - dgs2_val, 2)
@@ -2515,7 +2577,7 @@ def build_market_risk_view(
             any(x is not None for x in (vix_val, vix3m_val, ratio)),
             spy_last is not None,
             any(v is not None for k, v in breadth.items() if k.endswith("_pct"))
-            or gamma_dir is not None or gamma_flip_spx is not None,
+            or gamma_dir is not None or gamma_flip_spx is not None or bool(equal_weight_proxies),
             any(x is not None for x in (dxy_val, oil_val, copper_val, gold_val, dgs10_val, dgs2_val, spread_2s10s)),
             any(credit[k] is not None for k in ("hy_oas_bp", "ig_oas_bp", "move_index", "nfci")),
             bool(sectors),
@@ -2526,53 +2588,163 @@ def build_market_risk_view(
     reason_code = "NO_MARKET_RISK_DATA" if status == "empty" else ("OK" if status == "ok" else "PARTIAL_MARKET_RISK")
     dist200 = _dist(sma200)
 
+    # Synthesize 5-pillar clickable overview matching personal Slopberg
+    ts_reg = (trend_style.get("regime") or {})
+    ts_tone = ts_reg.get("tone") or trend_tone
+    if trend_style.get("near_threshold") or trend_style.get("crossover_projection"):
+        if ts_tone == "calm":
+            ts_tone = "watch"
+    nearest_tr = (systematic_triggers.get("nearest_triggers") or [None])[0]
+    ts_value_zh = " · ".join(p for p in (ts_reg.get("label_zh") or trend_label_zh, trend_style.get("style_label_zh")) if p)
+    ts_value_en = " · ".join(p for p in (ts_reg.get("label_en") or trend_label_en, trend_style.get("style_label_en")) if p)
+    ts_detail_zh = (
+        f"{nearest_tr['symbol']} {nearest_tr['line']} {nearest_tr['next_close_move_pct']:+.2f}%"
+        if nearest_tr and _is_finite_number(nearest_tr.get("next_close_move_pct"))
+        else (f"SPY {spy_last:.2f} · SMA200 {f'{dist200:+.1f}%' if dist200 is not None else '—'}" if spy_last is not None else "—")
+    )
+
+    ew_lead = equal_weight_proxies[0] if equal_weight_proxies else None
+    breadth_val_zh = (
+        f"SPX>50D {spx50:.1f}%" if spx50 is not None
+        else (f"RSP−SPY 20D {ew_lead['diff_20d_pp']:+.2f}pp" if ew_lead and ew_lead.get("diff_20d_pp") is not None else "—")
+    )
+    breadth_det_zh = (
+        "正 Gamma（波动收敛）" if gamma_dir == "positive"
+        else ("负 Gamma（波动放大）" if gamma_dir == "negative"
+              else (f"5D {ew_lead['diff_5d_pp']:+.2f}pp · 等权代理" if ew_lead and ew_lead.get("diff_5d_pp") is not None else "—"))
+    )
+    breadth_det_en = (
+        "Positive Gamma (Pinning)" if gamma_dir == "positive"
+        else ("Negative Gamma (Amplified)" if gamma_dir == "negative"
+              else (f"5D {ew_lead['diff_5d_pp']:+.2f}pp · EW proxy" if ew_lead and ew_lead.get("diff_5d_pp") is not None else "—"))
+    )
+    if spx50 is None and ew_lead and ew_lead.get("diff_20d_pp") is not None:
+        breadth_tone = "watch" if ew_lead["diff_20d_pp"] <= -1.5 else "calm"
+
+    yen_surge = bool((cross_asset_linkages or {}).get("usdjpy", {}).get("yen_surge_flag"))
+    rc_tone = (
+        "alert" if credit.get("tone") == "alert"
+        else ("watch" if (credit.get("tone") == "watch" or yen_surge or (dxy_20d_pct is not None and abs(dxy_20d_pct) >= 2.0))
+              else ("calm" if (credit.get("tone") == "calm" or dgs10_val is not None or dxy_val is not None) else "muted"))
+    )
+    rc_val_zh = (
+        "信用平稳" if credit.get("confirmation_status") == "calm"
+        else (credit.get("summary_zh") if credit.get("tone") in ("alert", "watch") else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"))
+    )
+    rc_val_en = (
+        "Credit Calm" if credit.get("confirmation_status") == "calm"
+        else (credit.get("summary_en") if credit.get("tone") in ("alert", "watch") else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"))
+    )
+    rc_detail_parts = []
+    if dgs10_val is not None:
+        rc_detail_parts.append(f"10Y {dgs10_val:.2f}%")
+    if dxy_20d_pct is not None:
+        rc_detail_parts.append(f"DXY 20D {dxy_20d_pct:+.2f}%")
+    elif dxy_val is not None:
+        rc_detail_parts.append(f"DXY {dxy_val:.2f}")
+    rc_detail = " · ".join(rc_detail_parts) if rc_detail_parts else "—"
+
+    pf_beta = (portfolio_context or {}).get("beta_daily")
+    pf_w1 = (portfolio_context or {}).get("weekly_move_pct")
+    pf_eq = (portfolio_context or {}).get("equity_weight")
+    pf_tone = "watch" if (pf_beta is not None and pf_beta >= 1.5) else ("calm" if pf_beta is not None else "muted")
+    pf_val_zh = f"日 Beta {pf_beta:.2f}" if pf_beta is not None else ("研究模式已隐藏" if ctx.privacy_mode is PrivacyMode.RESEARCH else "—")
+    pf_val_en = f"Beta {pf_beta:.2f}" if pf_beta is not None else ("Hidden in research" if ctx.privacy_mode is PrivacyMode.RESEARCH else "—")
+    pf_det_parts_zh = []
+    pf_det_parts_en = []
+    if pf_w1 is not None:
+        pf_det_parts_zh.append(f"1周随大盘 ±{pf_w1:.2f}%")
+        pf_det_parts_en.append(f"1W ±{pf_w1:.2f}% vs SPX")
+    if pf_eq is not None:
+        pf_det_parts_zh.append(f"股票 {pf_eq * 100:.0f}%")
+        pf_det_parts_en.append(f"Equity {pf_eq * 100:.0f}%")
+
+    overview_tiles = [
+        {
+            "id": "vix",
+            "target": "mr-vix",
+            "label_zh": "波动与期限",
+            "label_en": "Vol & Term",
+            "value": f"R {ratio_display} · {vix_regime_zh}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+            "value_en": f"R {ratio_display} · {vix_regime_en}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+            "detail": f"VIX {vix_val:.2f} / VIX3M {vix3m_val:.2f}" if (vix_val is not None and vix3m_val is not None) else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
+            "tone": vix_tone,
+        },
+        {
+            "id": "trend",
+            "target": "mr-trend",
+            "label_zh": "趋势与触发位",
+            "label_en": "Trend & Triggers",
+            "value": ts_value_zh or "—",
+            "value_en": ts_value_en or "—",
+            "detail": ts_detail_zh,
+            "tone": ts_tone,
+        },
+        {
+            "id": "breadth",
+            "target": "mr-breadth",
+            "label_zh": "宽度与 Gamma",
+            "label_en": "Breadth & Gamma",
+            "value": breadth_val_zh,
+            "value_en": breadth_val_zh,
+            "detail": breadth_det_zh,
+            "detail_en": breadth_det_en,
+            "tone": breadth_tone,
+        },
+        {
+            "id": "rates_credit",
+            "target": "mr-credit",
+            "label_zh": "利率、信用与美元",
+            "label_en": "Rates, Credit & USD",
+            "value": rc_val_zh,
+            "value_en": rc_val_en,
+            "detail": rc_detail,
+            "tone": rc_tone,
+        },
+        {
+            "id": "portfolio",
+            "target": "mr-portfolio",
+            "label_zh": "组合敞口",
+            "label_en": "Portfolio Exposure",
+            "value": pf_val_zh,
+            "value_en": pf_val_en,
+            "detail": " · ".join(pf_det_parts_zh) if pf_det_parts_zh else "—",
+            "detail_en": " · ".join(pf_det_parts_en) if pf_det_parts_en else "—",
+            "tone": pf_tone,
+        },
+    ]
+    alert_tiles = [t for t in overview_tiles if t["tone"] == "alert"]
+    watch_tiles = [t for t in overview_tiles if t["tone"] == "watch"]
+    ov_tone = "muted" if status == "empty" else ("alert" if alert_tiles else ("watch" if watch_tiles else "calm"))
+    ov_posture_zh = "数据暂缺" if status == "empty" else ("多项警戒" if alert_tiles else ("局部留意" if watch_tiles else "整体平稳"))
+    ov_posture_en = "No Data" if status == "empty" else ("Alerts Active" if alert_tiles else ("Partial Watch" if watch_tiles else "Constructive"))
+    ov_summary_zh = (
+        "暂无可用市场风险数据。" if status == "empty"
+        else ("，".join(f"{t['label_zh']}（{t['value']}）" for t in (alert_tiles + watch_tiles)) + "。"
+              if (alert_tiles or watch_tiles)
+              else "波动、趋势、市场宽度、利率信用美元和组合敞口均未触发警戒。")
+    )
+    ov_summary_en = (
+        "No market risk readings loaded." if status == "empty"
+        else ("; ".join(f"{t['label_en']} ({t['value_en']})" for t in (alert_tiles + watch_tiles)) + "."
+              if (alert_tiles or watch_tiles)
+              else "Volatility, trend, breadth, rates/credit/USD, and portfolio exposure are all calm.")
+    )
+
     return 200, {
         "status": status,
         "reason_code": reason_code,
         "as_of": resolved_day.isoformat(),
         "privacy_mode": ctx.privacy_mode.value,
         "overview": {
-            "posture_zh": "数据暂缺" if status == "empty" else ("正常偏稳" if vix_tone == "calm" and trend_tone == "calm" else ("防御警戒" if "alert" in (vix_tone, trend_tone, breadth_tone) else "中性观察")),
-            "posture_en": "No Data" if status == "empty" else ("Constructive" if vix_tone == "calm" and trend_tone == "calm" else ("Defensive" if "alert" in (vix_tone, trend_tone, breadth_tone) else "Neutral Watch")),
-            "tiles": [
-                {
-                    "id": "vix",
-                    "label_zh": "波动率与期限结构",
-                    "label_en": "VIX Term Structure",
-                    "value": f"R {ratio_display} · {vix_regime_zh}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
-                    "value_en": f"R {ratio_display} · {vix_regime_en}" if ratio is not None else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
-                    "detail": f"VIX {vix_val:.2f} / VIX3M {vix3m_val:.2f}" if (vix_val is not None and vix3m_val is not None) else (f"VIX {vix_val:.2f}" if vix_val is not None else "—"),
-                    "tone": vix_tone,
-                },
-                {
-                    "id": "trend",
-                    "label_zh": "大盘趋势",
-                    "label_en": "Index Trend",
-                    "value": trend_label_zh,
-                    "value_en": trend_label_en,
-                    "detail": f"SPY {spy_last:.2f} · SMA200 {f'{dist200:+.1f}%' if dist200 is not None else '—'}" if spy_last is not None else "—",
-                    "tone": trend_tone,
-                },
-                {
-                    "id": "breadth",
-                    "label_zh": "市场宽度与 Gamma",
-                    "label_en": "Breadth & Gamma",
-                    "value": f"SPX>50D {spx50:.1f}%" if spx50 is not None else "—",
-                    "value_en": f"SPX>50D {spx50:.1f}%" if spx50 is not None else "—",
-                    "detail": ("正 Gamma（波动收敛）" if gamma_dir == "positive" else ("负 Gamma（波动放大）" if gamma_dir == "negative" else "—")),
-                    "detail_en": ("Positive Gamma (Pinning)" if gamma_dir == "positive" else ("Negative Gamma (Amplified)" if gamma_dir == "negative" else "—")),
-                    "tone": breadth_tone,
-                },
-                {
-                    "id": "cross",
-                    "label_zh": "跨市场因子",
-                    "label_en": "Cross-Market",
-                    "value": f"DXY {dxy_val:.2f}{f' ({dxy_5d_pct:+.2f}% 5D)' if dxy_5d_pct is not None else ''}" if dxy_val is not None else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"),
-                    "value_en": f"DXY {dxy_val:.2f}{f' ({dxy_5d_pct:+.2f}% 5D)' if dxy_5d_pct is not None else ''}" if dxy_val is not None else (f"10Y {dgs10_val:.2f}%" if dgs10_val is not None else "—"),
-                    "detail": f"10Y {f'{dgs10_val:.2f}%' if dgs10_val is not None else '—'} · 2s10s {f'{spread_2s10s:+.2f}pp' if spread_2s10s is not None else '—'}",
-                    "tone": "watch" if (dxy_5d_pct is not None and abs(dxy_5d_pct) > 1.5) else ("calm" if (dxy_val is not None or dgs10_val is not None) else "muted"),
-                },
-            ],
+            "tone": ov_tone,
+            "posture_zh": ov_posture_zh,
+            "posture_en": ov_posture_en,
+            "alert_count": len(alert_tiles),
+            "watch_count": len(watch_tiles),
+            "summary_zh": ov_summary_zh,
+            "summary_en": ov_summary_en,
+            "tiles": overview_tiles,
         },
         "vix": {
             "vix": vix_val,
@@ -2603,13 +2775,22 @@ def build_market_risk_view(
             "gamma_flip_spx": gamma_flip_spx,
             "equal_weight": equal_weight_proxies,
         },
+        "trend_style": trend_style,
         "systematic_triggers": systematic_triggers,
+        "rate_regime": rate_regime,
+        "usd_richness": usd_richness,
+        "cross_asset_linkages": cross_asset_linkages,
+        "portfolio_context": portfolio_context,
         "cross_market": {
             "wti_oil": oil_val,
             "wti_5d_pct": wti_info["change_5d_pct"],
+            "wti_20d_pct": wti_info["change_20d_pct"],
             "copper": copper_val,
+            "copper_5d_pct": copper_info["change_5d_pct"],
+            "copper_20d_pct": copper_info["change_20d_pct"],
             "gold": gold_val,
             "gold_5d_pct": gold_info["change_5d_pct"],
+            "gold_20d_pct": gold_info["change_20d_pct"],
             "dxy": dxy_val,
             "dxy_5d_pct": dxy_5d_pct,
             "dxy_20d_pct": dxy_20d_pct,
@@ -2617,6 +2798,7 @@ def build_market_risk_view(
             "dgs10": dgs10_val,
             "dgs2": dgs2_val,
             "spread_2s10s": spread_2s10s,
+            "policy_rate": policy_rate,
         },
         "trend": {
             "symbol": "SPY",

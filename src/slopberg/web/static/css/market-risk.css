@@ -222,3 +222,5 @@
 }
 .mr-vix-mode {padding:10px 0 4px}
 .mr-credit .mr-factors dd {font-variant-numeric:tabular-nums}
+.mr-sector-layout {grid-template-columns:minmax(0,1fr)}
+.mr-sector-layout .oss-svg-box {justify-self:start;width:100%;max-width:680px}

@@ -46,25 +46,343 @@ function creditCard(credit, metrics) {
       el("h2", {}, pick("信用利差与金融条件", "Credit Spreads & Financial Conditions")),
       el("span", { class: `mr-overview-posture mr-tone-${credit.tone || "muted"}` },
         pick(credit.summary_zh, credit.summary_en) || pick("暂无数据", "Unavailable"))),
-    el("div", { class: "mr-factors" }, ...metrics.map(([name, value, deltaText, pctileText]) =>
+    el("div", { class: "mr-factors" }, ...metrics.map(([name, value, detailRows]) =>
       el(
         "article",
         {},
         el("h3", {}, name),
         el("strong", {}, value),
-        (deltaText || pctileText)
-          ? el(
-              "dl",
-              {},
-              deltaText ? el("div", {}, el("dt", {}, pick("5D 变化", "5D Chg")), el("dd", {}, deltaText)) : null,
-              pctileText && pctileText !== "—" ? el("div", {}, el("dt", {}, pick("历史分位", "Pctile")), el("dd", {}, pctileText)) : null,
-            )
+        detailRows && detailRows.length
+          ? el("dl", {}, ...detailRows.map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v))))
           : null,
       ))),
     empty ? el("p", { class: "caption" }, pick(
       "可同步 FRED 的 BAMLH0A0HYM2、BAMLC0A0CM、NFCI，或导入 market_risk.json。",
       "Sync BAMLH0A0HYM2, BAMLC0A0CM and NFCI from FRED or import market_risk.json.",
     )) : null);
+}
+
+function trendStyleSection(trendStyle) {
+  if (!trendStyle || !Array.isArray(trendStyle.distances) || !trendStyle.distances.length) return null;
+  const reg = trendStyle.regime || {};
+  const cross = trendStyle.crossover_projection;
+  return el(
+    "section",
+    { class: "card card-pad mr-context mr-monitor", "data-guide-target": "mr-trend" },
+    el(
+      "header",
+      {},
+      el("h2", {}, pick("大盘趋势与风格", "Market Trend & Style")),
+      el("b", { class: "mr-usd-regime" }, pick(reg.label_zh, reg.label_en) || "—"),
+      trendStyle.style_label_zh ? el("span", { class: "mr-usd-chip" }, pick(trendStyle.style_label_zh, trendStyle.style_label_en)) : null,
+      trendStyle.near_threshold ? el("span", { class: "mr-usd-chip" }, pick("接近临界", "Near Pivot")) : null,
+      cross ? el("span", { class: "mr-usd-chip" }, pick(cross.label_zh, cross.label_en)) : null,
+    ),
+    el("p", {}, pick(trendStyle.summary_zh, trendStyle.summary_en)),
+    el(
+      "div",
+      { class: "mr-table-scroll" },
+      el(
+        "table",
+        {},
+        el("caption", {}, pick("当前值 / 基准值", "Current vs Benchmark")),
+        el("thead", {}, el("tr", {},
+          el("th", {}, pick("判断维度", "Dimension")),
+          el("th", {}, pick("当前读数", "Current / Ref")),
+          el("th", {}, pick("距离基准", "Distance")),
+        )),
+        el(
+          "tbody",
+          {},
+          ...trendStyle.distances.map((row) => {
+            const digits = row.digits || 2;
+            const unit = row.is_pp ? "%" : "";
+            const reading = `${fmtNum(row.current, digits)}${unit} / ${fmtNum(row.benchmark, digits)}${unit}`;
+            const gap = row.is_pp ? fmtSigned(row.distance_pp, 2, " pp") : fmtSigned(row.distance_pct, 2, "%");
+            return el(
+              "tr",
+              {},
+              el("th", { scope: "row" }, pick(row.label_zh, row.label_en)),
+              el("td", {}, reading),
+              el("td", {}, gap, row.near_threshold ? [" ", el("span", { class: "mr-usd-chip" }, pick("接近临界", "Near"))] : null),
+            );
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
+function rateRegimeSection(regime) {
+  if (!regime || !regime.series || !Object.keys(regime.series).length) return null;
+  const rateLabels = [
+    ["DGS2", "2Y"],
+    ["DGS10", "10Y"],
+    ["DGS30", "30Y"],
+    ["T10Y2Y", "10Y-2Y"],
+    ["DFII10", pick("10Y 实际利率", "10Y Real")],
+    ["T10YIE", pick("10Y 通胀预期", "10Y Breakeven")],
+  ];
+  const rateRows = rateLabels
+    .filter(([sid]) => regime.series[sid])
+    .map(([sid, label]) => {
+      const r = regime.series[sid];
+      const latest = Number.isFinite(r.latest) ? `${fmtNum(r.latest, 2)}${sid === "T10Y2Y" ? " pp" : "%"}` : "—";
+      return el(
+        "tr",
+        {},
+        el("th", { scope: "row" }, label),
+        el("td", {}, r.as_of || "—"),
+        el("td", {}, latest),
+        el("td", {}, Number.isFinite(r.change_5d_bp) ? fmtSigned(r.change_5d_bp, 1, "") : "—"),
+        el("td", {}, Number.isFinite(r.change_20d_bp) ? fmtSigned(r.change_20d_bp, 1, "") : "—"),
+      );
+    });
+  const corrPairs = [
+    ["spx_vs_dgs10", pick("SPY vs 10Y 名义", "SPY vs 10Y Nominal")],
+    ["spx_vs_dfii10", pick("SPY vs 10Y 实际", "SPY vs 10Y Real")],
+  ];
+  const corrRows = corrPairs
+    .filter(([key]) => regime.correlations?.[key])
+    .map(([key, label]) => {
+      const r = regime.correlations[key];
+      return el(
+        "tr",
+        {},
+        el("th", { scope: "row" }, label),
+        el("td", {}, r.as_of || "—"),
+        el("td", {}, fmtSigned(r["20d"], 2, "")),
+        el("td", {}, fmtSigned(r["40d"], 2, "")),
+        el("td", {}, fmtSigned(r["60d"], 2, "")),
+      );
+    });
+  const headlines = pick(regime.headlines_zh, regime.headlines_en) || [];
+  const sens = pick(regime.sensitivity_zh, regime.sensitivity_en);
+  const chips = [
+    ...headlines.map((txt) => el("b", { class: "mr-usd-chip" }, txt)),
+    sens ? el("b", { class: "mr-usd-chip" }, sens.replace(/（[^）]*）$/, "")) : null,
+  ].filter(Boolean);
+
+  return el(
+    "section",
+    { class: "card card-pad mr-context mr-usd mr-rate-regime", "data-guide-target": "mr-rates" },
+    el(
+      "header",
+      {},
+      el(
+        "div",
+        { class: "mr-usd-heading" },
+        el("h2", {}, pick("利率与股债联动", "Rates & Stock-Bond Regime")),
+        ...(chips.length ? chips : [el("span", { class: "caption" }, pick("样本不足，暂不判断", "Insufficient history"))]),
+      ),
+      el(
+        "details",
+        { class: "mr-usd-details" },
+        el("summary", {}, pick("明细", "Details")),
+        rateRows.length
+          ? el(
+              "div",
+              { class: "mr-table-scroll" },
+              el(
+                "table",
+                {},
+                el("caption", {}, pick("美债收益率与利差", "US Treasury Yields & Spreads")),
+                el("thead", {}, el("tr", {},
+                  el("th", {}, pick("期限", "Tenor")),
+                  el("th", {}, pick("观测日", "As Of")),
+                  el("th", {}, pick("最新值", "Latest")),
+                  el("th", {}, "5D (bp)"),
+                  el("th", {}, "20D (bp)"),
+                )),
+                el("tbody", {}, ...rateRows),
+              ),
+            )
+          : null,
+        corrRows.length
+          ? el(
+              "div",
+              { class: "mr-table-scroll" },
+              el(
+                "table",
+                {},
+                el("caption", {}, pick("股指收益与收益率变动的相关系数", "Equity Return vs Yield Change Correlation")),
+                el("thead", {}, el("tr", {},
+                  el("th", {}, pick("同日配对", "Pair")),
+                  el("th", {}, pick("截至", "As Of")),
+                  el("th", {}, "20D"),
+                  el("th", {}, "40D"),
+                  el("th", {}, "60D"),
+                )),
+                el("tbody", {}, ...corrRows),
+              ),
+            )
+          : null,
+        el("p", { class: "caption" }, pick(
+          "按最近 20D / 40D / 60D 同日样本计算 SPY 日收益率与 10Y 收益率日变动相关系数：正相关代表股债反向（债券可对冲），负相关代表股债同涨同跌。",
+          "Pearson correlation of daily SPY returns vs 10Y yield bp changes: positive = bond hedge intact; negative = stocks and bonds move together.",
+        )),
+      ),
+    ),
+  );
+}
+
+function usdRichnessSection(usd) {
+  if (!usd) return null;
+  const dxy = usd.dxy || {};
+  const real10 = usd.real_10y || {};
+  const broad = usd.broad || {};
+  const cpi = usd.cpi_purchasing_power || {};
+  const rowNode = (name, val, notes, tag) => el(
+    "div",
+    { class: "mr-usd-row" },
+    el("span", {}, name),
+    el("strong", {}, val),
+    el("span", { class: "mr-usd-notes" }, ...notes.filter(Boolean).map((n) => (typeof n === "string" ? el("span", {}, n) : n))),
+    tag ? el("small", { class: "mr-usd-tag" }, tag) : null,
+  );
+
+  return el(
+    "section",
+    { class: "card card-pad mr-usd", "data-guide-target": "mr-usd" },
+    el(
+      "header",
+      {},
+      el(
+        "div",
+        { class: "mr-usd-heading" },
+        el("h2", {}, pick("美元相关指数", "USD Valuation & Real-Rate Support")),
+        el("b", { class: "mr-usd-regime" }, pick(usd.regime_zh, usd.regime_en) || "—"),
+        usd.nfci_tight ? el("small", { class: "mr-usd-chip" }, pick("NFCI 偏紧", "NFCI Tight")) : null,
+      ),
+    ),
+    el(
+      "div",
+      { class: "mr-usd-tier-live" },
+      el("h3", {}, dxy.as_of ? `${pick("● 实时", "● Live")} · ${dxy.as_of}` : pick("● 实时读数", "● Live Pulse")),
+      dxy.available
+        ? rowNode(
+            pick("美元指数 DXY", "US Dollar (DXY)"),
+            fmtNum(dxy.value, 2),
+            [
+              dxy.as_of ? `${dxy.as_of} ${pick("收盘", "close")}` : null,
+              Number.isFinite(dxy.change_1d_pct) ? `${pick("今日", "1D")} ${fmtSigned(dxy.change_1d_pct, 2, "%")}` : null,
+              Number.isFinite(dxy.change_5d_pct) ? `${pick("5日", "5D")} ${fmtSigned(dxy.change_5d_pct, 2, "%")}` : null,
+              Number.isFinite(dxy.change_20d_pct) ? `${pick("20日", "20D")} ${fmtSigned(dxy.change_20d_pct, 2, "%")}` : null,
+              dxy.trend_zh ? el("span", { class: "mr-usd-chip" }, pick(dxy.trend_zh, dxy.trend_en)) : null,
+            ],
+            "",
+          )
+        : null,
+      dxy.history_20d?.length >= 5
+        ? el(
+            "div",
+            { class: "oss-svg-box" },
+            svgAreaLineChart(dxy.history_20d, { valueKey: "value", dateKey: "date", stroke: "#ffd166", height: 96 }),
+          )
+        : null,
+      rowNode(
+        pick("10Y 实际利率", "10Y Real Yield"),
+        real10.available ? `${fmtNum(real10.value, 2)}%` : pick("暂缺", "N/A"),
+        [
+          real10.as_of || null,
+          Number.isFinite(real10.change_20d_bp) ? `${pick("20日", "20D")} ${fmtSigned(real10.change_20d_bp, 1, " bp")}` : null,
+          Number.isFinite(real10.percentile_10y) ? `${pick("10年", "10Y")} ${fmtNum(real10.percentile_10y, 1)}% ${pick("分位", "pctile")}` : null,
+        ],
+        real10.available ? "DFII10" : "",
+      ),
+    ),
+    el(
+      "div",
+      { class: "mr-usd-tier-lagged" },
+      el("h3", {}, pick("◷ 滞后 · 历史水位", "◷ Lagged · Historical Level")),
+      rowNode(
+        pick("真实美元水位", "Real Broad USD"),
+        broad.available && Number.isFinite(broad.vs_median_10y_pct) ? fmtSigned(broad.vs_median_10y_pct, 1, "%") : pick("暂缺", "N/A"),
+        [
+          broad.available && Number.isFinite(broad.percentile_10y) ? `${pick("10年", "10Y")} ${fmtNum(broad.percentile_10y, 1)}% ${pick("分位", "pctile")}` : null,
+        ],
+        broad.observation_date ? `[${broad.observation_date.slice(0, 7)}]` : "",
+      ),
+      rowNode(
+        pick("美元国内购买力", "Domestic Purchasing Power"),
+        cpi.available ? `${fmtSigned(cpi.yoy_purchasing_power_pct, 1, "%")}${pick("/年", "/yr")}` : pick("暂缺", "N/A"),
+        [],
+        cpi.observation_date ? `[${cpi.observation_date.slice(0, 7)}]` : "",
+      ),
+    ),
+  );
+}
+
+function crossAssetLinkagesSection(linkages) {
+  if (!linkages) return null;
+  const yen = linkages.usdjpy || {};
+  const dollar = linkages.spx_dxy || {};
+  const gold = linkages.gld_dfii10 || {};
+  const btc = linkages.btc || {};
+  const tile = (name, day, mainVal, rows, note, chip) => el(
+    "article",
+    {},
+    el("h3", {}, name, chip ? [" ", el("b", { class: "mr-usd-chip" }, chip)] : null),
+    el("strong", {}, mainVal),
+    el("p", { class: "caption" }, day || "—"),
+    el("dl", {}, ...rows.map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v)))),
+    note ? el("p", { class: "caption" }, note) : null,
+  );
+  return el(
+    "section",
+    { class: "card card-pad mr-context mr-linkages", "data-guide-target": "mr-linkages" },
+    el("h2", {}, pick("跨资产联动（日元 / 美元 / 黄金 / BTC）", "Cross-Asset Linkages (JPY / DXY / Gold / BTC)")),
+    el(
+      "div",
+      { class: "mr-factors" },
+      tile(
+        "USD/JPY",
+        yen.as_of,
+        yen.available ? fmtNum(yen.latest, 2) : pick("待采集", "Pending"),
+        [["5D", fmtSigned(yen.change_5d_pct, 2, "%")], ["20D", fmtSigned(yen.change_20d_pct, 2, "%")]],
+        yen.available ? pick(yen.note_zh, yen.note_en) : null,
+        yen.yen_surge_flag ? pick("日元急升", "Yen Surge") : null,
+      ),
+      tile(
+        "SPX–DXY",
+        dollar.as_of,
+        Number.isFinite(dollar.corr_20d) ? `20D ${fmtSigned(dollar.corr_20d, 2, "")}` : pick("样本不足", "Insufficient"),
+        [[pick("60D 相关", "60D Corr"), fmtSigned(dollar.corr_60d, 2, "")]],
+        pick("大盘与美元指数日收益相关系数", "Daily return correlation vs DXY"),
+        null,
+      ),
+      tile(
+        "GLD–DFII10",
+        gold.gld_as_of,
+        gold.available ? fmtNum(gold.gld_latest, 2) : pick("待采集", "Pending"),
+        [
+          [pick("黄金 20D", "GLD 20D"), fmtSigned(gold.gld_change_20d_pct, 2, "%")],
+          [pick("实际利率 20D", "Real 20D"), Number.isFinite(gold.dfii10_change_20d_bp) ? fmtSigned(gold.dfii10_change_20d_bp, 1, " bp") : "—"],
+          [pick("20D 相关", "20D Corr"), fmtSigned(gold.corr_20d, 2, "")],
+          [pick("60D 相关", "60D Corr"), fmtSigned(gold.corr_60d, 2, "")],
+        ],
+        gold.available ? pick(gold.note_zh, gold.note_en) : null,
+        gold.same_direction_flag ? pick("同涨", "Co-Rising") : null,
+      ),
+      tile(
+        "BTC-USD",
+        btc.as_of,
+        btc.available ? fmtNum(btc.latest, 2) : pick("待采集", "Pending"),
+        [
+          ["5D", fmtSigned(btc.change_5d_pct, 2, "%")],
+          ["20D", fmtSigned(btc.change_20d_pct, 2, "%")],
+          [pick("20D 相关", "20D Corr"), fmtSigned(btc.corr_20d, 2, "")],
+          [pick("60D 相关", "60D Corr"), fmtSigned(btc.corr_60d, 2, "")],
+        ],
+        pick("风险偏好与流动性温度计，不作单日避险信号", "Risk appetite & liquidity gauge, not a daily hedge"),
+        null,
+      ),
+    ),
+    el("p", { class: "caption" }, pick(
+      "BTC 与标普按美股交易日配对。20D / 60D 相关系数至少需要 15 / 40 对观测。",
+      "Paired on shared equity sessions; 20D / 60D correlations require at least 15 / 40 paired observations.",
+    )),
+  );
 }
 
 function systematicTriggersSection(sys, trend, gammaDir) {
@@ -266,7 +584,10 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Top overview posture strip
+  // Top overview posture strip (5 clickable smooth-scroll tiles matching personal Slopberg)
+  const countParts = [];
+  if (ov.alert_count > 0) countParts.push(`${ov.alert_count} ${pick("项警戒", "alert(s)")}`);
+  if (ov.watch_count > 0) countParts.push(`${ov.watch_count} ${pick("项留意", "watch")}`);
   stack.appendChild(
     el(
       "section",
@@ -274,16 +595,27 @@ export async function renderMarketRiskView(root, gen) {
       el(
         "header",
         {},
-        el("h2", {}, pick("市场风险总览", "Market Risk Posture")),
-        el("span", { class: `mr-overview-posture mr-tone-${vix.tone || "calm"}` }, pick(ov.posture_zh, ov.posture_en)),
+        el("h2", {}, pick("市场风险全景总览", "Market Risk Posture")),
+        el("span", { class: `mr-overview-posture mr-tone-${ov.tone || vix.tone || "calm"}` }, pick(ov.posture_zh, ov.posture_en)),
+        countParts.length ? el("span", { class: "mr-overview-count" }, countParts.join(" · ")) : null,
       ),
+      ov.summary_zh || ov.summary_en
+        ? el("p", { class: "mr-overview-summary" }, pick(ov.summary_zh, ov.summary_en))
+        : null,
       el(
         "div",
         { class: "mr-overview-grid" },
         ...(ov.tiles || []).map((t) =>
           el(
-            "article",
-            { class: `mr-overview-tile mr-tone-${t.tone || "muted"}` },
+            "button",
+            {
+              type: "button",
+              class: `mr-overview-tile mr-tone-${t.tone || "muted"}`,
+              onclick: () => {
+                const target = stack.querySelector(`[data-guide-target="${t.target || `mr-${t.id}`}"]`);
+                target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+              },
+            },
             el("span", {}, pick(t.label_zh, t.label_en)),
             el("strong", {}, pick(t.value, t.value_en || t.value)),
             el("small", {}, pick(t.detail, t.detail_en || t.detail)),
@@ -465,7 +797,9 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Systematic Trading Triggers (CTA + RV20)
+  // Market Trend & Style + Systematic Trading Triggers (CTA + RV20)
+  const trendStyleCard = trendStyleSection(doc.trend_style);
+  if (trendStyleCard) stack.appendChild(trendStyleCard);
   stack.appendChild(systematicTriggersSection(doc.systematic_triggers, trend, breadth.gamma_direction));
 
   // Market Breadth + Gamma (with equal-weight proxy strip & clear import note when constituent data is absent)
@@ -541,28 +875,46 @@ export async function renderMarketRiskView(root, gen) {
     ),
   );
 
-  // Credit Spreads & Financial Conditions (enhanced 4-tile with 5D delta + 3Y/5Y percentile + confirmation)
+  // Credit Spreads & Financial Conditions (enhanced 4-tile matching personal Slopberg)
   const spread = value => Number.isFinite(value) ? `${value} bp` : "—";
   const hyDet = credit.hy_detail || {};
   const igDet = credit.ig_detail || {};
   const moveDet = credit.move_detail || {};
   const nfciDet = credit.nfci_detail || {};
+  const makeDetailRows = (asOf, deltaTxt, pctileTxt, extraRow = null) => {
+    const out = [];
+    if (asOf) out.push([pick("观测日", "As Of"), asOf]);
+    if (deltaTxt) out.push([pick("5D 变化", "5D Chg"), deltaTxt]);
+    if (pctileTxt && pctileTxt !== "—") out.push([pick("历史分位", "Pctile"), pctileTxt]);
+    if (extraRow) out.push(extraRow);
+    return out;
+  };
+  const nfciStateTxt = nfciDet.regime === "tight"
+    ? pick("偏紧（>0）", "Tight (>0)")
+    : nfciDet.regime === "loose"
+      ? pick("宽松（<0）", "Loose (<0)")
+      : null;
   const creditMetrics = [
-    ["HY OAS", spread(credit.hy_oas_bp), Number.isFinite(hyDet.change_5d_bp) ? fmtSigned(hyDet.change_5d_bp, 1, " bp") : null, fmtPctile(hyDet)],
-    ["IG OAS", spread(credit.ig_oas_bp), Number.isFinite(igDet.change_5d_bp) ? fmtSigned(igDet.change_5d_bp, 1, " bp") : null, fmtPctile(igDet)],
-    ["MOVE Index", fmtNum(credit.move_index, 2), Number.isFinite(moveDet.change_5d_pts) ? fmtSigned(moveDet.change_5d_pts, 1, pick(" 点", " pts")) : null, fmtPctile(moveDet)],
-    ["NFCI", fmtNum(credit.nfci, 2), Number.isFinite(nfciDet.change_5d) ? fmtSigned(nfciDet.change_5d, 2, "") : null, fmtPctile(nfciDet)],
+    ["HY OAS", spread(credit.hy_oas_bp), makeDetailRows(hyDet.as_of, Number.isFinite(hyDet.change_5d_bp) ? fmtSigned(hyDet.change_5d_bp, 1, " bp") : null, fmtPctile(hyDet))],
+    ["IG OAS", spread(credit.ig_oas_bp), makeDetailRows(igDet.as_of, Number.isFinite(igDet.change_5d_bp) ? fmtSigned(igDet.change_5d_bp, 1, " bp") : null, fmtPctile(igDet))],
+    ["MOVE Index", fmtNum(credit.move_index, 2), makeDetailRows(moveDet.as_of, Number.isFinite(moveDet.change_5d_pts) ? fmtSigned(moveDet.change_5d_pts, 1, pick(" 点", " pts")) : null, fmtPctile(moveDet))],
+    ["NFCI", fmtNum(credit.nfci, 2), makeDetailRows(nfciDet.as_of, Number.isFinite(nfciDet.change_5d) ? fmtSigned(nfciDet.change_5d, 2, "") : null, fmtPctile(nfciDet), nfciStateTxt ? [pick("状态", "State"), nfciStateTxt] : null)],
   ];
   const creditReading = creditMetrics.map(([label, value]) => `${label} ${value}`).join(" · ");
   stack.appendChild(creditCard(credit, creditMetrics));
 
-  // Cross-market 4 factors (Oil, DXY with 5D/20D trend + sparkline, Copper/Gold, Rates)
+  // Rates & Stock-Bond Regime (matching personal Slopberg)
+  const rateCard = rateRegimeSection(doc.rate_regime);
+  if (rateCard) stack.appendChild(rateCard);
+
+  // Cross-market 4 factors (Oil, DXY, Copper/Gold, Policy Rate / Treasury Yields)
   const metalIsGold = cross.copper == null && cross.gold != null;
+  const pol = cross.policy_rate || {};
   stack.appendChild(
     el(
       "section",
       { class: "card card-pad mr-context", "data-guide-target": "mr-cross" },
-      el("h2", {}, metalIsGold ? pick("原油、美元、黄金与美债利率", "Crude Oil, DXY, Gold & Rates") : pick("原油、美元、铜与美债利率", "Crude Oil, DXY, Copper & Rates")),
+      el("h2", {}, metalIsGold ? pick("原油、美元、黄金与政策利率", "Crude Oil, DXY, Gold & Policy Rate") : pick("原油、美元、铜与政策利率", "Crude Oil, DXY, Copper & Policy Rate")),
       el(
         "div",
         { class: "mr-factors" },
@@ -571,7 +923,13 @@ export async function renderMarketRiskView(root, gen) {
           {},
           el("h3", {}, pick("WTI 原油", "WTI Crude")),
           el("strong", {}, cross.wti_oil != null ? `$${fmtNum(cross.wti_oil, 2)}` : "—"),
-          el("span", { class: "mr-factor-unit" }, cross.wti_5d_pct != null ? `/bbl · 5D ${fmtSigned(cross.wti_5d_pct, 2, "%")}` : "/bbl"),
+          el("span", { class: "mr-factor-unit" }, "/bbl"),
+          el(
+            "dl",
+            {},
+            el("div", {}, el("dt", {}, "5D"), el("dd", {}, fmtSigned(cross.wti_5d_pct, 2, "%"))),
+            el("div", {}, el("dt", {}, "20D"), el("dd", {}, fmtSigned(cross.wti_20d_pct, 2, "%"))),
+          ),
         ),
         el(
           "article",
@@ -581,8 +939,8 @@ export async function renderMarketRiskView(root, gen) {
           el(
             "dl",
             {},
-            el("div", {}, el("dt", {}, pick("5 日变化", "5D Chg")), el("dd", {}, fmtSigned(cross.dxy_5d_pct, 2, "%"))),
-            el("div", {}, el("dt", {}, pick("20 日变化", "20D Chg")), el("dd", {}, fmtSigned(cross.dxy_20d_pct, 2, "%"))),
+            el("div", {}, el("dt", {}, "5D"), el("dd", {}, fmtSigned(cross.dxy_5d_pct, 2, "%"))),
+            el("div", {}, el("dt", {}, "20D"), el("dd", {}, fmtSigned(cross.dxy_20d_pct, 2, "%"))),
           ),
         ),
         metalIsGold
@@ -591,32 +949,84 @@ export async function renderMarketRiskView(root, gen) {
               {},
               el("h3", {}, pick("黄金 (XAU)", "Gold")),
               el("strong", {}, `$${fmtNum(cross.gold, 1)}`),
-              el("span", { class: "mr-factor-unit" }, cross.gold_5d_pct != null ? `/oz · 5D ${fmtSigned(cross.gold_5d_pct, 2, "%")}` : "/oz"),
+              el("span", { class: "mr-factor-unit" }, "/oz"),
+              el(
+                "dl",
+                {},
+                el("div", {}, el("dt", {}, "5D"), el("dd", {}, fmtSigned(cross.gold_5d_pct, 2, "%"))),
+                el("div", {}, el("dt", {}, "20D"), el("dd", {}, fmtSigned(cross.gold_20d_pct, 2, "%"))),
+              ),
             )
-          : el("article", {}, el("h3", {}, pick("铜价 (HG)", "Copper")), el("strong", {}, cross.copper != null ? `$${fmtNum(cross.copper, 2)}` : "—"), el("span", { class: "mr-factor-unit" }, "/lb")),
-        el(
-          "article",
-          {},
-          el("h3", {}, pick("美债利率", "Treasury Yields")),
-          el("strong", {}, cross.dgs10 != null ? `${fmtNum(cross.dgs10, 2)}%` : "—"),
-          el(
-            "dl",
-            {},
-            el("div", {}, el("dt", {}, "2Y"), el("dd", {}, cross.dgs2 != null ? `${fmtNum(cross.dgs2, 2)}%` : "—")),
-            el("div", {}, el("dt", {}, "2s10s"), el("dd", {}, fmtSigned(cross.spread_2s10s, 2, "pp"))),
-          ),
-        ),
-      ),
-      el(
-        "div",
-        { class: "oss-svg-box" },
-        svgAreaLineChart(cross.dxy_series || [], { valueKey: "value", dateKey: "date", stroke: "#ffd166", height: 110 }),
+          : el(
+              "article",
+              {},
+              el("h3", {}, pick("铜 HG=F", "Copper (HG)")),
+              el("strong", {}, cross.copper != null ? `$${fmtNum(cross.copper, 2)}` : "—"),
+              el("span", { class: "mr-factor-unit" }, "/lb"),
+              el(
+                "dl",
+                {},
+                el("div", {}, el("dt", {}, "5D"), el("dd", {}, fmtSigned(cross.copper_5d_pct, 2, "%"))),
+                el("div", {}, el("dt", {}, "20D"), el("dd", {}, fmtSigned(cross.copper_20d_pct, 2, "%"))),
+              ),
+            ),
+        pol.available
+          ? el(
+              "article",
+              {},
+              el("h3", {}, pick("联邦基金目标利率", "Fed Funds Target")),
+              el("strong", {}, `${fmtNum(pol.target_low, 2)}%–${fmtNum(pol.target_high, 2)}%`),
+              el(
+                "dl",
+                {},
+                el("div", {}, el("dt", {}, "10Y"), el("dd", {}, cross.dgs10 != null ? `${fmtNum(cross.dgs10, 2)}%` : "—")),
+                el("div", {}, el("dt", {}, "2s10s"), el("dd", {}, fmtSigned(cross.spread_2s10s, 2, "pp"))),
+              ),
+            )
+          : el(
+              "article",
+              {},
+              el("h3", {}, pick("美债利率", "Treasury Yields")),
+              el("strong", {}, cross.dgs10 != null ? `${fmtNum(cross.dgs10, 2)}%` : "—"),
+              el(
+                "dl",
+                {},
+                el("div", {}, el("dt", {}, "2Y"), el("dd", {}, cross.dgs2 != null ? `${fmtNum(cross.dgs2, 2)}%` : "—")),
+                el("div", {}, el("dt", {}, "2s10s"), el("dd", {}, fmtSigned(cross.spread_2s10s, 2, "pp"))),
+              ),
+            ),
       ),
     ),
   );
 
+  // USD Richness & Live Pulse + Cross-Asset Linkages (matching personal Slopberg)
+  const usdCard = usdRichnessSection(doc.usd_richness);
+  if (usdCard) stack.appendChild(usdCard);
+  const linkagesCard = crossAssetLinkagesSection(doc.cross_asset_linkages);
+  if (linkagesCard) stack.appendChild(linkagesCard);
+
   // 11-Sector Relative Strength vs SPY
   stack.appendChild(sectorCard(sectors));
+
+  // Portfolio risk linkage strip (matching personal Slopberg)
+  const pf = doc.portfolio_context;
+  if (pf?.available) {
+    const parts = [
+      `${pick("组合联动 · 日 Beta", "Portfolio Linkage · Daily Beta")} ${fmtNum(pf.beta_daily, 2)}`,
+      `VIX ${pick(vix.state_zh, vix.state_en) || "—"}`,
+      Number.isFinite(pf.weekly_move_pct) ? `${pick("1周随大盘", "1W vs SPX")} ±${fmtNum(pf.weekly_move_pct, 2)}%` : null,
+      Number.isFinite(pf.equity_weight) ? `${pick("股票", "Equity")} ${fmtNum(pf.equity_weight * 100, 0)}%` : null,
+      Number.isFinite(pf.bond_weight) && pf.bond_weight > 0 ? `${pick("债券", "Bond")} ${fmtNum(pf.bond_weight * 100, 0)}%` : null,
+    ].filter(Boolean);
+    stack.appendChild(
+      el(
+        "section",
+        { class: "card mr-beta-strip", "data-guide-target": "mr-portfolio" },
+        el("span", {}, parts.join(" · ")),
+        el("a", { href: "#portfolio" }, pick("查看持仓 →", "Open Portfolio →")),
+      ),
+    );
+  }
 
   const guidedMr = wrapWithGuide(stack, {
     storageKey: "market-risk",
