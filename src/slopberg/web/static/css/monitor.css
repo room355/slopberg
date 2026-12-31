@@ -80,7 +80,7 @@
 .lq-tabs button {flex:none;white-space:nowrap;border-bottom:2px solid transparent;font-size:15px;color:#c7c3b9;padding:10px 2px}
 .lq-tabs button[aria-pressed=true],.lq-tabs button:hover {color:var(--action);border-color:var(--action)}
 .lq-work {display:grid;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr)}
-.lq-work .lq-split {display:grid;grid-template-columns:minmax(0,1.62fr) minmax(332px,1fr);gap:12px;align-items:start}
+.lq-work .lq-split {display:grid;grid-template-columns:minmax(0,1.45fr) minmax(360px,1fr);gap:12px;align-items:start}
 .lq-panel h2 {font-size:16px;font-weight:600}
 .lq-panel p {margin:9px 0 0}
 .lq-panel h3 {margin-top:14px}
@@ -183,3 +183,10 @@
   .liquidity-panel button,.liquidity-panel select,.liquidity-panel summary {min-height:44px}
   .liquidity-panel select {font-size:16px}
 }
+.lq-mini-svg {display:block;width:100%;height:54px;margin:2px 0}
+.lq-funding-svg {display:block;width:100%;height:auto;cursor:crosshair}
+.lq-mode-row {margin:8px 0 4px}
+.lq-settlements tbody tr {cursor:pointer}
+.lq-settlements tbody tr.lq-row-selected {background:var(--tint);box-shadow:inset 2px 0 var(--rail)}
+.liquidity-panel .lq-table th {white-space:normal;line-height:1.35}
+.liquidity-panel .lq-table td {white-space:nowrap}

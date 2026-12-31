@@ -1070,3 +1070,72 @@ await renderWatchlistView(root, ++state.renderGeneration);
 assert.match(root.querySelector('[data-guide-target="watch-cards"]').textContent, /NVDA.*NVIDIA.*150\.00.*\+2\.10%.*Actionable/);
 assert.ok(root.querySelector("details"));
 assert.equal(root.querySelectorAll("[style]").length, 0);
+
+// Full 7-tab Liquidity Monitor parity test (4W overview, multi-mode funding, Wednesday recon, Net Liquidity, DTS, Policy + FOMC diff, Coverage, 0 inline styles).
+state.locale = "zh-CN";
+state.liquidityTab = "forward";
+payload = {
+  status: "ok", as_of: "2026-12-30", source: "local",
+  summary: { regime: "watch", regime_label_zh: "观察 · 缓冲偏薄", regime_label_en: "Watch", headline_zh: "ON RRP 偏低", headline_en: "Low RRP", tga_b: 913.9, on_rrp_b: 0.6, reserves_b: 2950.4, sofr_effr_bp: 7.0 },
+  overview_4w: {
+    regime_zh: "边际偏紧", regime_en: "Marginally Tight", tone: "watch",
+    sentence_zh: "准备金四周均值上升，担保融资利差先降后升。", sentence_en: "4W reserves rose, spreads firmed.",
+    review_condition_zh: "若持续扩大则升级警戒。", review_condition_en: "Escalate if persistent.",
+    funding_tile: { as_of: "2026-12-29", tone: "watch", path_bp: [3.0, 0.0, 3.0, 6.0], path_label_zh: "20 日 · 每 5 日中位", path_label_en: "20D", effr_prev_bp: -1.0, effr_recent_bp: -1.0, basis_prev_bp: 4.0, basis_recent_bp: 7.0, srf_prev_b: 1.0, srf_recent_b: 0.0 },
+    reserves_tile: { as_of: "2026-12-23", tone: "calm", avg4_b: 2961.0, delta4_b: 2.4, delta4_pct: 0.08, wow_bars: [{ date: "2026-12-16", change_b: 3.4 }, { date: "2026-12-23", change_b: -45.3 }], cum4_b: -13.3, latest_wed_date: "2026-12-23", latest_wed_change_b: -45.3 },
+    buffer_tile: { span: "11-25–12-23", tone: "watch", driver_zh: "财政释放 51.0B", driver_en: "TGA release 51.0B", walcl_4w_b: 26.0, tga_4w_b: 51.0, rrp_4w_b: -1.1, residual_4w_b: -89.2, opposed: true, combined_as_of: "2026-12-23", combined_b: 2951.8, rrp_as_of: "2026-12-30", rrp_b: 0.6, note_zh: "逆回购余额低", note_en: "Low RRP" },
+    forward_tile: { span: "12-28–01-22", tone: "calm", sum4_b: 2.8, week1_b: 46.8, tightest_week: "W3", tightest_start: "2027-01-11", tightest_b: -83.4, sum8_b: 8.3 },
+  },
+  forward_weeks: Array.from({ length: 8 }, (_, i) => ({ week: `W${i + 1}`, start_date: `2027-01-${String(1 + i * 3).padStart(2, "0")}`, end_date: `2027-01-${String(3 + i * 3).padStart(2, "0")}`, base_b: i === 2 ? -83.4 : 12.0, tight_b: -40, loose_b: 50, tax_spend_b: 10, debt_net_b: 2, cum_base_b: 12 * (i + 1), note: "常规周" })),
+  anchors: { tga_start_b: 913.9, targets: [{ label: "基准", value_b: 913.9 }] },
+  funding: {
+    sofr_pct: 4.21, effr_pct: 4.14, iorb_pct: 4.15, sofr_effr_bp: 7.0, sofr_iorb_bp: 6.0, effr_iorb_bp: -1.0, sofr_p99_bp: 15.0, sofr_tail_bp: 9.0, srf_usage_b: 0.0, srf_7d_b: 0.0, srf_30d_b: 1.2, srf_active: false, target_low_pct: 4.0, target_high_pct: 4.25,
+    compare_5d: {
+      previous: { count: 5, start: "2026-12-15", end: "2026-12-21", sofr_bp: 3.0, effr_bp: -1.0, basis_bp: 4.0, sofr_peak_bp: 5.0, srf_total_b: 1.0, sofr_p99_bp: 10.0, sofr_tail_bp: 7.0, srf_days: 1, sofr_watch_days: 1 },
+      recent: { count: 5, start: "2026-12-22", end: "2026-12-29", sofr_bp: 6.0, effr_bp: -1.0, basis_bp: 7.0, sofr_peak_bp: 8.0, srf_total_b: 0.0, sofr_p99_bp: 15.0, sofr_tail_bp: 9.0, srf_days: 0, sofr_watch_days: 4 },
+      baseline: { count: 60, start: "2026-09-25", end: "2026-12-14", sofr_p25_bp: 0.0, sofr_bp: 2.0, sofr_p75_bp: 4.0, effr_p25_bp: -1.0, effr_bp: -1.0, effr_p75_bp: 0.0 },
+    },
+    persistent_basis: { status: "watch", prior_median_bp: 4.0, recent_median_bp: 7.0, both_positive: true, rrp_b: 0.6, rrp_date: "2026-12-30" },
+    segments: { latest: { date: "2026-12-29", tgcr_pct: 4.19, tgcr_p99: 4.23, tgcr_volume_b: 1281, bgcr_pct: 4.19, bgcr_p99: 4.25, bgcr_volume_b: 1308, sofr_pct: 4.21, sofr_p99: 4.30, sofr_volume_b: 3277, sofr_bgcr_bp: 2.0, bgcr_tgcr_bp: 0.0, tgcr_iorb_bp: 4.0 }, history: [{ date: "2026-12-29", sofr_bgcr_bp: 2.0, bgcr_tgcr_bp: 0.0, tgcr_iorb_bp: 4.0 }] },
+    transmission: [{ series_id: "DFII10", label_zh: "10 年实际利率", label_en: "10Y Real", is_rate: true, prior_date: "2026-12-22", prior_value: 2.85, date: "2026-12-30", value: 2.90, delta: 5.0, delta_unit: "bp" }],
+    series: [{ date: "2026-12-29", sofr_pct: 4.21, effr_pct: 4.14, iorb_pct: 4.15, sofr_effr_bp: 7.0, sofr_iorb_bp: 6.0, effr_iorb_bp: -1.0, sofr_p99_bp: 15.0, sofr_tail_bp: 9.0, sofr_p1: 4.16, sofr_p25: 4.19, sofr_p75: 4.27, sofr_p99: 4.30, sofr_volume_b: 3277, srf_b: 0.0, tga_b: 913.9 }],
+  },
+  balance_sheet: [{ item_zh: "存款机构准备金余额", item_en: "Reserves", level_b: 2950.4, wow_b: -45.3, role: "measured" }],
+  reserves_detail: {
+    history: [{ date: "2026-12-23", prior_date: "2026-12-16", current: { walcl: 6758.1, tga: 900.4, rrp: 1.4, reserves: 2950.4 }, prior: { walcl: 6740.0, tga: 880.0, rrp: 2.0, reserves: 2995.7 }, contribution: { walcl: 18.1, tga: -20.4, rrp: 0.6, proxy: -1.7, residual: -43.6, reserves: -45.3 }, opposed: false }],
+    weekly_avg: { as_of: "2026-12-23", value_b: 2950.4, wow_b: -45.3, avg4_b: 2961.0, prior4_b: 2958.6, delta4_b: 2.4, delta4_pct: 0.08, delta13_b: -120.0 },
+    combined_buffer: { as_of: "2026-12-23", value_b: 2951.8, reserves_b: 2950.4, rrp_b: 1.4, delta_1w_b: -45.9, rrp_low: true },
+    tga_target_b: 913.9, tga_target_gap_b: 0.0,
+    core_components: [{ code: "WALCL", label_zh: "美联储总资产", label_en: "Fed Assets", as_of: "2026-12-23", value_b: 6758.1, d7_b: 18.1, d7_pct: 0.3, d30_b: 26.0, d30_pct: 0.4, d90_b: -40.0, d90_pct: -0.6 }],
+    net_liquidity: { weekly_aligned: { date: "2026-12-23", value_b: 5856.3, walcl_date: "2026-12-23", tga_date: "2026-12-23", rrp_date: "2026-12-23" }, latest_carry_forward: { as_of: "2026-12-30", value_b: 5843.6, walcl_lag_days: 7, walcl_date: "2026-12-23", tga_date: "2026-12-29", rrp_date: "2026-12-30" }, history: [{ date: "2026-12-16", value_b: 5858.0 }, { date: "2026-12-23", value_b: 5856.3 }] },
+    dts_ledger: [{ date: "2026-12-29", opening_b: 947.56, deposits_b: 295.60, withdrawals_b: 329.21, closing_b: 913.95, delta_b: -33.61, residual_b: 0.0 }],
+  },
+  settlements: [{ date: "2027-01-05", security_type: "Bill", gross_issuance_b: 95.0, maturities_b: 82.0, net_settlement_b: 13.0, note_zh: "短债滚动", note_en: "Bill rollover" }],
+  policy: {
+    implementation: { as_of: "2026-12-29", target_low_pct: 4.0, target_high_pct: 4.25, iorb_pct: 4.15, sofr_pct: 4.21, effr_pct: 4.14, on_rrp_b: 0.6, source_url: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm" },
+    soma: { as_of: "2026-12-23", components: [{ code: "SOMA_TOTAL", label_zh: "合计", label_en: "Total", value_b: 6373.7, as_of: "2026-12-23", d30_b: -16.3, d30_pct: -0.3, d90_b: -46.3, d90_pct: -0.7 }] },
+    fed_treasury_ops: { accepted_30d_b: 4.2, latest_accepted_b: 4.2, latest_date: "2026-12-21", recent_results: [{ operation_date: "2026-12-21", settlement_date: "2026-12-22", operation_type: "Outright Bill Purchase", maturity_range: "2027-01-21 – 2027-04-15", submitted_b: 41.36, accepted_b: 4.20 }] },
+    stock_structure: { as_of: "2026-11-30", bills_share_pct: 23.41, coupons_share_pct: 67.73, bills_band_position: "above", components: [{ code: "TSY_MSPD_BILLS", label_zh: "短债 Bills", label_en: "Bills", value_b: 7608.6, share_pct: 23.41, as_of: "2026-11-30" }] },
+    buybacks: { accepted_30d_b: 6.0, latest_accepted_b: 6.0, latest_date: "2026-12-22", recent_results: [{ operation_date: "2026-12-22", settlement_date: "2026-12-23", operation_type: "Liquidity Support", security_type: "Nominal Coupons", maturity_bucket: "10Y to 20Y", max_par_b: 6.0, offered_b: 74.1, accepted_b: 6.0 }] },
+    fomc_diff: { prev_meeting: "2026-10-28", curr_meeting: "2026-12-09", paragraphs: [{ status: "added", text: "Target range lowered." }] },
+  },
+  rules: [{ code: "ON_RRP_LOW", status: "watch", target_tab: "balance", label_zh: "ON RRP 缓冲垫", label_en: "ON RRP Buffer", value: "$0.6B", detail_zh: "低于 $50B", detail_en: "Below $50B", threshold_zh: "< $50B", threshold_en: "< $50B" }],
+  coverage: { stats: { common_rate_days: 81, reconciled_weeks: 12, settlement_rows: 1 }, feeds: [{ id: "nyfed_sofr", name_zh: "纽约联储 SOFR", name_en: "NY Fed SOFR", status: "ok", count: 81, latest_date: "2026-12-29", url: "https://markets.newyorkfed.org/" }] },
+};
+await renderLiquidityView(root, ++state.renderGeneration);
+assert.deepEqual(
+  root.querySelector(".lq-tabs").children.map(b => b.textContent),
+  ["资金前瞻", "融资压力", "准备金与缓冲", "结算前瞻", "政策与操作", "规则提醒", "覆盖与来源"],
+);
+assert.match(root.querySelector(".lq-assessment").textContent, /近四周流动性总览.*边际偏紧.*融资价格.*银行准备金.*资金来源与缓冲.*未来四周/);
+for (const tabName of ["融资压力", "准备金与缓冲", "结算前瞻", "政策与操作", "规则提醒", "覆盖与来源"]) {
+  click(root.querySelector(".lq-tabs"), tabName);
+  assert.equal(root.querySelectorAll("[style]").length, 0);
+}
+click(root.querySelector(".lq-tabs"), "政策与操作");
+assert.match(root.textContent, /SOMA 证券持仓.*FOMC 声明段落对比.*Target range lowered\..*MSPD Table 1.*高于区间.*财政部国债买回/);
+click(root.querySelector(".lq-tabs"), "规则提醒");
+click(root, "查看证据 →");
+assert.equal(root.querySelector(".lq-tabs").querySelector('[aria-pressed="true"]').textContent, "准备金与缓冲");
+assert.match(root.textContent, /周三余额核账.*Net Liquidity.*财政部现金日账/);
+state.locale = "en";

@@ -867,3 +867,185 @@ export function svgHawkDoveMeter(netScore) {
   svg.appendChild(svgEl("text", { x: xStart + width, y: 40, "text-anchor": "end", fill: "#ff9290", "font-size": 10 }, pick("+10 强偏鹰", "+10 Hawkish")));
   return svg;
 }
+
+/**
+ * Compact 4-week Wednesday WoW reserve delta mini bar chart (pure CSP-safe SVG, zero inline style).
+ */
+export function svgMiniReserveBars(wowBars) {
+  const rows = (wowBars || []).filter(r => Number.isFinite(r?.change_b));
+  const W = 240;
+  const H = 56;
+  const midY = 23;
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    class: "lq-mini-svg",
+    role: "img",
+    "aria-label": rows.map(r => `${(r.date || "").slice(5)} ${fmtSigned(r.change_b, 1)}B`).join(", "),
+  });
+  if (!rows.length) return svg;
+  const peak = Math.max(1, ...rows.map(r => Math.abs(r.change_b)));
+  svg.appendChild(svgEl("line", { x1: 6, x2: W - 6, y1: midY, y2: midY, stroke: "#615b4f", "stroke-width": 1 }));
+  const colW = (W - 12) / rows.length;
+  rows.forEach((r, i) => {
+    const cx = 6 + (i + 0.5) * colW;
+    const h = Math.max(2, (Math.abs(r.change_b) / peak) * 18);
+    const y = r.change_b >= 0 ? midY - h : midY;
+    const fill = r.change_b > 0 ? "#8fe4c2" : r.change_b < 0 ? "#ff916e" : "#b8b5aa";
+    svg.append(
+      svgEl("rect", { x: (cx - colW * 0.24).toFixed(1), y: y.toFixed(1), width: (colW * 0.48).toFixed(1), height: h.toFixed(1), fill },
+        svgEl("title", {}, `${r.date}: ${fmtSigned(r.change_b, 1)}B`)),
+      svgEl("text", { x: cx.toFixed(1), y: H - 4, "text-anchor": "middle", fill, "font-size": 10.5, "font-family": "monospace" },
+        `${fmtSigned(r.change_b, 1)}B`),
+    );
+  });
+  return svg;
+}
+
+/**
+ * Dual-line Funding Spreads + bottom SRF volume bar chart on shared date scale (pure CSP-safe SVG).
+ * Always draws a dashed 0.00 reference line and start/end dates for readability and test invariants.
+ */
+export function svgFundingMultiChart(
+  points,
+  { mode = "market", selectedDate = null, onSelectDate = null, height = 250 } = {},
+) {
+  const W = 720;
+  const H = height;
+  const padL = 70;
+  const padR = 16;
+  const padT = 14;
+  const hasSrf = (points || []).some(p => Number.isFinite(p?.srf_b));
+  const spreadH = hasSrf ? H - 98 : H - 40;
+  const srfTop = padT + spreadH + 26;
+  const srfH = hasSrf ? 44 : 0;
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "lq-funding-svg" });
+
+  const cfg = mode === "tail"
+    ? { k1: "sofr_p99_bp", k2: "sofr_tail_bp", l1: "SOFR P99 − IORB", l2: "P99 − SOFR" }
+    : mode === "sofr_effr"
+      ? { k1: "sofr_effr_bp", k2: null, l1: "SOFR − EFFR", l2: null }
+      : { k1: "sofr_iorb_bp", k2: "effr_iorb_bp", l1: "SOFR − IORB", l2: "EFFR − IORB" };
+
+  const visible = (points || []).filter(p => Number.isFinite(p?.[cfg.k1]) || (cfg.k2 && Number.isFinite(p?.[cfg.k2])));
+  if (!visible.length) {
+    svg.appendChild(svgEl("text", { x: 18, y: H / 2, fill: "#a69e8e", "font-size": 12 }, pick("暂无足够观测点", "Insufficient observations")));
+    return svg;
+  }
+
+  const spreadVals = visible.flatMap(p => [p[cfg.k1], cfg.k2 ? p[cfg.k2] : null]).filter(Number.isFinite);
+  spreadVals.push(0);
+  const top = Math.max(1, ...spreadVals);
+  const bottom = Math.min(0, ...spreadVals);
+  const span = top - bottom || 1;
+  const plotW = W - padL - padR;
+  const xAt = i => padL + (visible.length === 1 ? 0.5 : i / (visible.length - 1)) * plotW;
+  const yAt = v => padT + (1 - (v - bottom) / span) * spreadH;
+
+  // Grid & Y-axis labels (always include 0.00)
+  const yTicks = [top, 0];
+  if (bottom < -0.2) yTicks.push(bottom);
+  for (const tv of yTicks) {
+    const y = yAt(tv);
+    const isZero = tv === 0;
+    svg.appendChild(svgEl("line", {
+      x1: padL, x2: W - padR, y1: y.toFixed(1), y2: y.toFixed(1),
+      stroke: isZero ? "#91bff7" : "#25231c",
+      "stroke-dasharray": isZero ? "5 3" : null,
+    }));
+    svg.appendChild(svgEl("text", {
+      x: padL - 7, y: (y + 3.5).toFixed(1), "text-anchor": "end", fill: "#a69e8e", "font-size": 10, "font-family": "monospace",
+    }, tv.toFixed(2)));
+  }
+
+  const selIdx = selectedDate ? Math.max(0, visible.findIndex(p => p.date === selectedDate)) : visible.length - 1;
+  const activeIdx = selIdx >= 0 ? selIdx : visible.length - 1;
+
+  // Bottom SRF bars
+  if (hasSrf) {
+    const srfVals = visible.map(p => p.srf_b).filter(Number.isFinite);
+    const peakSrf = Math.max(0.5, ...srfVals);
+    const barW = Math.max(2, Math.min(14, (plotW / visible.length) * 0.62));
+    svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: srfTop, y2: srfTop, stroke: "#25231c" }));
+    svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: srfTop + srfH, y2: srfTop + srfH, stroke: "#343434" }));
+    svg.appendChild(svgEl("text", { x: padL - 7, y: srfTop + 4, "text-anchor": "end", fill: "#8ba4be", "font-size": 9.5, "font-family": "monospace" },
+      `SRF ${peakSrf >= 1 ? peakSrf.toFixed(1) : peakSrf.toFixed(2)}B`));
+    svg.appendChild(svgEl("text", { x: padL - 7, y: srfTop + srfH + 3, "text-anchor": "end", fill: "#8ba4be", "font-size": 9.5, "font-family": "monospace" }, "0"));
+    visible.forEach((p, i) => {
+      if (!Number.isFinite(p.srf_b) || p.srf_b <= 0) return;
+      const h = Math.max(2, (p.srf_b / peakSrf) * srfH);
+      svg.appendChild(svgEl("rect", {
+        x: (xAt(i) - barW / 2).toFixed(1),
+        y: (srfTop + srfH - h).toFixed(1),
+        width: barW.toFixed(1),
+        height: h.toFixed(1),
+        fill: i === activeIdx ? "#ffd166" : "#65819d",
+      }, svgEl("title", {}, `${p.date} · SRF $${p.srf_b.toFixed(2)}B`)));
+    });
+  }
+
+  // Cursor line
+  const curX = xAt(activeIdx).toFixed(1);
+  svg.appendChild(svgEl("line", {
+    x1: curX, x2: curX, y1: padT - 2, y2: hasSrf ? srfTop + srfH : padT + spreadH,
+    stroke: "#a9a69b", "stroke-dasharray": "2 3",
+  }));
+
+  const drawSeries = (key, stroke, dashed = false, fillArea = false) => {
+    if (!key) return;
+    const seg = [];
+    const flush = () => {
+      if (!seg.length) return;
+      if (seg.length === 1) {
+        svg.appendChild(svgEl("circle", { cx: seg[0][0], cy: seg[0][1], r: 2.8, fill: stroke }));
+      } else {
+        const d = `M${seg.map(pt => pt.join(",")).join(" L")}`;
+        if (fillArea) {
+          const baseY = yAt(0).toFixed(1);
+          svg.appendChild(svgEl("path", { d: `${d} L${seg[seg.length - 1][0]},${baseY} L${seg[0][0]},${baseY} Z`, fill: stroke, opacity: "0.13" }));
+        }
+        svg.appendChild(svgEl("path", {
+          d, fill: "none", stroke, "stroke-width": dashed ? 1.8 : 2.1,
+          "stroke-dasharray": dashed ? "5 3" : null,
+        }));
+      }
+      seg.length = 0;
+    };
+    visible.forEach((p, i) => {
+      if (!Number.isFinite(p[key])) { flush(); return; }
+      const x = xAt(i).toFixed(1), y = yAt(p[key]).toFixed(1);
+      seg.push([x, y]);
+      if (i === activeIdx || visible.length <= 20) {
+        svg.appendChild(svgEl("circle", { cx: x, cy: y, r: i === activeIdx ? 4 : 2.1, fill: stroke }));
+      }
+    });
+    flush();
+  };
+
+  drawSeries(cfg.k2, "#91bff7", true, false);
+  drawSeries(cfg.k1, "#ffb000", false, !cfg.k2);
+
+  // X-axis date ticks (always full ISO dates for start/end so tests & users read cleanly)
+  const midIdx = Math.floor(visible.length / 2);
+  const xTicks = visible.length === 1
+    ? [[0, "middle"]]
+    : visible.length > 4
+      ? [[0, "start"], [midIdx, "middle"], [visible.length - 1, "end"]]
+      : [[0, "start"], [visible.length - 1, "end"]];
+  for (const [idx, anchor] of xTicks) {
+    svg.appendChild(svgEl("text", {
+      x: xAt(idx).toFixed(1), y: H - 4, "text-anchor": anchor, fill: "#a69e8e", "font-size": 10, "font-family": "monospace",
+    }, visible[idx].date || ""));
+  }
+
+  if (typeof onSelectDate === "function") {
+    svg.addEventListener("click", ev => {
+      const box = svg.getBoundingClientRect?.();
+      if (!box || !box.width) return;
+      const svgX = ((ev.clientX - box.left) / box.width) * W;
+      const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+      const idx = Math.round(frac * (visible.length - 1));
+      if (visible[idx]?.date) onSelectDate(visible[idx].date);
+    });
+  }
+  return svg;
+}

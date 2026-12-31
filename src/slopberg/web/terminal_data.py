@@ -826,25 +826,134 @@ def _dated_liquidity_rows(raw: Any, resolved_day: date) -> Iterator[tuple[date, 
         yield day, row
 
 
+def _sanitize_window_stats(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    start = _parse_optional_date(raw.get("start"))
+    end = _parse_optional_date(raw.get("end"))
+    if (start and start > resolved_day) or (end and end > resolved_day):
+        return None
+    out: dict[str, Any] = {
+        "count": int(raw["count"]) if type(raw.get("count")) is int and raw["count"] >= 0 else 0,
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    for k in (
+        "sofr_bp", "effr_bp", "basis_bp", "sofr_peak_bp", "sofr_p99_bp", "sofr_tail_bp",
+        "srf_total_b", "srf_peak_b", "sofr_p25_bp", "sofr_p75_bp", "effr_p25_bp", "effr_p75_bp",
+    ):
+        v = _as_float(raw.get(k))
+        if v is not None:
+            out[k] = v
+    for k in ("srf_days", "sofr_watch_days"):
+        if type(raw.get(k)) is int and raw[k] >= 0:
+            out[k] = raw[k]
+    return out
+
+
 def _sanitize_funding(raw: Any, resolved_day: date) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
     levels = {key: _as_float(raw.get(key)) for key in (
         "sofr_pct", "effr_pct", "iorb_pct", "sofr_effr_bp", "srf_usage_b",
     )}
+    extra_num_keys = (
+        "sofr_iorb_bp", "effr_iorb_bp", "sofr_p99_bp", "sofr_tail_bp",
+        "srf_7d_b", "srf_30d_b", "target_low_pct", "target_high_pct",
+    )
+    series_extra_keys = (
+        "sofr_pct", "effr_pct", "iorb_pct", "sofr_iorb_bp", "effr_iorb_bp",
+        "sofr_p99_bp", "sofr_tail_bp", "sofr_p1", "sofr_p25", "sofr_p75",
+        "sofr_p99", "sofr_volume_b", "effr_p1", "effr_p25", "effr_p75",
+        "effr_p99", "effr_volume_b", "srf_b", "tga_b",
+    )
     by_day: dict[date, dict[str, Any]] = {}
     for day, point in _dated_liquidity_rows(raw.get("series"), resolved_day):
         spread = _as_float(point.get("sofr_effr_bp"))
         if day > resolved_day or spread is None:
             continue
-        by_day[day] = {
+        rec: dict[str, Any] = {
             "date": day.isoformat(),
             "sofr_effr_bp": spread,
             "on_rrp_b": _as_float(point.get("on_rrp_b")),
         }
+        for k in series_extra_keys:
+            if k in point:
+                v = _as_float(point.get(k))
+                if v is not None:
+                    rec[k] = v
+        by_day[day] = rec
     if not by_day and all(value is None for value in levels.values()):
         return None
-    return {**levels, "series": [by_day[day] for day in sorted(by_day)[-120:]]}
+    out: dict[str, Any] = {**levels, "series": [by_day[day] for day in sorted(by_day)[-120:]]}
+    for k in extra_num_keys:
+        if k in raw:
+            v = _as_float(raw.get(k))
+            if v is not None:
+                out[k] = v
+    if isinstance(raw.get("srf_active"), bool):
+        out["srf_active"] = raw["srf_active"]
+    if isinstance(raw.get("compare_5d"), Mapping):
+        c5 = raw["compare_5d"]
+        out["compare_5d"] = {
+            "previous": _sanitize_window_stats(c5.get("previous"), resolved_day),
+            "recent": _sanitize_window_stats(c5.get("recent"), resolved_day),
+            "baseline": _sanitize_window_stats(c5.get("baseline"), resolved_day),
+        }
+    if isinstance(raw.get("persistent_basis"), Mapping):
+        pb = raw["persistent_basis"]
+        rrp_dt = _parse_optional_date(pb.get("rrp_date"))
+        out["persistent_basis"] = {
+            "status": _as_str(pb.get("status"), 40) or "insufficient",
+            "prior_median_bp": _as_float(pb.get("prior_median_bp")),
+            "recent_median_bp": _as_float(pb.get("recent_median_bp")),
+            "both_positive": bool(pb.get("both_positive")),
+            "rrp_b": _as_float(pb.get("rrp_b")),
+            "rrp_date": rrp_dt.isoformat() if (rrp_dt and rrp_dt <= resolved_day) else None,
+        }
+    if isinstance(raw.get("segments"), Mapping):
+        seg_hist: list[dict[str, Any]] = []
+        for day, srow in _dated_liquidity_rows(raw["segments"].get("history"), resolved_day):
+            if day > resolved_day:
+                continue
+            item: dict[str, Any] = {"date": day.isoformat()}
+            for k in (
+                "tgcr_pct", "tgcr_p99", "tgcr_volume_b", "bgcr_pct", "bgcr_p99",
+                "bgcr_volume_b", "sofr_pct", "sofr_p99", "sofr_volume_b",
+                "sofr_bgcr_bp", "bgcr_tgcr_bp", "tgcr_iorb_bp",
+            ):
+                item[k] = _as_float(srow.get(k))
+            seg_hist.append(item)
+        if seg_hist:
+            seg_hist.sort(key=lambda r: r["date"])
+            out["segments"] = {"latest": seg_hist[-1], "history": seg_hist[-15:]}
+    if isinstance(raw.get("transmission"), list):
+        trans: list[dict[str, Any]] = []
+        for trow in raw["transmission"][:8]:
+            if not isinstance(trow, Mapping):
+                continue
+            d_cur = _parse_optional_date(trow.get("date"))
+            if d_cur is None or d_cur > resolved_day:
+                continue
+            d_pri = _parse_optional_date(trow.get("prior_date"))
+            val = _as_float(trow.get("value"))
+            if val is None:
+                continue
+            trans.append({
+                "series_id": _as_str(trow.get("series_id"), 32) or "",
+                "label_zh": _as_str(trow.get("label_zh"), 80) or "",
+                "label_en": _as_str(trow.get("label_en"), 80) or "",
+                "is_rate": bool(trow.get("is_rate")),
+                "prior_date": d_pri.isoformat() if (d_pri and d_pri <= resolved_day) else None,
+                "prior_value": _as_float(trow.get("prior_value")),
+                "date": d_cur.isoformat(),
+                "value": val,
+                "delta": _as_float(trow.get("delta")),
+                "delta_unit": _as_str(trow.get("delta_unit"), 16) or "",
+            })
+        if trans:
+            out["transmission"] = trans
+    return out
 
 
 def _sanitize_settlements(raw: Any, resolved_day: date, snapshot_day: date) -> list[dict[str, Any]]:
@@ -971,23 +1080,36 @@ def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] 
             lbl_zh = _as_str(r.get("label_zh"), 120) or _as_str(r.get("label_en"), 120)
             if not lbl_zh:
                 continue
-            rules.append(
-                {
-                    "code": _as_str(r.get("code"), 64) or "RULE",
-                    "status": _as_str(r.get("status"), 32) or "normal",
-                    "label_zh": lbl_zh,
-                    "label_en": _as_str(r.get("label_en"), 120) or lbl_zh,
-                    "value": _as_str(r.get("value"), 64) or "—",
-                    "detail_zh": _as_str(r.get("detail_zh"), 400) or "",
-                    "detail_en": _as_str(r.get("detail_en"), 400) or (_as_str(r.get("detail_zh"), 400) or ""),
-                }
-            )
+            rule_obj: dict[str, Any] = {
+                "code": _as_str(r.get("code"), 64) or "RULE",
+                "status": _as_str(r.get("status"), 32) or "normal",
+                "label_zh": lbl_zh,
+                "label_en": _as_str(r.get("label_en"), 120) or lbl_zh,
+                "value": _as_str(r.get("value"), 64) or "—",
+                "detail_zh": _as_str(r.get("detail_zh"), 400) or "",
+                "detail_en": _as_str(r.get("detail_en"), 400) or (_as_str(r.get("detail_zh"), 400) or ""),
+            }
+            tab = _as_str(r.get("target_tab"), 32)
+            if tab in ("forward", "funding", "balance", "settlements", "policy", "rules", "coverage"):
+                rule_obj["target_tab"] = tab
+            for tk in ("threshold_zh", "threshold_en"):
+                tv = _as_str(r.get(tk), 240)
+                if tv:
+                    rule_obj[tk] = tv
+            rules.append(rule_obj)
 
     funding = _sanitize_funding(raw.get("funding"), resolved_day)
     settlements = _sanitize_settlements(raw.get("settlements"), resolved_day, doc_as_of)
-    if summary is None and not weeks and not funding and not balance_sheet and not settlements and not rules:
+    overview_4w = _sanitize_overview_4w(raw.get("overview_4w"), resolved_day)
+    reserves_detail = _sanitize_reserves_detail(raw.get("reserves_detail"), resolved_day)
+    policy = _sanitize_policy(raw.get("policy"), resolved_day)
+    coverage = _sanitize_coverage(raw.get("coverage"), resolved_day)
+    if (
+        summary is None and not weeks and not funding and not balance_sheet
+        and not settlements and not rules and not policy and not coverage
+    ):
         return None
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "reason_code": "OK",
         "as_of": doc_as_of.isoformat(),
@@ -999,6 +1121,391 @@ def _sanitize_liquidity_payload(raw: Any, resolved_day: date) -> dict[str, Any] 
         "balance_sheet": balance_sheet,
         "rules": rules,
     }
+    if overview_4w is not None:
+        result["overview_4w"] = overview_4w
+    if reserves_detail is not None:
+        result["reserves_detail"] = reserves_detail
+    if policy is not None:
+        result["policy"] = policy
+    if coverage is not None:
+        result["coverage"] = coverage
+    return result
+
+
+def _safe_https_url(raw: Any) -> str | None:
+    u = _as_str(raw, 400)
+    return u if (u and u.startswith("https://")) else None
+
+
+def _sanitize_overview_4w(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    reg_zh = _as_str(raw.get("regime_zh"), 64)
+    sent_zh = _as_str(raw.get("sentence_zh"), 500)
+    if not reg_zh and not sent_zh:
+        return None
+    ft = raw.get("funding_tile") if isinstance(raw.get("funding_tile"), Mapping) else {}
+    rt = raw.get("reserves_tile") if isinstance(raw.get("reserves_tile"), Mapping) else {}
+    bt = raw.get("buffer_tile") if isinstance(raw.get("buffer_tile"), Mapping) else {}
+    wt = raw.get("forward_tile") if isinstance(raw.get("forward_tile"), Mapping) else {}
+    wow_bars = []
+    for b in (rt.get("wow_bars") or [])[:6]:
+        if isinstance(b, Mapping):
+            bd = _parse_optional_date(b.get("date"))
+            ch = _as_float(b.get("change_b"))
+            if bd and bd <= resolved_day and ch is not None:
+                wow_bars.append({"date": bd.isoformat(), "change_b": ch})
+    path_bp = [v for v in (_as_float(x) for x in (ft.get("path_bp") or [])[:6]) if v is not None]
+    return {
+        "regime_zh": reg_zh or "平稳",
+        "regime_en": _as_str(raw.get("regime_en"), 64) or "Calm",
+        "tone": _as_str(raw.get("tone"), 24) or "calm",
+        "sentence_zh": sent_zh or "",
+        "sentence_en": _as_str(raw.get("sentence_en"), 500) or "",
+        "review_condition_zh": _as_str(raw.get("review_condition_zh"), 400) or "",
+        "review_condition_en": _as_str(raw.get("review_condition_en"), 400) or "",
+        "funding_tile": {
+            "as_of": _as_str(ft.get("as_of"), 24),
+            "tone": _as_str(ft.get("tone"), 24) or "calm",
+            "path_bp": path_bp,
+            "path_label_zh": _as_str(ft.get("path_label_zh"), 80) or "",
+            "path_label_en": _as_str(ft.get("path_label_en"), 80) or "",
+            "effr_prev_bp": _as_float(ft.get("effr_prev_bp")),
+            "effr_recent_bp": _as_float(ft.get("effr_recent_bp")),
+            "basis_prev_bp": _as_float(ft.get("basis_prev_bp")),
+            "basis_recent_bp": _as_float(ft.get("basis_recent_bp")),
+            "srf_prev_b": _as_float(ft.get("srf_prev_b")),
+            "srf_recent_b": _as_float(ft.get("srf_recent_b")),
+        },
+        "reserves_tile": {
+            "as_of": _as_str(rt.get("as_of"), 24),
+            "tone": _as_str(rt.get("tone"), 24) or "muted",
+            "avg4_b": _as_float(rt.get("avg4_b")),
+            "delta4_b": _as_float(rt.get("delta4_b")),
+            "delta4_pct": _as_float(rt.get("delta4_pct")),
+            "wow_bars": wow_bars,
+            "cum4_b": _as_float(rt.get("cum4_b")),
+            "latest_wed_date": _as_str(rt.get("latest_wed_date"), 24),
+            "latest_wed_change_b": _as_float(rt.get("latest_wed_change_b")),
+        },
+        "buffer_tile": {
+            "span": _as_str(bt.get("span"), 40) or "",
+            "tone": _as_str(bt.get("tone"), 24) or "muted",
+            "driver_zh": _as_str(bt.get("driver_zh"), 120) or "",
+            "driver_en": _as_str(bt.get("driver_en"), 120) or "",
+            "walcl_4w_b": _as_float(bt.get("walcl_4w_b")),
+            "tga_4w_b": _as_float(bt.get("tga_4w_b")),
+            "rrp_4w_b": _as_float(bt.get("rrp_4w_b")),
+            "residual_4w_b": _as_float(bt.get("residual_4w_b")),
+            "opposed": bool(bt.get("opposed")),
+            "combined_as_of": _as_str(bt.get("combined_as_of"), 24),
+            "combined_b": _as_float(bt.get("combined_b")),
+            "rrp_as_of": _as_str(bt.get("rrp_as_of"), 24),
+            "rrp_b": _as_float(bt.get("rrp_b")),
+            "note_zh": _as_str(bt.get("note_zh"), 160) or "",
+            "note_en": _as_str(bt.get("note_en"), 160) or "",
+        },
+        "forward_tile": {
+            "span": _as_str(wt.get("span"), 40) or "",
+            "tone": _as_str(wt.get("tone"), 24) or "muted",
+            "sum4_b": _as_float(wt.get("sum4_b")),
+            "week1_b": _as_float(wt.get("week1_b")),
+            "tightest_week": _as_str(wt.get("tightest_week"), 16),
+            "tightest_start": _as_str(wt.get("tightest_start"), 24),
+            "tightest_b": _as_float(wt.get("tightest_b")),
+            "sum8_b": _as_float(wt.get("sum8_b")),
+        },
+    }
+
+
+def _sanitize_reserves_detail(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    hist: list[dict[str, Any]] = []
+    for day, row in _dated_liquidity_rows(raw.get("history"), resolved_day):
+        if day > resolved_day:
+            continue
+        p_day = _parse_optional_date(row.get("prior_date"))
+        if p_day is None or p_day > resolved_day:
+            continue
+        cur = row.get("current") if isinstance(row.get("current"), Mapping) else {}
+        pri = row.get("prior") if isinstance(row.get("prior"), Mapping) else {}
+        con = row.get("contribution") if isinstance(row.get("contribution"), Mapping) else {}
+        hist.append({
+            "date": day.isoformat(),
+            "prior_date": p_day.isoformat(),
+            "current": {k: _as_float(cur.get(k)) for k in ("walcl", "tga", "rrp", "reserves")},
+            "prior": {k: _as_float(pri.get(k)) for k in ("walcl", "tga", "rrp", "reserves")},
+            "contribution": {k: _as_float(con.get(k)) for k in ("walcl", "tga", "rrp", "proxy", "residual", "reserves")},
+            "opposed": bool(row.get("opposed")),
+        })
+    hist.sort(key=lambda r: r["date"])
+    hist = hist[-12:]
+
+    w_avg = raw.get("weekly_avg") if isinstance(raw.get("weekly_avg"), Mapping) else {}
+    w_as_of = _parse_optional_date(w_avg.get("as_of"))
+    weekly_avg = {
+        "as_of": w_as_of.isoformat() if (w_as_of and w_as_of <= resolved_day) else None,
+        "value_b": _as_float(w_avg.get("value_b")),
+        "wow_b": _as_float(w_avg.get("wow_b")),
+        "avg4_b": _as_float(w_avg.get("avg4_b")),
+        "prior4_b": _as_float(w_avg.get("prior4_b")),
+        "delta4_b": _as_float(w_avg.get("delta4_b")),
+        "delta4_pct": _as_float(w_avg.get("delta4_pct")),
+        "delta13_b": _as_float(w_avg.get("delta13_b")),
+    }
+
+    cb = raw.get("combined_buffer") if isinstance(raw.get("combined_buffer"), Mapping) else {}
+    cb_as_of = _parse_optional_date(cb.get("as_of"))
+    combined_buffer = {
+        "as_of": cb_as_of.isoformat() if (cb_as_of and cb_as_of <= resolved_day) else None,
+        "value_b": _as_float(cb.get("value_b")),
+        "reserves_b": _as_float(cb.get("reserves_b")),
+        "rrp_b": _as_float(cb.get("rrp_b")),
+        "delta_1w_b": _as_float(cb.get("delta_1w_b")),
+        "rrp_low": bool(cb.get("rrp_low")),
+    }
+
+    core_components: list[dict[str, Any]] = []
+    for c in (raw.get("core_components") or [])[:10]:
+        if not isinstance(c, Mapping):
+            continue
+        code = _as_str(c.get("code"), 32)
+        if not code:
+            continue
+        c_dt = _parse_optional_date(c.get("as_of"))
+        if c_dt and c_dt > resolved_day:
+            continue
+        core_components.append({
+            "code": code,
+            "label_zh": _as_str(c.get("label_zh"), 80) or code,
+            "label_en": _as_str(c.get("label_en"), 80) or code,
+            "as_of": c_dt.isoformat() if c_dt else None,
+            "value_b": _as_float(c.get("value_b")),
+            "d7_b": _as_float(c.get("d7_b")),
+            "d7_pct": _as_float(c.get("d7_pct")),
+            "d30_b": _as_float(c.get("d30_b")),
+            "d30_pct": _as_float(c.get("d30_pct")),
+            "d90_b": _as_float(c.get("d90_b")),
+            "d90_pct": _as_float(c.get("d90_pct")),
+        })
+
+    nl_raw = raw.get("net_liquidity") if isinstance(raw.get("net_liquidity"), Mapping) else {}
+    nl_hist: list[dict[str, Any]] = []
+    for day, pt in _dated_liquidity_rows(nl_raw.get("history"), resolved_day):
+        v = _as_float(pt.get("value_b"))
+        if day <= resolved_day and v is not None:
+            nl_hist.append({
+                "date": day.isoformat(),
+                "value_b": v,
+                "walcl_date": _as_str(pt.get("walcl_date"), 24),
+                "tga_date": _as_str(pt.get("tga_date"), 24),
+                "rrp_date": _as_str(pt.get("rrp_date"), 24),
+            })
+    nl_hist.sort(key=lambda r: r["date"])
+    nl_hist = nl_hist[-60:]
+    cf_raw = nl_raw.get("latest_carry_forward") if isinstance(nl_raw.get("latest_carry_forward"), Mapping) else None
+    cf_out = None
+    if cf_raw:
+        cf_dt = _parse_optional_date(cf_raw.get("as_of"))
+        if cf_dt and cf_dt <= resolved_day and _as_float(cf_raw.get("value_b")) is not None:
+            cf_out = {
+                "as_of": cf_dt.isoformat(),
+                "value_b": _as_float(cf_raw.get("value_b")),
+                "walcl_lag_days": int(cf_raw["walcl_lag_days"]) if type(cf_raw.get("walcl_lag_days")) is int else None,
+                "walcl_date": _as_str(cf_raw.get("walcl_date"), 24),
+                "tga_date": _as_str(cf_raw.get("tga_date"), 24),
+                "rrp_date": _as_str(cf_raw.get("rrp_date"), 24),
+            }
+
+    dts_ledger: list[dict[str, Any]] = []
+    for day, drow in _dated_liquidity_rows(raw.get("dts_ledger"), resolved_day):
+        if day > resolved_day:
+            continue
+        dts_ledger.append({
+            "date": day.isoformat(),
+            "opening_b": _as_float(drow.get("opening_b")),
+            "deposits_b": _as_float(drow.get("deposits_b")),
+            "withdrawals_b": _as_float(drow.get("withdrawals_b")),
+            "closing_b": _as_float(drow.get("closing_b")),
+            "delta_b": _as_float(drow.get("delta_b")),
+            "residual_b": _as_float(drow.get("residual_b")),
+        })
+    dts_ledger.sort(key=lambda r: r["date"])
+    dts_ledger = dts_ledger[-30:]
+
+    if not hist and not core_components and not nl_hist and not dts_ledger:
+        return None
+    return {
+        "history": hist,
+        "weekly_avg": weekly_avg,
+        "combined_buffer": combined_buffer,
+        "tga_target_b": _as_float(raw.get("tga_target_b")),
+        "tga_target_gap_b": _as_float(raw.get("tga_target_gap_b")),
+        "core_components": core_components,
+        "net_liquidity": {
+            "weekly_aligned": nl_hist[-1] if nl_hist else None,
+            "latest_carry_forward": cf_out,
+            "history": nl_hist,
+        },
+        "dts_ledger": dts_ledger,
+    }
+
+
+def _sanitize_policy(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    imp_raw = raw.get("implementation") if isinstance(raw.get("implementation"), Mapping) else {}
+    imp_dt = _parse_optional_date(imp_raw.get("as_of"))
+    implementation = {
+        "as_of": imp_dt.isoformat() if (imp_dt and imp_dt <= resolved_day) else None,
+        "target_low_pct": _as_float(imp_raw.get("target_low_pct")),
+        "target_high_pct": _as_float(imp_raw.get("target_high_pct")),
+        "iorb_pct": _as_float(imp_raw.get("iorb_pct")),
+        "sofr_pct": _as_float(imp_raw.get("sofr_pct")),
+        "effr_pct": _as_float(imp_raw.get("effr_pct")),
+        "on_rrp_b": _as_float(imp_raw.get("on_rrp_b")),
+        "source_url": _safe_https_url(imp_raw.get("source_url")),
+    }
+
+    soma_raw = raw.get("soma") if isinstance(raw.get("soma"), Mapping) else None
+    soma_out = None
+    if soma_raw:
+        s_dt = _parse_optional_date(soma_raw.get("as_of"))
+        if s_dt and s_dt <= resolved_day:
+            comps = []
+            for c in (soma_raw.get("components") or [])[:8]:
+                if isinstance(c, Mapping) and _as_str(c.get("code"), 32):
+                    comps.append({
+                        "code": _as_str(c.get("code"), 32),
+                        "label_zh": _as_str(c.get("label_zh"), 80) or "",
+                        "label_en": _as_str(c.get("label_en"), 80) or "",
+                        "value_b": _as_float(c.get("value_b")),
+                        "as_of": s_dt.isoformat(),
+                        "d30_b": _as_float(c.get("d30_b")),
+                        "d30_pct": _as_float(c.get("d30_pct")),
+                        "d90_b": _as_float(c.get("d90_b")),
+                        "d90_pct": _as_float(c.get("d90_pct")),
+                    })
+            if comps:
+                soma_out = {"as_of": s_dt.isoformat(), "components": comps}
+
+    fed_ops_raw = raw.get("fed_treasury_ops") if isinstance(raw.get("fed_treasury_ops"), Mapping) else {}
+    fed_rows = []
+    for r in (fed_ops_raw.get("recent_results") or [])[:15]:
+        if not isinstance(r, Mapping):
+            continue
+        od = _parse_optional_date(r.get("operation_date"))
+        if od is None or od > resolved_day:
+            continue
+        fed_rows.append({
+            "operation_date": od.isoformat(),
+            "settlement_date": _as_str(r.get("settlement_date"), 24) or "",
+            "operation_type": _as_str(r.get("operation_type"), 80) or "",
+            "maturity_range": _as_str(r.get("maturity_range"), 64) or "—",
+            "submitted_b": _as_float(r.get("submitted_b")),
+            "accepted_b": _as_float(r.get("accepted_b")),
+        })
+    fed_ops_out = {
+        "accepted_30d_b": _as_float(fed_ops_raw.get("accepted_30d_b")),
+        "latest_accepted_b": _as_float(fed_ops_raw.get("latest_accepted_b")),
+        "latest_date": fed_rows[0]["operation_date"] if fed_rows else None,
+        "recent_results": fed_rows,
+    }
+
+    stock_raw = raw.get("stock_structure") if isinstance(raw.get("stock_structure"), Mapping) else None
+    stock_out = None
+    if stock_raw:
+        st_dt = _parse_optional_date(stock_raw.get("as_of"))
+        if st_dt and st_dt <= resolved_day:
+            s_comps = []
+            for c in (stock_raw.get("components") or [])[:10]:
+                if isinstance(c, Mapping) and _as_str(c.get("code"), 48):
+                    s_comps.append({
+                        "code": _as_str(c.get("code"), 48),
+                        "label_zh": _as_str(c.get("label_zh"), 80) or "",
+                        "label_en": _as_str(c.get("label_en"), 80) or "",
+                        "value_b": _as_float(c.get("value_b")),
+                        "share_pct": _as_float(c.get("share_pct")),
+                        "as_of": st_dt.isoformat(),
+                    })
+            if s_comps:
+                stock_out = {
+                    "as_of": st_dt.isoformat(),
+                    "bills_share_pct": _as_float(stock_raw.get("bills_share_pct")),
+                    "coupons_share_pct": _as_float(stock_raw.get("coupons_share_pct")),
+                    "bills_band_position": _as_str(stock_raw.get("bills_band_position"), 24) or "unknown",
+                    "components": s_comps,
+                }
+
+    bb_raw = raw.get("buybacks") if isinstance(raw.get("buybacks"), Mapping) else {}
+    bb_rows = []
+    for r in (bb_raw.get("recent_results") or [])[:15]:
+        if not isinstance(r, Mapping):
+            continue
+        od = _parse_optional_date(r.get("operation_date"))
+        if od is None or od > resolved_day:
+            continue
+        bb_rows.append({
+            "operation_date": od.isoformat(),
+            "settlement_date": _as_str(r.get("settlement_date"), 24) or "",
+            "operation_type": _as_str(r.get("operation_type"), 64) or "",
+            "security_type": _as_str(r.get("security_type"), 64) or "",
+            "maturity_bucket": _as_str(r.get("maturity_bucket"), 64) or "—",
+            "max_par_b": _as_float(r.get("max_par_b")),
+            "offered_b": _as_float(r.get("offered_b")),
+            "accepted_b": _as_float(r.get("accepted_b")),
+        })
+    bb_out = {
+        "accepted_30d_b": _as_float(bb_raw.get("accepted_30d_b")),
+        "latest_accepted_b": _as_float(bb_raw.get("latest_accepted_b")),
+        "latest_date": bb_rows[0]["operation_date"] if bb_rows else None,
+        "recent_results": bb_rows,
+    }
+
+    return {
+        "implementation": implementation,
+        "soma": soma_out,
+        "fed_treasury_ops": fed_ops_out,
+        "stock_structure": stock_out,
+        "buybacks": bb_out,
+    }
+
+
+def _sanitize_coverage(raw: Any, resolved_day: date) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    st_raw = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
+    feeds: list[dict[str, Any]] = []
+    for f in (raw.get("feeds") or [])[:25]:
+        if not isinstance(f, Mapping):
+            continue
+        fid = _as_str(f.get("id"), 48)
+        if not fid:
+            continue
+        ld = _parse_optional_date(f.get("latest_date"))
+        # Forward auction schedules legitimately report future settlement dates up to ~120d ahead
+        max_allowed = resolved_day + timedelta(days=120) if fid == "td_auctions" else resolved_day
+        feeds.append({
+            "id": fid,
+            "name_zh": _as_str(f.get("name_zh"), 120) or fid,
+            "name_en": _as_str(f.get("name_en"), 120) or fid,
+            "status": _as_str(f.get("status"), 24) or "missing",
+            "count": int(f["count"]) if type(f.get("count")) is int and f["count"] >= 0 else 0,
+            "latest_date": ld.isoformat() if (ld and ld <= max_allowed) else None,
+            "url": _safe_https_url(f.get("url")),
+        })
+    if not feeds and not st_raw:
+        return None
+    stats: dict[str, Any] = {}
+    for k in ("common_rate_days", "reconciled_weeks", "settlement_rows"):
+        if type(st_raw.get(k)) is int and st_raw[k] >= 0:
+            stats[k] = st_raw[k]
+    for k in ("latest_rate_date", "latest_wed_date", "tga_date", "rrp_date", "soma_date", "mspd_date", "last_announced_issue_date", "as_of", "known_at"):
+        v = _as_str(st_raw.get(k), 40)
+        if v:
+            stats[k] = v
+    return {"stats": stats, "feeds": feeds}
 
 
 def _calendar_value(raw: Any) -> str | float | None:
@@ -2907,6 +3414,14 @@ def build_liquidity_view(
     raw_custom = _read_optional_local_json(ctx, "liquidity.json")
     sanitized = _sanitize_liquidity_payload(raw_custom, resolved_day)
     if sanitized is not None:
+        # Hydrate FOMC statement paragraph diff from local macro_calendar.json into policy tab (PIT-validated)
+        if "policy" in sanitized:
+            raw_cal = _read_optional_local_json(ctx, "macro_calendar.json")
+            _, fomc_diff, fomc_minutes = _sanitize_calendar_payload(raw_cal, resolved_day)
+            if fomc_diff is not None:
+                sanitized["policy"]["fomc_diff"] = fomc_diff
+            if fomc_minutes is not None:
+                sanitized["policy"]["fomc_minutes"] = fomc_minutes
         return 200, {**sanitized, "privacy_mode": ctx.privacy_mode.value, "source": ctx.provider.provider_id}
 
     if ctx.provider.provider_id != "demo":
