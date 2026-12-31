@@ -4,6 +4,63 @@
 
 Slopberg separates **data governance, point-in-time (PIT) evidence, and visualization/delivery** from **buy/sell signal logic**. Developers can swap, compare, or build completely custom buy/sell strategies as standalone Python plugins without modifying a single line of core code.
 
+## Web Terminal Preview
+
+Built-in retro-amber local Web Terminal with one-click **English / 中文** switching, live signal-engine inspection, and an 8-tool read-only MCP sidebar (shown below with a synthetic `$100k` 40/60 bond-equity demo portfolio):
+
+![Slopberg Web Terminal — Portfolio Overview (English UI)](docs/screenshots/hero-en-portfolio.webp)
+
+<details>
+<summary><strong>Explore all 9 Terminal Views (中文 UI · 3×3 Gallery)</strong></summary>
+<br>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/01-portfolio-overview.webp"><img src="docs/screenshots/01-portfolio-overview.webp" alt="Portfolio Overview & Beta"></a><br>
+      <sub><b>01 · Portfolio Overview</b><br>Allocation donut, Beta &amp; NAV vs SPY</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/02-trades-pnl.webp"><img src="docs/screenshots/02-trades-pnl.webp" alt="Trade Ledger & YoY Daily PnL"></a><br>
+      <sub><b>02 · Trade Ledger</b><br>Cashflow-adjusted equity &amp; YoY daily PnL</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/03-company-kline.webp"><img src="docs/screenshots/03-company-kline.webp" alt="Company K-Line & Technicals"></a><br>
+      <sub><b>03 · Company K-Line</b><br>140D candles, SMA20/50/200 &amp; cost basis</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/04-company-fundamentals-calls.webp"><img src="docs/screenshots/04-company-fundamentals-calls.webp" alt="SEC PIT Fundamentals & Earnings Call Search"></a><br>
+      <sub><b>04 · PIT Fundamentals &amp; Calls</b><br>Filing-dated SEC financials &amp; transcript search</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/05-market-risk-vix.webp"><img src="docs/screenshots/05-market-risk-vix.webp" alt="Market Risk & VIX Term Structure"></a><br>
+      <sub><b>05 · Market Risk &amp; VIX</b><br>VIX/VIX3M term structure &amp; SPX implied moves</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/06-market-risk-sectors.webp"><img src="docs/screenshots/06-market-risk-sectors.webp" alt="11-Sector Relative Strength"></a><br>
+      <sub><b>06 · Sector Relative Strength</b><br>11 SPDR sectors vs SPY &amp; portfolio beta tie-in</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/07-liquidity-forward.webp"><img src="docs/screenshots/07-liquidity-forward.webp" alt="Liquidity Monitor & 8-Week Fiscal Forward"></a><br>
+      <sub><b>07 · Liquidity Forward</b><br>4-week summary &amp; 8-week Treasury net flow</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/08-liquidity-funding.webp"><img src="docs/screenshots/08-liquidity-funding.webp" alt="Repo Funding Stress & Tiering"></a><br>
+      <sub><b>08 · Funding Stress</b><br>SOFR/EFFR/IORB spreads, SRF &amp; repo tiering</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/09-macro-fomc.webp"><img src="docs/screenshots/09-macro-fomc.webp" alt="Macro Monitor & FOMC Statement Diff"></a><br>
+      <sub><b>09 · Macro &amp; FOMC Diff</b><br>FOMC minutes digest &amp; statement paragraph diff</sub>
+    </td>
+  </tr>
+</table>
+
+</details>
+
 ## Key Design Principles
 
 - **Strict Point-in-Time (PIT) Causality**: Every observation carries an observation date (`as_of`) and knowledge timestamp (`known_at`). The host filters all inputs *before* calling any signal engine so future bars, revisions, or filings cannot leak into historical runs or backtests.
